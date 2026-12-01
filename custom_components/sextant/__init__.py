@@ -1942,6 +1942,7 @@ def _kf_step(x, P, meas, dt, r_var, a_var_move, a_var_still, moving, move_nis, h
 # one is logged every so often instead of every fifteen seconds.
 _cycle_error_last = None
 _cycle_error_count = 0
+_cycle_error_at = None   # when the cycle last failed, for the diagnostics download
 CYCLE_ERROR_REPEAT_EVERY = 40   # roughly every ten minutes at a 15 s cycle
 # thing -> cycles in a row its positioning has raised; rate-limits its log line.
 _thing_error_counts = {}
@@ -2101,8 +2102,9 @@ async def update_tracked_entities(hass):
             # elections was invisible for a day. Repeats of the same failure
             # are counted rather than repeated, so a persistent one does not
             # bury the log.
-            global _cycle_error_last, _cycle_error_count
+            global _cycle_error_last, _cycle_error_count, _cycle_error_at
             message = f"{type(e).__name__}: {e}"
+            _cycle_error_at = time.time()
             if message == _cycle_error_last:
                 _cycle_error_count += 1
                 if _cycle_error_count % CYCLE_ERROR_REPEAT_EVERY == 0:

@@ -1,0 +1,25 @@
+name: Something is wrong
+description: A position, a page or a setting that does not do what it should.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Which page, which thing or person, and roughly when. A screenshot helps a lot for anything on screen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      description: Leave empty if you don't know.
+  - type: textarea
+    id: debug
+    attributes:
+      label: Debug info
+      description: Filled in by "Report a problem" in Sextant (Setup → Proxies), or paste what "Copy debug info" there copied.
+      render: markdown
+  - type: markdown
+    attributes:
+      value: |
+        **Please also attach the diagnostics file**: Settings → Devices & services → Sextant → ⋮ → Download diagnostics, then drag it into the box above. It has counts and timings only, no names, addresses or floor plan. Have a look before you attach it.
