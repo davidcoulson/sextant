@@ -8,23 +8,34 @@ import { VERSION } from "./sextant-version.js";
 
 export const REPO_URL = "https://github.com/davidcoulson/sextant";
 const KEEP = 10;
+const MAX_URL = 7000;   // GitHub refuses much longer new-issue links
 
 // Errors from Sextant's own files, newest last. Kept on window so a hot reload
 // (a new module URL) adds no second set of listeners and keeps what was caught.
 const errors = (window.__sextantErrors ||= []);
-const ours = (text) => /\/sextant\/|sextant-[a-z-]+\.js/.test(String(text || ""));
-const where = (text) => String(text || "").replace(/^https?:\/\/[^/]+/, "").replace(/\?.*$/, "");
+const ours = (text) => /\/sextant\/|sextant-[a-z-]+\.js/.test(text);
+// Hosts, entity ids and Bluetooth addresses out: the block goes into a public issue.
+export const scrub = (text) => String(text ?? "")
+  .replace(/[a-z][a-z0-9+.-]*:\/\/[^/\s)]+/gi, "")
+  // Only HA entity domains, so "e.map is not a function" keeps its meaning.
+  .replace(/\b(?:sensor|binary_sensor|device_tracker|person|light|switch|zone|area|input_[a-z]+|button|number|select|climate|cover|fan|lock|media_player|camera|automation|script)\.[a-z0-9_]+/g, "<entity>")
+  .replace(/\b(?:[0-9a-f]{2}[:_-]){5}[0-9a-f]{2}\b/gi, "<address>")
+  .replace(/\?[^\s:)]*/g, "");
 function keep(message, source) {
-  errors.push({ at: new Date().toISOString().slice(11, 19), message: String(message).slice(0, 300), source });
+  errors.push({ at: new Date().toISOString().slice(11, 19), message: Array.from(scrub(message)).slice(0, 200).join(""), source: scrub(source) });
   if (errors.length > KEEP) errors.splice(0, errors.length - KEEP);
 }
 if (!window.__sextantErrorsListening) {
   window.__sextantErrorsListening = true;
   window.addEventListener("error", (e) => {
-    if (ours(e.filename) || ours(e.error?.stack)) keep(e.message, e.filename ? `${where(e.filename)}:${e.lineno}` : "");
+    const stack = typeof e.error?.stack === "string" ? e.error.stack : "";
+    if (ours(String(e.filename || "")) || ours(stack)) keep(e.message, e.filename ? `${e.filename}:${e.lineno}` : "");
   });
   window.addEventListener("unhandledrejection", (e) => {
-    if (ours(e.reason?.stack)) keep(e.reason?.message || e.reason, where(e.reason.stack.split("\n")[1]?.trim().replace(/^at .*\(|\)$/g, "")));
+    const stack = typeof e.reason?.stack === "string" ? e.reason.stack : "";
+    // Chrome's first line is the message, Firefox's is a frame: take the first frame of ours.
+    const frame = stack.split("\n").find((l) => ours(l) && /:\d+/.test(l));
+    if (frame) keep(e.reason?.message ?? e.reason, frame.trim().replace(/^at /, ""));
   });
 }
 
@@ -45,9 +56,12 @@ export function debugInfo(hass, data, win = window) {
   ].join("\n");
 }
 
-/** A new-issue link with the debug block already in the form. */
+/** A new-issue link with the debug block already in the form, cut to a length GitHub takes. */
 export function reportUrl(info) {
-  return `${REPO_URL}/issues/new?template=bug_report.yml&debug=${encodeURIComponent(info)}`;
+  const base = `${REPO_URL}/issues/new?template=bug_report.yml&debug=`;
+  let lines = String(info).split("\n");
+  while (lines.length > 1 && (base + encodeURIComponent(lines.join("\n"))).length > MAX_URL) lines = lines.slice(0, -1);
+  return base + encodeURIComponent(lines.join("\n"));
 }
 
 /** Copy text; plain-http HA has no navigator.clipboard, so fall back to a selected textarea. */
@@ -60,9 +74,13 @@ export async function copyText(text) {
     area.value = text;
     area.style.cssText = "position:fixed;opacity:0";
     document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
+    try {
+      area.select();
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      area.remove();
+    }
   }
 }

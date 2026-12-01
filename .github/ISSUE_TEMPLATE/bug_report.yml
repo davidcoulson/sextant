@@ -19,7 +19,8 @@ body:
       label: Debug info
       description: Filled in by "Report a problem" in Sextant (Setup → Proxies), or paste what "Copy debug info" there copied.
       render: markdown
-  - type: markdown
+  - type: textarea
+    id: diagnostics
     attributes:
-      value: |
-        **Please also attach the diagnostics file**: Settings → Devices & services → Sextant → ⋮ → Download diagnostics, then drag it into the box above. It has counts and timings only, no names, addresses or floor plan. Have a look before you attach it.
+      label: Diagnostics file
+      description: "Settings → Devices & services → Sextant → ⋮ → Download diagnostics, then drag the file in here. It has counts and timings only, no names, addresses or floor plan. Have a look before you attach it."
