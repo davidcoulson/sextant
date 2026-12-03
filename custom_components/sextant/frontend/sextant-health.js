@@ -114,7 +114,7 @@ const TUNING_LABELS = {
   together_wait_secs: ["Phone left behind after (s)", "a phone further than that from the worn watch for this long was left behind, and the watch places them"],
   exit_quiet_secs: ["Gone out after (s)", "a person last heard in a room with an outside door reads Outside once quiet this long; 0 = off"],
   gps_leave_m: ["GPS ends the hold beyond (m)", "a person gone quiet is held in their last room until Away after runs out, unless a GPS fix made since the last sighting puts them outside the home zone and at least this far from home; 0 = off"],
-  robot_poll_secs: ["Robot position every (s)", "how often a robot vacuum that is out is asked where it is; each ask is a map parse in the Roborock integration"],
+  robot_poll_secs: ["Robot position every (s)", "how often a robot vacuum that is out is asked where it is; Roborock fetches its map and Ecovacs uses ecovacs.raw_get_positions"],
   mmwave_fusion: ["Place things on mmWave targets", "a thing whose Bluetooth fix is near a radar target is placed on the target"],
   mmwave_auto_pins: ["Pins from mmWave", "one still target and one still thing make a location pin (at most one per thing per half hour)"],
   mmwave_pair_m: ["Claim a target within (m)", "how near a thing's Bluetooth fix must be to an mmWave target to be placed on it"],

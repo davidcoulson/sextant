@@ -52,7 +52,7 @@ def plan_rooms(floor):
     return out
 
 
-def match_rooms(robot_rooms, floor):
+def match_rooms(robot_rooms, floor, overrides=None):
     """[(robot room name, plan room name, map (x, y), plan (x, y))] for the
     rooms both maps name. A robot room matches a plan room by name, or by the
     Home Assistant area the plan room is linked to ("Jamie Bedroom" is the
@@ -62,9 +62,11 @@ def match_rooms(robot_rooms, floor):
         for key in (norm(name), norm(area)):
             if key and key not in by_key:
                 by_key[key] = (name, centre)
+    overrides = overrides if isinstance(overrides, dict) else {}
     used, out = set(), []
     for room in robot_rooms or []:
-        key = norm(room.get("name"))
+        override = (overrides or {}).get(str(room.get("id")))
+        key = norm(override or room.get("name"))
         hit = by_key.get(key)
         if not key or hit is None or hit[0] in used:
             continue

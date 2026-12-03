@@ -57,6 +57,8 @@ class SextantDevices extends LitElement {
     _loaded: { state: true },
     _robots: { state: true },
     _robotFloor: { state: true },
+    _robotMap: { state: true },
+    _robotOverrides: { state: true },
   };
 
   constructor() {
@@ -957,9 +959,13 @@ class SextantDevices extends LitElement {
     this._robots = r;
   }
 
-  async _alignRobot(vacuum, floor) {
+  async _alignRobot(vacuum, floor, mapEntity, roomOverrides) {
     this._busy = `robot:${vacuum}`;
-    const r = await callWS(this, this.hass, { type: "sextant/robot/align", vacuum, floor });
+    const r = await callWS(this, this.hass, {
+      type: "sextant/robot/align", vacuum, floor,
+      ...(mapEntity ? { map_entity: mapEntity } : {}),
+      ...(roomOverrides ? { room_overrides: roomOverrides } : {}),
+    });
     this._busy = null;
     if (!r) return;
     const f = r.fit;
@@ -974,25 +980,45 @@ class SextantDevices extends LitElement {
     if (r) { this._loadRobots(); this.dispatchEvent(new CustomEvent("layout-changed", { bubbles: true, composed: true })); }
   }
 
-  /** Robot vacuums: each Roborock's own map lined up with a floor, from the
-   * rooms both maps name and the dock marked on Live (robots.py). */
+  /** Robot vacuums: their own maps lined up with a floor (robots.py). */
   _renderRobots() {
     const list = this._robots?.robots || [];
     if (!list.length) return nothing;
     const floors = (this.data?.layout?.floor || []).map((f) => f.name);
+    const geometrySensors = this._robots?.geometry_sensors || [];
     return html`<section class="card wide">
       <h3>Robot vacuums <span class="muted small">placed from their own maps</span></h3>
-      ${this._robots?.action_available ? nothing : html`<p class="small warn">The Roborock integration here has no <code>get_vacuum_map_rooms</code> action: install the roborock override 2026.9.3.2 or later.</p>`}
+      ${!this._robots?.action_available && list.some((r) => r.provider === "roborock") ? html`<p class="small warn">The Roborock integration here has no <code>get_vacuum_map_rooms</code> action: install the roborock override 2026.9.3.2 or later.</p>` : nothing}
       <p class="small muted">Line up matches rooms with the same name (or linked area) on both maps and lays the robot's map over the floor. Then select the robot on Live and press <b>Mark dock</b> (<ha-icon icon="mdi:home-import-outline" style="--mdc-icon-size: 16px"></ha-icon>), which is needed if only two rooms match.</p>
       ${list.map((r) => {
         const f = r.fit, busy = this._busy === `robot:${r.vacuum}`;
         const floor = this._robotFloor?.[r.vacuum] || r.floor || floors[0];
+        const mapEntity = this._robotMap?.[r.vacuum] || r.map_entity || "";
+        const roomOverrides = this._robotOverrides?.[r.vacuum] || r.room_overrides || {};
+        const floorZones = (this.data?.layout?.floor || []).find((item) => item.name === floor)?.zones || [];
+        const roomOptions = floorZones.filter((z) => z.entity_id && !z.no_go)
+          .map((z) => ({ value: z.entity_id, label: z.entity_id }));
         return html`<div class="robot" style="padding: 8px 0; border-top: 1px solid var(--divider-color)">
           <div class="row"><b>${r.name}</b><span class="muted small">${r.state || "unknown"}${r.map_name ? ` · map "${r.map_name}"` : ""}</span><span class="grow"></span>
             ${uiSelect({ label: "Floor", value: floor, options: floors.map((n) => ({ value: n, label: n })), onChange: (v) => { this._robotFloor = { ...(this._robotFloor || {}), [r.vacuum]: v }; }, style: "width: 180px" })}
-            ${uiButton({ label: busy ? "Reading its map…" : f ? "Line up again" : "Line up", kind: "primary", icon: "mdi:vector-link", disabled: busy || !this._robots?.action_available, onClick: () => this._alignRobot(r.vacuum, floor) })}
+            ${uiButton({ label: busy ? "Reading its map…" : f ? "Line up again" : "Line up", kind: "primary", icon: "mdi:vector-link", disabled: busy || (r.provider === "roborock" && !this._robots?.action_available) || (r.provider === "ecovacs" && !mapEntity), onClick: () => this._alignRobot(r.vacuum, floor, mapEntity, r.provider === "ecovacs" ? roomOverrides : null) })}
             ${r.floor ? html`<button class="iconbtn danger" title="Stop placing ${r.name}" aria-label="Stop placing ${r.name}" @click=${() => this._removeRobot(r.vacuum, r.name)}><ha-icon icon="mdi:trash-can-outline"></ha-icon></button>` : nothing}
           </div>
+          ${r.provider === "ecovacs" ? html`<div class="row" style="padding-top: 6px">
+            ${uiSelect({ label: "Map geometry sensor", value: mapEntity, options: [{ value: "", label: "Select a sensor" }, ...geometrySensors.map((s) => ({ value: s.entity_id, label: s.name }))], onChange: (v) => { this._robotMap = { ...(this._robotMap || {}), [r.vacuum]: v }; }, style: "width: 320px" })}
+            ${!geometrySensors.length ? html`<span class="small warn">Install Ecovacs Map Data to provide a geometry sensor.</span>` : nothing}
+          </div>
+          ${(r.rooms || []).length ? html`<details class="small"><summary class="muted">Room-name overrides</summary>
+            <p class="muted">Use these only when automatic name matching is wrong.</p>
+            ${(r.rooms || []).map((room) => html`<div class="row">
+              <span class="grow">${room.name} · ID ${room.id}</span>
+              ${uiSelect({ label: `Match ${room.name}`, value: roomOverrides[String(room.id)] || "", options: [{ value: "", label: "Automatic" }, ...roomOptions], onChange: (v) => {
+                const next = { ...roomOverrides };
+                if (v) next[String(room.id)] = v; else delete next[String(room.id)];
+                this._robotOverrides = { ...(this._robotOverrides || {}), [r.vacuum]: next };
+              }, style: "width: 220px" })}
+            </div>`)}
+          </details>` : nothing}` : nothing}
           ${r.floor && !f ? html`<div class="small warn">Fewer than two of its rooms match a room on ${r.floor}. Give them the same names, then line up again.</div>` : nothing}
           ${f ? html`<div class="small">
               <b>${f.pairs.length}</b> point${f.pairs.length === 1 ? "" : "s"} line up, off by <b>${fmtNum(f.rms_m, 1)} m</b> on average

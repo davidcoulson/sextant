@@ -101,6 +101,7 @@ def test_setup_and_unload_round_trip(tmp_path, monkeypatch):
     assert hass.data["sextant_update_task"] is hass.tasks[-2] and not hass.tasks[-2].cancelled
     assert hass.data["sextant_radar_task"] is hass.tasks[-1] and not hass.tasks[-1].cancelled
     assert "homeassistant_stop" in hass.bus.listeners
+    assert "state_changed" in hass.bus.listeners
     assert (tmp_path / "sextant_maps").is_dir() and (tmp_path / "www" / "sextant_icons").is_dir()
 
     # A second setup on a running instance is a no-op, not a double registration.
@@ -109,7 +110,7 @@ def test_setup_and_unload_round_trip(tmp_path, monkeypatch):
 
     hass.data["sextant_trackers"], hass.data["sextant_tracker_add"] = {"jack": object()}, object()   # as the tracker platform leaves them
     assert run(sextant.async_unload_entry(hass, entry)) is True
-    assert entry.unloaded == [["sensor", "binary_sensor", "switch", "device_tracker", "button"]] and len(entry.on_unload) == 2   # the options listener and the Marketplace repair listener
+    assert entry.unloaded == [["sensor", "binary_sensor", "switch", "device_tracker", "button"]] and len(entry.on_unload) == 3   # options, robot state-change, and Marketplace repair listeners
     assert hass.tasks[-1].cancelled and hass.tasks[-2].cancelled
     for key in ("sextant_initialized", "sextant_sensors", "sextant_add_entities", "sextant_update_task", "sextant_radar_task",
                 "sextant_trackers", "sextant_tracker_add"):

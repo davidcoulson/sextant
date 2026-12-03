@@ -32,6 +32,7 @@ from .const import PROBE_BEACON_UUID
 from . import fingerprint as fingerprint_mod
 from . import truth as truth_mod
 from . import robots as robots_mod
+from . import ecovacs as ecovacs_mod
 from .storage import (
     maps_dir,
     LAYOUT_LOCK, TRUTH_LOCK, KPI_LOCK, get_layout, get_layout_for_edit, get_layout_version, load_kpi_baselines, save_kpi_baselines,
@@ -2100,33 +2101,74 @@ async def ws_snapshots_restore(hass, connection, msg):
 # --- Robot vacuums (robots.py) ------------------------------------------------
 
 ROBOT_INTEGRATION = "roborock"
+ECOVACS_INTEGRATION = "ecovacs"
+ECOVACS_MAP_INTEGRATION = "ecovacs_map_data"
 
 
 def _robot_vacuums(hass):
-    """Every Roborock vacuum entity Home Assistant knows."""
+    """Every supported vacuum entity Home Assistant knows."""
     from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
 
     return sorted(e.entity_id for e in er.async_get(hass).entities.values()
-                  if e.platform == ROBOT_INTEGRATION and e.domain == "vacuum" and not e.disabled_by)
+                  if e.platform in (ROBOT_INTEGRATION, ECOVACS_INTEGRATION)
+                  and e.entity_id.startswith("vacuum.") and not e.disabled_by)
+
+
+def _robot_provider(hass, vac, cfg=None):
+    if (cfg or {}).get("provider") == "ecovacs":
+        return "ecovacs"
+    from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+    entry = er.async_get(hass).async_get(vac)
+    return "ecovacs" if entry and entry.platform == ECOVACS_INTEGRATION else "roborock"
+
+
+def _ecovacs_map_sensors(hass):
+    from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+    return sorted(
+        (e for e in er.async_get(hass).entities.values()
+         if e.platform == ECOVACS_MAP_INTEGRATION and e.entity_id.startswith("sensor.")
+         and not e.disabled_by),
+        key=lambda e: e.entity_id,
+    )
+
+
+def _default_ecovacs_map_sensor(hass, vac):
+    from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+    vacuum = er.async_get(hass).async_get(vac)
+    if not vacuum or not vacuum.device_id:
+        return None
+    return next((e.entity_id for e in _ecovacs_map_sensors(hass)
+                 if e.device_id == vacuum.device_id), None)
 
 
 def _robot_public(hass, vac, cfg):
     st = hass.states.get(vac)
     rs = getattr(_core(), "_robot_state", {}).get(vac) or {}
+    cfg = cfg or {}
+    provider = _robot_provider(hass, vac, cfg)
     return {
         "vacuum": vac,
+        "provider": provider,
+        "map_entity": cfg.get("map_entity") or (
+            _default_ecovacs_map_sensor(hass, vac) if provider == "ecovacs" else None
+        ),
         # Position reads since Home Assistant started: how often the robot's
         # map fetch fails, which decides whether robot_poll_secs is right.
         "reads": {"ok": rs.get("reads_ok", 0), "failed": rs.get("reads_failed", 0), "last_error": rs.get("last_error")},
         "thing": _core().robot_thing(vac),
         "name": (st.attributes.get("friendly_name") if st else None) or vac,
         "state": st.state if st else None,
-        "floor": (cfg or {}).get("floor"),
-        "fit": (cfg or {}).get("fit"),
-        "dock_marked": bool((cfg or {}).get("dock_plan")),
-        "map_name": (cfg or {}).get("map_name"),
-        "unmatched": (cfg or {}).get("unmatched"),
-        "aligned_at": (cfg or {}).get("aligned_at"),
+        "floor": cfg.get("floor"),
+        "fit": cfg.get("fit"),
+        "dock_marked": bool(cfg.get("dock_plan")),
+        "map_name": cfg.get("map_name"),
+        "rooms": [{"id": r.get("id"), "name": r.get("name")} for r in (cfg.get("map_rooms") or [])],
+        "room_overrides": cfg.get("room_overrides") or {},
+        "unmatched": cfg.get("unmatched"),
+        "aligned_at": cfg.get("aligned_at"),
     }
 
 
@@ -2134,18 +2176,69 @@ def _robot_public(hass, vac, cfg):
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_robot_list(hass, connection, msg):
-    """The Roborock vacuums, and how each is lined up with the plan (if it is)."""
+    """Supported robot vacuums and the geometry sensors available to them."""
     robots = (get_layout(hass) or {}).get("robots") or {}
     vacuums = sorted(set(_robot_vacuums(hass)) | set(robots))
     connection.send_result(msg["id"], {
         "robots": [_robot_public(hass, v, robots.get(v)) for v in vacuums],
         "action_available": hass.services.has_service(ROBOT_INTEGRATION, "get_vacuum_map_rooms"),
+        "geometry_sensors": [
+            {"entity_id": e.entity_id,
+             "name": ((hass.states.get(e.entity_id).attributes.get("friendly_name")
+                       if hass.states.get(e.entity_id) else None) or e.entity_id)}
+            for e in _ecovacs_map_sensors(hass)
+        ],
     })
 
 
-async def _robot_align(hass, vac, floor_name, dock_plan=None):
+async def _ecovacs_robot_align(hass, vac, floor_name, map_entity, dock_plan=None, room_overrides=None):
+    from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+    sensor = er.async_get(hass).async_get(map_entity) if isinstance(map_entity, str) else None
+    if (not sensor or sensor.platform != ECOVACS_MAP_INTEGRATION
+            or not sensor.entity_id.startswith("sensor.") or sensor.disabled_by):
+        return None, "Select an enabled Ecovacs Map Data geometry sensor"
+    source = hass.states.get(map_entity)
+    if source is None or source.state in ("unknown", "unavailable"):
+        return None, f"{map_entity} has no available map geometry"
+    data = ecovacs_mod.geometry(source.attributes)
+    if data is None:
+        return None, f"{map_entity} has no active map geometry yet"
+    async with LAYOUT_LOCK:
+        layout = get_layout_for_edit(hass)
+        if not isinstance(layout, dict):
+            return None, "No layout yet"
+        floor = next((f for f in layout.get("floor", []) if f.get("name") == floor_name), None)
+        if floor is None or not isinstance(floor.get("scale"), (int, float)) or floor["scale"] <= 0:
+            return None, f"{floor_name} has no scale yet; set it on the Edit page first"
+        table = layout.setdefault("robots", {})
+        cfg = dict(table.get(vac) or {})
+        if cfg.get("floor") != floor_name:
+            cfg.pop("dock_plan", None)
+        if dock_plan is not None:
+            cfg["dock_plan"] = [round(float(dock_plan[0]), 2), round(float(dock_plan[1]), 2)]
+        overrides = room_overrides if isinstance(room_overrides, dict) else cfg.get("room_overrides", {})
+        cfg.update(ecovacs_mod.alignment(data, floor, cfg.get("dock_plan"), overrides))
+        cfg.update({"floor": floor_name, "map_entity": map_entity, "aligned_at": time.time()})
+        table[vac] = cfg
+        classes = layout.setdefault("thing_classes", {})
+        classes.setdefault(_core().robot_thing(vac), "robot")
+        await save_layout(hass, layout)
+    return cfg, None
+
+
+async def _robot_align(hass, vac, floor_name, dock_plan=None, map_entity=None, room_overrides=None):
     """Read the robot's map, match its rooms to the floor's, fit, and store.
     Returns (config, error). ``dock_plan`` replaces the stored dock mark."""
+    layout = get_layout(hass) or {}
+    cfg = (layout.get("robots") or {}).get(vac, {})
+    if _robot_provider(hass, vac, cfg) == "ecovacs":
+        sensor = map_entity or cfg.get("map_entity") or _default_ecovacs_map_sensor(hass, vac)
+        if not sensor:
+            return None, "No Ecovacs Map Data geometry sensor was found; select one first"
+        return await _ecovacs_robot_align(
+            hass, vac, floor_name, sensor, dock_plan, room_overrides,
+        )
     try:
         resp = await hass.services.async_call(
             ROBOT_INTEGRATION, "get_vacuum_map_rooms", {"entity_id": vac},
@@ -2199,6 +2292,8 @@ async def _robot_align(hass, vac, floor_name, dock_plan=None):
     vol.Required("type"): "sextant/robot/align",
     vol.Required("vacuum"): str,
     vol.Required("floor"): str,
+    vol.Optional("map_entity"): str,
+    vol.Optional("room_overrides"): dict,
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -2209,9 +2304,14 @@ async def ws_robot_align(hass, connection, msg):
     vac = str(msg["vacuum"])
     if not vac.startswith("vacuum."):
         return _error(connection, msg, "vacuum must be a vacuum.* entity")
-    if not hass.services.has_service(ROBOT_INTEGRATION, "get_vacuum_map_rooms"):
+    cfg = ((get_layout(hass) or {}).get("robots") or {}).get(vac, {})
+    if (_robot_provider(hass, vac, cfg) == "roborock"
+            and not hass.services.has_service(ROBOT_INTEGRATION, "get_vacuum_map_rooms")):
         return _error(connection, msg, "The Roborock integration has no get_vacuum_map_rooms action; install the roborock override 2026.9.3.2 or later")
-    cfg, err = await _robot_align(hass, vac, str(msg["floor"]))
+    cfg, err = await _robot_align(
+        hass, vac, str(msg["floor"]), map_entity=msg.get("map_entity"),
+        room_overrides=msg.get("room_overrides"),
+    )
     if err:
         return _error(connection, msg, err)
     connection.send_result(msg["id"], _robot_public(hass, vac, cfg))
