@@ -926,7 +926,7 @@ class SextantLive extends LitElement {
     return html`<div class="pinsheet" role="dialog" aria-label="Quick pin: done">
       <div class="pinhead">
         <span class="pincheck"><ha-icon icon="mdi:check"></ha-icon></span>
-        <div><div class="muted small">Pin ${t.mark.id} · from ${t.mark.samples} cycle${t.mark.samples === 1 ? "" : "s"}</div><h3>${name} · ${where}</h3></div>
+        <div><div class="muted small">Pin ${t.mark.id} · from ${t.mark.samples} cycle${t.mark.samples === 1 ? "" : "s"}${t.mark.span_secs != null ? ` (${t.mark.span_secs} s)` : ""}</div><h3>${name} · ${where}</h3></div>
       </div>
       <div class="pinbody">
         ${rows.length ? html`
@@ -1011,7 +1011,7 @@ class SextantLive extends LitElement {
       const r = await callWS(this, this.hass, { type: "sextant/truth/mark", entity: ent, floor: this.floor, x: m.x, y: m.y });
       if (!r) return;
       this._truth = r;
-      toast(this, `Pin ${r.mark.id} recorded from ${r.mark.samples} cycles`);
+      toast(this, `Pin ${r.mark.id} recorded from ${r.mark.samples} cycles${r.mark.span_secs != null ? ` (${r.mark.span_secs} s)` : ""}`);
       this._loadMarks(ent);
       this.dispatchEvent(new CustomEvent("layout-changed"));
     })();

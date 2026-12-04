@@ -169,6 +169,8 @@ This is what gets a cat onto a couch - lying on it, the cat's own body
 makes the couch's outlets read about twice too far, while the pins still
 match.
 
+A pin uses the readings since the thing last moved, up to 5 minutes, so a longer wait gives a better pin; if it moved too recently the pin is refused until it has held still a bit longer.
+
 A pin keeps the readings as Bermuda gave them, before calibration and
 per-thing trims, and applies whatever corrections are in force each time
 it is used, so re-running calibration or changing the close-range fade

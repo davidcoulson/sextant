@@ -104,6 +104,29 @@ class Buffer:
             self._by_entity.pop(entity, None)
 
 
+# A cycle whose readings sit this far (median relative gap over the receivers
+# it shares) from the newest cycles' was taken somewhere else.
+MOVE_REL = 0.4
+
+
+def trailing_run(samples):
+    """``(kept, moved_t)``: the newest run of ``samples`` that agree with the
+    newest three, cut where the readings last jumped. ``moved_t`` is the time of
+    the last cycle left out (None when nothing was cut)."""
+    if len(samples) < 2:
+        return list(samples), None
+    ref = {}
+    for s in samples[-3:]:
+        for rx, d in (s.get("thing_vec") or {}).items():
+            ref.setdefault(rx, []).append(d)
+    ref = {rx: fingerprint._median(v) for rx, v in ref.items()}
+    for i in range(len(samples) - 1, -1, -1):
+        gaps = [abs(d - ref[rx]) / max(ref[rx], 1.0) for rx, d in (samples[i].get("thing_vec") or {}).items() if rx in ref]
+        if not gaps or fingerprint._median(gaps) > MOVE_REL:
+            return samples[i + 1:], samples[i]["t"]
+    return list(samples), None
+
+
 def rebase(samples, mult, rx_at, min_radius_m):
     """A mark's samples with the corrections in force NOW applied to their readings.
 

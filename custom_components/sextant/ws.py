@@ -630,10 +630,15 @@ async def ws_truth_mark(hass, connection, msg):
     samples = core._truth_buffer.samples(msg["entity"], since=since, floor=msg["floor"])
     if len(samples) < truth_mod.MIN_SAMPLES:
         return _error(connection, msg, f"Only {len(samples)} recent cycle(s) placed this thing on {msg['floor']}; wait a minute with it in place and try again")
+    # Only the readings since it last moved: earlier ones describe another spot.
+    samples, moved_t = truth_mod.trailing_run(samples)
+    if len(samples) < truth_mod.MIN_SAMPLES:
+        return _error(connection, msg, f"You moved {round(time.time() - moved_t)}s ago - hold still a bit longer ({len(samples)} cycle(s) since, need {truth_mod.MIN_SAMPLES})")
     store = await load_truth(hass)
     mark = {
         "id": int(store.get("next_id") or 1), "entity": msg["entity"], "floor": msg["floor"],
         "x": round(float(msg["x"]), 2), "y": round(float(msg["y"]), 2), "t": time.time(), "samples": samples,
+        "span_secs": round(samples[-1]["t"] - samples[0]["t"]),
     }
     store["next_id"] = mark["id"] + 1
     store.setdefault("marks", []).append(mark)

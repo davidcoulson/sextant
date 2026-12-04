@@ -174,3 +174,24 @@ def test_the_buffer_holds_its_points_as_tuples_the_collector_ignores():
     gc.collect()
     assert not gc.is_tracked(fj["weighted"]) and not gc.is_tracked(fj["weighted"][0])
     assert not gc.is_tracked(fj["bounds"])
+
+
+def _run(vals, t0=0.0):
+    return [{"t": t0 + 15 * i, "thing_vec": v} for i, v in enumerate(vals)]
+
+
+def test_trailing_run_cuts_the_walk_and_keeps_the_stand():
+    walk = [{"k": 0.5, "h": 7.0}] * 4
+    stand = [{"k": 7.0, "h": 0.6}] * 5
+    kept, moved_t = truth.trailing_run(_run(walk + stand))
+    assert len(kept) == 5 and moved_t == 45.0
+
+
+def test_trailing_run_stand_only_keeps_everything():
+    kept, moved_t = truth.trailing_run(_run([{"k": 3.0, "h": 4.0}, {"k": 3.2, "h": 3.9}, {"k": 2.9, "h": 4.1}, {"k": 3.1, "h": 4.0}]))
+    assert len(kept) == 4 and moved_t is None
+
+
+def test_trailing_run_leaves_too_few_after_a_fresh_move():
+    kept, moved_t = truth.trailing_run(_run([{"k": 0.5}] * 6 + [{"k": 7.0}] * 2))
+    assert len(kept) == 2 < truth.MIN_SAMPLES and moved_t == 75.0
