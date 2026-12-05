@@ -2190,6 +2190,10 @@ def _kf_step(x, P, meas, dt, r_var, a_var_move, a_var_still, moving, move_nis, h
 # one is logged every so often instead of every fifteen seconds.
 _cycle_error_last = None
 _cycle_error_count = 0
+# When the cycle last failed and the line of ours it failed in, for the diagnostics download
+# (which leaves the message out: it can name things and rooms).
+_cycle_error_at = None
+_cycle_error_where = None
 CYCLE_ERROR_REPEAT_EVERY = 40   # roughly every ten minutes at a 15 s cycle
 # thing -> cycles in a row its positioning has raised; rate-limits its log line.
 _thing_error_counts = {}
@@ -2349,8 +2353,12 @@ async def update_tracked_entities(hass):
             # elections was invisible for a day. Repeats of the same failure
             # are counted rather than repeated, so a persistent one does not
             # bury the log.
-            global _cycle_error_last, _cycle_error_count
+            global _cycle_error_last, _cycle_error_count, _cycle_error_at, _cycle_error_where
             message = f"{type(e).__name__}: {e}"
+            _cycle_error_at = time.time()
+            import traceback  # noqa: PLC0415 - only on a failure
+            ours = [f for f in traceback.extract_tb(e.__traceback__) if "/sextant/" in f.filename.replace("\\", "/")]
+            _cycle_error_where = f"{ours[-1].filename.replace(chr(92), '/').rsplit('/', 1)[-1]}:{ours[-1].lineno} in {ours[-1].name}" if ours else None
             if message == _cycle_error_last:
                 _cycle_error_count += 1
                 if _cycle_error_count % CYCLE_ERROR_REPEAT_EVERY == 0:
