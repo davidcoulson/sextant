@@ -9,6 +9,7 @@
  */
 import { LitElement, html, css, nothing } from "./lit.js";
 import { pointInPolygon } from "./sextant-map.js";
+import { debugInfo, reportUrl, copyText } from "./sextant-debug.js";
 import { sharedStyles, widgetStyles, fmtAge, fmtNum, toast, callWS, confirmAsync, uiField, uiSelect, uiSwitch, uiButton, sortFloors, thingName, proxyName, fmtLen, isImperial } from "./sextant-ui.js";
 
 // A far move is a room change to a room on the same floor whose outline is
@@ -415,7 +416,7 @@ class SextantHealth extends LitElement {
       case "advice":
         return html`<div class="page"><div class="cols">${this._renderAdvice()}${this._isAdmin() ? this._renderPinHealth() : nothing}</div></div>`;
       default:
-        return html`<div class="page"><div class="cols">${this._renderReceivers()}
+        return html`<div class="page"><div class="cols">${this._renderReceivers()}${this._renderProblem()}
           <details class="fold" ?hidden=${!this.expert}><summary>Diagnostics: proxy self-test, proxies against real fixes, Wi-Fi signal by room</summary><div class="cols">${this._renderSelftest()}${this._renderReport()}${this._renderWifiRooms()}</div></details></div></div>`;
     }
   }
@@ -633,6 +634,19 @@ class SextantHealth extends LitElement {
           </table></div>
         </div>`;
       }) : html`<p class="muted small">Runs the self-test (a few seconds) and reads the plan.</p>`}
+    </section>`;
+  }
+
+  // --- Reporting a problem --------------------------------------------------------
+
+  _renderProblem() {
+    return html`<section class="card">
+      <h3>Something wrong?</h3>
+      <div class="muted small">A report needs this browser's details, which HA's diagnostics file does not have, and that file too: Settings → Devices &amp; services → Sextant → ⋮ → Download diagnostics. It has counts and timings only, no names, addresses or plan.</div>
+      <div class="row">
+        ${uiButton({ label: "Report a problem", kind: "outline", icon: "mdi:github", onClick: () => window.open(reportUrl(debugInfo(this.hass, this.data)), "_blank", "noopener") })}
+        ${uiButton({ label: "Copy debug info", kind: "text", icon: "mdi:content-copy", onClick: async () => toast(this, (await copyText(debugInfo(this.hass, this.data))) ? "Debug info copied" : "Could not copy: use Report a problem") })}
+      </div>
     </section>`;
   }
 
