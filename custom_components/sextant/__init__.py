@@ -10638,6 +10638,13 @@ async def async_remove_config_entry_device(hass: HomeAssistant, entry, device_en
 async def async_unload_entry(hass: HomeAssistant, entry):
     """Remove a configuration entry"""
     _LOGGER.info("Attempting to offload platforms for entry: %s", entry.entry_id)
+    bucket = hass.data.setdefault(DOMAIN, {})
+    bucket["_unloading"] = True
+    if saving := bucket.get("_floor_rename_task"):
+        try:
+            await asyncio.shield(saving)
+        except Exception as e:  # noqa: BLE001 - a failed commit has already attempted rollback
+            _LOGGER.error("Floor rename failed during unload: %s", e)
 
     # The robot timer first: a pass must not publish into platforms torn down below.
     if stop_robots := hass.data.get("sextant_robot_tick_stop"):
@@ -10741,6 +10748,7 @@ async def async_unload_entry(hass: HomeAssistant, entry):
 async def async_setup_entry(hass, entry):
     """Set the integration from a configuration entry"""
     _LOGGER.info("async_setup_entry called")
+    hass.data.setdefault(DOMAIN, {}).update(_entry=entry, _unloading=False)
     # Truth marks double as fingerprint references; load them before the first cycle.
     try:
         store = await load_truth(hass)

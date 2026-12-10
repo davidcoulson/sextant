@@ -367,6 +367,15 @@ async def save_truth(hass, data: dict) -> None:
     await _truth_store(hass).async_save(data)
 
 
+async def save_truth_confirmed(hass, data: dict) -> None:
+    """Verify disk state: older HA Stores log write errors without raising."""
+    await save_truth(hass, data)
+    # A fresh reader must not return the writer's pending in-memory data.
+    saved = await Store(hass, STORAGE_VERSION, STORAGE_KEY_TRUTH).async_load()
+    if not await hass.async_add_executor_job(lambda: saved == data):
+        raise OSError("Truth marks were not persisted")
+
+
 # --- Learned fingerprint gains ----------------------------------------------
 
 def _fp_gain_store(hass) -> Store:

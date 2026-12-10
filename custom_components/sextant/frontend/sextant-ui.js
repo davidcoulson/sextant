@@ -150,8 +150,9 @@ export async function callWS(host, hass, message) {
 }
 
 /** An in-page yes/no dialog. Resolves true on OK, false on Cancel, Escape or a
- * click outside. Focus goes to the confirm button and returns to where it was. */
-export function confirmAsync(text, { ok = "OK", cancel = "Cancel", danger = false } = {}) {
+ * click outside. An optional input is focused first; otherwise the confirm
+ * button is focused. Focus returns to where it was when the dialog closes. */
+export function confirmAsync(text, { ok = "OK", cancel = "Cancel", danger = false, input = null } = {}) {
   return new Promise((resolve) => {
     const prev = document.activeElement;
     const overlay = document.createElement("div");
@@ -159,7 +160,7 @@ export function confirmAsync(text, { ok = "OK", cancel = "Cancel", danger = fals
     const box = document.createElement("div");
     box.setAttribute("role", "alertdialog");
     box.setAttribute("aria-modal", "true");
-    box.setAttribute("aria-label", "Confirm");
+    box.setAttribute("aria-label", input ? text : "Confirm");
     box.style.cssText = "background:var(--card-background-color,#fff);color:var(--primary-text-color,#000);border-radius:var(--ha-card-border-radius,12px);padding:16px 18px;max-width:480px;width:100%;max-height:80vh;overflow:auto;box-shadow:0 8px 28px rgba(0,0,0,0.4);font:inherit";
     const msg = document.createElement("div");
     msg.style.cssText = "white-space:pre-wrap;font-size:14px;margin-bottom:14px";
@@ -176,31 +177,34 @@ export function confirmAsync(text, { ok = "OK", cancel = "Cancel", danger = fals
     };
     const cancelBtn = mk(cancel, false), okBtn = mk(ok, true);
     row.append(cancelBtn, okBtn);
-    box.append(msg, row);
+    box.append(msg, ...(input ? [input] : []), row);
     overlay.appendChild(box);
     let done = false;
     const finish = (v) => {
       if (done) return;
       done = true;
-      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("keydown", onKey, { capture: true });
       overlay.remove();
       try { prev?.focus?.(); } catch { /* element gone */ }
       resolve(v);
     };
+    const accept = () => { if (!input || input.reportValidity()) finish(true); };
     function onKey(e) {
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(false); }
+      else if (e.key === "Enter" && e.target === input && !e.isComposing) { e.preventDefault(); accept(); }
       else if (e.key === "Tab") {
-        // Keep focus inside the two buttons.
+        const controls = input ? [input, cancelBtn, okBtn] : [cancelBtn, okBtn];
         e.preventDefault();
-        (document.activeElement === okBtn ? cancelBtn : okBtn).focus();
+        controls[(controls.indexOf(document.activeElement) + (e.shiftKey ? -1 : 1) + controls.length) % controls.length].focus();
       }
     }
-    okBtn.addEventListener("click", () => finish(true));
+    okBtn.addEventListener("click", accept);
     cancelBtn.addEventListener("click", () => finish(false));
     overlay.addEventListener("click", (e) => { if (e.target === overlay) finish(false); });
-    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("keydown", onKey, { capture: true });
     document.body.appendChild(overlay);
-    okBtn.focus();
+    (input || okBtn).focus();
+    input?.select();
   });
 }
 

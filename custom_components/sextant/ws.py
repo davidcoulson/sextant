@@ -14,10 +14,12 @@ message is meant to be shown to the user as is.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
 import math
+import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -36,8 +38,8 @@ from . import ecovacs as ecovacs_mod
 from .storage import (
     maps_dir,
     LAYOUT_LOCK, TRUTH_LOCK, KPI_LOCK, get_layout, get_layout_for_edit, get_layout_version, load_kpi_baselines, save_kpi_baselines,
-    load_truth, save_truth,
-    save_layout,
+    load_truth, save_truth, save_truth_confirmed,
+    save_layout, save_habits, save_wifi_heat,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -324,6 +326,168 @@ def _confine_spots(layout):
     from .zone_adjust import confine_spots  # noqa: PLC0415 - shapely is heavy
 
     return [name for floor in layout.get("floor") or [] for name in confine_spots(floor)]
+
+
+def _rename_floor_refs(value, old, new):
+    """Current references, not arbitrary matching names or historical recordings."""
+    if isinstance(value, dict):
+        if value.get("floor") == old:
+            value["floor"] = new
+        floors = value.get("floors")
+        if isinstance(floors, dict) and old in floors:
+            floors[new] = floors.pop(old)
+        for item in value.values():
+            _rename_floor_refs(item, old, new)
+    elif isinstance(value, list):
+        for item in value:
+            _rename_floor_refs(item, old, new)
+
+
+def _copy_renamed_floor_map(core, directory, old, new):
+    from pathlib import Path  # noqa: PLC0415
+
+    if not Path(directory).is_dir():
+        return []
+    files = sorted(core.list_map_files(directory))
+    key = core._map_key(old)
+    source = next((f for f in files if core._map_key(f) == key), None)
+    source = source or next((f for f in files if core._map_key(f).startswith(key)), None)
+    destinations = [f for f in files if core._map_key(f) == core._map_key(new)] if core._map_key(new) != key else []
+    if source is None:
+        if destinations:
+            raise ValueError(f"A map for {new!r} already exists; choose another floor name")
+        return []
+    path = core._safe_maps_child(directory, source, core._ALLOWED_MAP_EXTS)
+    if path is None:
+        raise ValueError("The floor's map is not a safe map file")
+    contents = path.read_bytes()
+    for destination in destinations:
+        target = core._safe_maps_child(directory, destination, core._ALLOWED_MAP_EXTS)
+        if target is None or target.read_bytes() != contents:
+            raise ValueError(f"A map for {new!r} already exists; choose another floor name")
+    if destinations:
+        return []
+    digest = core.hashlib.sha256(contents).hexdigest()[:16]
+    return core._install_floor_images(directory, [(new, path, digest)])
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "sextant/floor/rename",
+    vol.Required("floor"): str,
+    vol.Required("name"): str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_floor_rename(hass, connection, msg):
+    core = _core()
+    bucket = hass.data.setdefault(core.DOMAIN, {})
+    old, name = msg["floor"], msg["name"].strip()
+    if (not name or not core._map_key(name) or len(name) > 128
+            or any(c in "/\\" or ord(c) < 32 for c in name)
+            or name in (".", "..") or core._map_key(name) != core._map_key(f"{name}.png")):
+        return _error(connection, msg, "Use a non-empty floor name of at most 128 characters, without slashes or a file extension")
+    # Same lock order as an import moving a floor: no cycle can publish the old name midway.
+    async with core.FRAME_LOCK, LAYOUT_LOCK, TRUTH_LOCK:
+        if bucket.get("_unloading"):
+            return _error(connection, msg, "Sextant is unloading; try again after reload")
+        layout = get_layout_for_edit(hass)
+        floors = (layout or {}).get("floor") or []
+        floor = next((f for f in floors if f.get("name") == old), None)
+        if floor is None:
+            return _error(connection, msg, f"No floor named {old!r}; reload the page")
+        if any(f is not floor and core._map_key(f["name"]) == core._map_key(name) for f in floors):
+            return _error(connection, msg, f"There is already a floor named {name!r}")
+        if name == old:
+            return connection.send_result(msg["id"], {"name": name, "changed": False})
+        try:
+            truth = await load_truth(hass, strict=True)
+            def rename_truth():
+                detached = copy.deepcopy(truth)
+                _rename_floor_refs(detached, old, name)
+                return detached
+
+            renamed_truth = await hass.async_add_executor_job(rename_truth)
+            habits, heat = copy.deepcopy(core._habits), copy.deepcopy(core._wifi_heat)
+            floor_names = [f["name"] for f in floors]
+            for slots in habits.values():
+                for row in slots.values():
+                    for field in ("z", "s"):
+                        table = row.get(field) or {}
+                        for key in list(table):
+                            if core.habits_mod._floor_of(key, floor_names) == old:
+                                table[name + key[len(old):]] = table.pop(key)
+            cells = heat.get("cells") or {}
+            for key in list(cells):
+                if key.rsplit("|", 2)[0] == old:
+                    cells[name + key[len(old):]] = cells.pop(key)
+            floor["name"] = name
+            _rename_floor_refs(layout, old, name)
+            # Keep the old image for saved plans/history; installation is undoable until the save lands.
+            async def commit():
+                undo = await hass.async_add_executor_job(_copy_renamed_floor_map, core, maps_dir(hass), old, name)
+                writes = [("truth", save_truth_confirmed, renamed_truth, truth),
+                          ("habits", save_habits, habits, core._habits),
+                          ("Wi-Fi heat", save_wifi_heat, heat, core._wifi_heat)]
+                written = []
+                try:
+                    for label, save, after, before in writes:
+                        written.append((label, save, before))
+                        await save(hass, after)
+                    await save_layout(hass, layout)
+                except BaseException as error:
+                    failures = []
+                    try:
+                        for label, save, before in reversed(written):
+                            try:
+                                await save(hass, before)
+                            except Exception as restore_error:  # noqa: BLE001
+                                failures.append(f"{label}: {restore_error}")
+                    finally:
+                        await hass.async_add_executor_job(core._undo_floor_images, undo)
+                    if failures:
+                        raise RuntimeError(f"{error}; rollback failed for {'; '.join(failures)}") from error
+                    raise
+                core._set_truth_marks(renamed_truth["marks"])
+                core._habits.clear()
+                core._habits.update(habits)
+                core._wifi_heat.clear()
+                core._wifi_heat.update(heat)
+                for state in (core._wifi_store, core._last_seen, core.apitricords,
+                              hass.data.get(core.DOMAIN, {}).get("apitricords")):
+                    _rename_floor_refs(state, old, name)
+                core._frame_epoch[old] = core._frame_epoch.get(old, 0) + 1
+                core._truth_buffer.forget_floor(old)
+                try:
+                    await hass.async_add_executor_job(core._drop_backups, undo)
+                except OSError as e:
+                    _LOGGER.warning("Floor renamed, but old map backups could not be removed: %s", e)
+
+            # Cancellation must not release the locks while the stores are only partly renamed.
+            if bucket.get("_unloading"):
+                return _error(connection, msg, "Sextant is unloading; try again after reload")
+            entry = bucket.get("_entry")
+            saving = (entry.async_create_task(hass, commit(), "Sextant floor rename", eager_start=False)
+                      if entry is not None else asyncio.create_task(commit()))
+            bucket["_floor_rename_task"] = saving
+            try:
+                await asyncio.shield(saving)
+            except asyncio.CancelledError:
+                await saving
+                raise
+            finally:
+                bucket.pop("_floor_rename_task", None)
+        except Exception as e:  # noqa: BLE001 - preserve the old floor on a failed write
+            return _error(connection, msg, f"Floor not renamed: {e}")
+        try:
+            core.refresh_receivers_from_coords(hass, layout)
+        except Exception as e:  # noqa: BLE001 - calibration bookkeeping must not fail a saved rename
+            _LOGGER.debug("refresh_receivers_from_coords: %s", e)
+        maps = await hass.async_add_executor_job(
+            lambda: core.list_map_files(maps_dir(hass)) if os.path.isdir(maps_dir(hass)) else [])
+        connection.send_result(msg["id"], {
+            "name": name, "changed": True, "layout": layout, "maps": sorted(maps),
+            "version": get_layout_version(hass),
+        })
 
 
 @websocket_api.websocket_command({
@@ -2022,9 +2186,10 @@ async def ws_wifi_heat_clear(hass, connection, msg):
     """Start the signal map over: after moving or replacing access points,
     the old cells describe a network that is gone."""
     core = _core()
-    core._wifi_heat.clear()
-    core._wifi_heat.update(core.heat_mod.new_store())
-    await core.save_wifi_heat(hass, core._wifi_heat)
+    async with core.FRAME_LOCK:
+        core._wifi_heat.clear()
+        core._wifi_heat.update(core.heat_mod.new_store())
+        await core.save_wifi_heat(hass, core._wifi_heat)
     connection.send_result(msg["id"], {"cleared": True})
 
 
@@ -2514,7 +2679,7 @@ COMMANDS = (
     ws_wifi_heat, ws_wifi_heat_clear, ws_property, ws_site_set,
     ws_robot_list, ws_robot_align, ws_robot_dock, ws_robot_remove, ws_election_log_clear, ws_election_log_usage, ws_receiver_report, ws_interval_set,
     ws_radar_devices, ws_radar_targets,
-    ws_layout_get, ws_layout_save, ws_tuning_set, ws_thing_tune,
+    ws_layout_get, ws_layout_save, ws_floor_rename, ws_tuning_set, ws_thing_tune,
     ws_history_index, ws_history_get, ws_history_timeline, ws_history_clear, ws_thing_readings, ws_floor_bias_map,
     ws_calibration_status, ws_calibration_action, ws_selftest, ws_replay, ws_scanner_linking, ws_receivers, ws_beacon_links,
     ws_proxy_info,
