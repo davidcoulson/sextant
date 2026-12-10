@@ -7,6 +7,7 @@ import types
 
 import sextant  # noqa: F401
 from sextant import sensor as sn
+from sextant import storage as st
 from sextant.const import ACCURACY_ENTITY_ID, GLOBAL_ENTITY_IDS, UNTRACKED_ENTITY_ID
 
 from conftest import make_hass
@@ -91,6 +92,32 @@ def test_setup_nests_under_the_bermuda_device_when_it_can_find_one(tmp_path, mon
     run(sn.async_setup_entry(hass, None, add))
     assert hass.data["sextant_sensors"]["sensor.cat_sextant_floor"]._attr_device_info["via_device_id"] == dev.id
     assert sn.find_bermuda_via_device(hass, "dog") is None
+
+
+def test_robot_sensors_link_to_the_original_vacuum_at_setup_and_later(tmp_path, monkeypatch):
+    hass = _hass(tmp_path, tracked={"cat"})
+    _patch_bermuda(monkeypatch, hass)
+    run(st.save_layout(hass, {"robots": {
+        "vacuum.rocky": {"floor": "G", "fit": {"transform": {"scale": 1}}},
+        "vacuum.missing": {"floor": "G", "fit": {"transform": {"scale": 1}}},
+    }}))
+    dev = dr.async_get(hass).add({("roborock", "rocky")})
+    reg = er.async_get(hass)
+    reg.add("vacuum.rocky", platform="roborock", device_id=dev.id)
+    reg.add("sensor.vacuum_rocky_sextant_room", unique_id="sextant_room_vacuum_rocky")
+    added, add = _added()
+    run(sn.async_setup_entry(hass, None, add))
+    sensors = hass.data["sextant_sensors"]
+    assert "sensor.vacuum_rocky_sextant_room" in reg.entities
+    assert all(sensors[f"sensor.vacuum_rocky_{kind}"]._attr_device_info["via_device_id"] == dev.id
+               for kind, _ in sn.SENSOR_KINDS)
+    assert "via_device_id" not in sensors["sensor.vacuum_missing_sextant_room"]._attr_device_info
+    assert "via_device_id" not in sensors["sensor.cat_sextant_room"]._attr_device_info
+
+    for kind, _ in sn.SENSOR_KINDS:
+        sensors.pop(f"sensor.vacuum_rocky_{kind}")
+    sn.ensure_sensors_for_things(hass, ["vacuum_rocky"])
+    assert sensors["sensor.vacuum_rocky_sextant_floor"]._attr_device_info["via_device_id"] == dev.id
 
 
 def test_setup_migrates_renamed_kinds_and_removes_legacy_and_stale_entries(tmp_path, monkeypatch):

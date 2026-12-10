@@ -11,6 +11,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import ACCURACY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, FIT_ATTRIBUTES, GLOBAL_ENTITY_IDS, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID  # single source of truth (shared with __init__)
 from . import bermuda_source
+from .storage import get_layout
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -101,7 +102,7 @@ def ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors):
     permanently dead (updates are dropped when the cache has no object).
     async_add_entities re-claims the registry entry via unique_id.
     """
-    # Resolve the Bermuda parent (a full entity-registry scan) ONLY when a
+    # Resolve the source parent (Bermuda needs a full registry scan) ONLY when a
     # sensor actually needs creating. In steady state every sensor is already
     # cached, so this returns before touching the registry — the old
     # unconditional scan here ran on every state_changed event and stalled HA
@@ -110,7 +111,13 @@ def ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors):
                if f"sensor.{entity}_{suffix}" not in sensors_cache]
     if not missing:
         return
-    via_device = find_bermuda_via_device(hass, entity)
+    from . import robot_thing  # noqa: PLC0415 - sensor.py imports this package
+    robots = (get_layout(hass) or {}).get("robots") or {}
+    vacuum = next((vac for vac in robots if robot_thing(vac) == entity), None)
+    entry = er.async_get(hass).async_get(vacuum) if vacuum else None
+    via_device = entry.device_id if entry and entry.device_id and dr.async_get(hass).async_get(entry.device_id) else None
+    if not via_device and not vacuum:
+        via_device = find_bermuda_via_device(hass, entity)
     for suffix, label in missing:
         entity_id = f"sensor.{entity}_{suffix}"
         sensor = CustomDistanceSensor(f"{entity} {label}", f"{suffix}_{entity}", entity_id, entity, via_device,
@@ -325,7 +332,7 @@ class CustomDistanceSensor(SensorEntity, RestoreEntity):
         # Group each tracked device's Sextant sensors under their own device rather
         # than one shared bucket. All four sensors for
         # a tracked device share the same identifier, so they land together, and
-        # via_device nests that device under its Bermuda thing device.
+        # via_device nests that device under its source device.
         if device_key:
             info = DeviceInfo(
                 identifiers={("sextant", device_key)},
@@ -750,7 +757,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     cleanup_legacy_sextant_entities(hass)
     migrate_renamed_sensor_kinds(hass)
 
-    entities = get_filtered_entities(hass)
+    from . import robot_things  # noqa: PLC0415 - sensor.py imports this package
+    entities = sorted(set(get_filtered_entities(hass)) | set(robot_things(get_layout(hass))))
     _LOGGER.info(f"Creating sensors for entities: {entities}")
     normalize_sextant_registry_entity_ids(hass, entities)
 
