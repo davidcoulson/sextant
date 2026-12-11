@@ -1650,7 +1650,7 @@ class SextantEdit extends LitElement {
         <div class="classes">
           <div class="muted small">Takes which things? None picked means any of them. A bedside table is for a phone, a watch and keys; a cat bed is for the cat.</div>
           <div class="classpick">${this._classPicker(item)}</div>
-          <div class="muted small">A ringed group goes together: pick Person or Pet and its kinds count too, shown without the grey background.</div>
+          <div class="muted small">A ringed group goes together: pick Person or Pet and its kinds count too, shown without the grey background. Person also takes a person's phone and watch.</div>
         </div>
         ${uiSwitch({ label: "On (off: ignored everywhere, kept for next time - a Christmas tree in January)", checked: !item.off, onChange: (v) => this._edit("off", v ? undefined : true) })}
         ${this._locks.subzone ? nothing : this._renderSpotSize(item, f)}

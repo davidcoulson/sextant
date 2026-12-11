@@ -8966,8 +8966,9 @@ def _elect_subzone(entity, floor_name, zone, zone_locked, point, kf_state, sub_p
     """
     now = time.time() if now is None else now
     cls = thing_class(layout, entity)
+    for_person = speaks_for_person(layout, entity, cls)
     polys = [(sid, parent, poly) for sid, parent, poly, allowed in sub_polys
-             if parent == zone and spot_accepts(allowed, cls)]
+             if parent == zone and spot_accepts(allowed, cls, for_person)]
     st = _subzone_state.get(entity)
     if st is None or st.get("floor") != floor_name or st.get("zone") != zone:
         st = _subzone_state[entity] = _new_subzone_state(floor_name, zone, now)
@@ -9409,11 +9410,21 @@ CLASS_FAMILIES = {
 }
 
 
-def spot_accepts(allowed, cls) -> bool:
-    """Whether a spot restricted to `allowed` takes a thing of class `cls`."""
+def spot_accepts(allowed, cls, for_person=False) -> bool:
+    """Whether a spot restricted to `allowed` takes a thing of class `cls`;
+    ``for_person`` (speaks_for_person) lets Person take someone's phone or watch."""
     if not allowed:
         return True
-    return cls in allowed or any(cls in CLASS_FAMILIES.get(a, ()) for a in allowed)
+    return (cls in allowed or any(cls in CLASS_FAMILIES.get(a, ()) for a in allowed)
+            or (for_person and "person" in allowed))
+
+
+def speaks_for_person(layout, entity, cls) -> bool:
+    """Whether this thing stands for a person, not a pet (their phone, their watch): a spot
+    asking for Person takes it, since people are placed by what they carry (issue 397)."""
+    owner = (layout.get("thing_owners") or {}).get(entity) if isinstance(layout, dict) else None
+    return (isinstance(owner, str) and owner.startswith("person.") and cls not in rooms_mod.PET_CLASSES
+            and persons_mod.locates_owner(layout, entity, cls))
 
 
 def _floor_sub_zone_polygons(hass, data, entity, floor_name):
@@ -9475,9 +9486,11 @@ def find_sub_zone_for_point(hass, data, entity, floor_name, point):
     Returns (sub_zone_name, parent_zone_name); ("unknown", None) when the point
     is in no sub-zone.
     """
-    cls = thing_class((data[0] or {}).get("data") if data else None, entity)
+    layout = (data[0] or {}).get("data") if data else None
+    cls = thing_class(layout, entity)
+    for_person = speaks_for_person(layout, entity, cls)
     for sub_id, parent_id, polygon, allowed in _floor_sub_zone_polygons(hass, data, entity, floor_name):
-        if not spot_accepts(allowed, cls):
+        if not spot_accepts(allowed, cls, for_person):
             continue
         if polygon.covers(point):
             return sub_id, parent_id
