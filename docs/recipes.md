@@ -810,8 +810,8 @@ hours_to_show: 12
   tracker with its own `last_seen` attribute (Life360, Google Maps) is dated
   by that when it is older than Home Assistant's time for the tracker.
 - **A restart re-stamps every restored entity as fresh**, so a tracker that
-  is frozen looks alive for `gps_stale_secs` after each restart. Put the
-  source you trust most first.
+  is frozen and has no `last_seen` of its own looks alive for
+  `gps_stale_secs` after each restart. Put the source you trust most first.
 - **`last_heard` is not recorded** (it moves every few minutes while a thing
   is heard); `presence` is, so history and the logbook show a thing
   going quiet and coming back.

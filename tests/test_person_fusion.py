@@ -158,6 +158,9 @@ def test_sextant_times_each_fix_itself():
     states[phone] = state("not_home", {**GPS, "latitude": 51.54}, ago=2)
     assert fix_at() == NOW - 20
     assert "fix_at" not in persons.usable_gps(states.get, LAYOUT, "person.robin", NOW)[0][0]   # no clock kept, none told
+    # Life360 calls the same old fix home now (a zone redrawn): its last_seen dates it, not the write.
+    states[phone] = state("home", {**GPS, "last_seen": (NOW_DT - timedelta(seconds=600)).isoformat()}, ago=1)
+    assert fix_at() == NOW - 600
 
 
 def test_coordinates_left_out_of_one_write_are_the_ones_the_fix_had():

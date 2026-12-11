@@ -9507,7 +9507,8 @@ SIGNAL_BPS_UPDATE = "sextant_positions_updated"
 
 # The row fields a map-only subscriber (sextant-map-card with circles off)
 # reads; ``sextant/subscribe`` with ``detail: false`` sends only these.
-SLIM_ROW_KEYS = ("ent", "cords", "zone", "sub_zone", "floor", "conf", "updated", "outside", "presence", "kind", "class", "heading")
+SLIM_ROW_KEYS = ("ent", "cords", "zone", "sub_zone", "floor", "conf", "updated", "outside", "presence", "kind", "class", "heading",
+                 "since", "spot_since")   # the time in the room or spot on each dot's label (dotLabel)
 
 
 def _round_floats(value, places=2):

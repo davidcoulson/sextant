@@ -580,7 +580,10 @@ def usable_gps(get_state, layout, person, now, stale_secs=GPS_STALE_SECS, fixes=
                 # showing them gone, and with a new time it would show them gone after a later sighting.
                 place = kept[0]
                 info.update({k: kept[2][k] for k in ("latitude", "longitude", "accuracy", "reported")})
-            info["fix_at"] = None if kept is None else kept[1] if kept[0] == place else info["updated"]
+            # A new place is timed from its write, or from the tracker's own last_seen when that is
+            # older (judge_source): a zone redrawn round an old fix is no new fix.
+            new_at = min(t for t in (info["updated"], info["reported"]) if t is not None) if info["updated"] is not None else None
+            info["fix_at"] = None if kept is None else kept[1] if kept[0] == place else new_at
             fixes[eid] = (place, info["fix_at"], info)
         usable.append(info)
     return usable, ignored
