@@ -51,6 +51,28 @@ def test_a_tracker_that_stopped_reporting_is_stale():
     assert not ok and reason.startswith("no report for 144.0 h")
 
 
+def test_a_polled_tracker_is_dated_by_its_own_last_seen():
+    """Life360 writes the tracker on a poll, so Home Assistant's times are
+    fresh while the phone last sent a fix three hours ago. That fix is stale,
+    and it is no word that someone left after BLE last heard them."""
+    seen = (NOW_DT - timedelta(hours=3)).isoformat()
+    ok, reason, _ = persons.judge_source("device_tracker.t", state("not_home", {**GPS, "last_seen": seen}), NOW, stale_secs=7200)
+    assert not ok and reason.startswith("no report for 3.0 h")
+    info = persons.judge_source("device_tracker.t", state("not_home", {**GPS, "last_seen": seen}), NOW, stale_secs=86400)[2]
+    assert info["reported"] == NOW - 3 * 3600 and not persons.gps_left(info, NOW - 600, HOME)
+    # A datetime attribute counts the same.
+    info = persons.judge_source("device_tracker.t", state("not_home", {**GPS, "last_seen": NOW_DT - timedelta(hours=1)}), NOW)[2]
+    assert info["reported"] == NOW - 3600
+
+
+def test_a_last_seen_that_cannot_be_trusted_is_ignored():
+    """Ahead of Home Assistant's time (a fast clock), unparseable, or with no
+    time zone: Home Assistant's own time stands."""
+    for bad in ((NOW_DT + timedelta(hours=1)).isoformat(), "yesterday", "2026-09-24T18:00:00", 12345, None):
+        info = persons.judge_source("device_tracker.t", state("not_home", {**GPS, "last_seen": bad}), NOW)[2]
+        assert info["reported"] == NOW - 60
+
+
 def test_a_zone_only_tracker_still_gives_its_zone():
     ok, _, info = persons.judge_source("device_tracker.t", state("Hill College Dorm"), NOW)
     assert ok and info["zone"] == "Hill College Dorm" and info["latitude"] is None
@@ -136,6 +158,9 @@ def test_sextant_times_each_fix_itself():
     states[phone] = state("not_home", {**GPS, "latitude": 51.54}, ago=2)
     assert fix_at() == NOW - 20
     assert "fix_at" not in persons.usable_gps(states.get, LAYOUT, "person.robin", NOW)[0][0]   # no clock kept, none told
+    # Life360 calls the same old fix home now (a zone redrawn): its last_seen dates it, not the write.
+    states[phone] = state("home", {**GPS, "last_seen": (NOW_DT - timedelta(seconds=600)).isoformat()}, ago=1)
+    assert fix_at() == NOW - 600
 
 
 def test_coordinates_left_out_of_one_write_are_the_ones_the_fix_had():

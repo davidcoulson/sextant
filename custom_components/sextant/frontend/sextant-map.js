@@ -559,6 +559,18 @@ export function shortAge(seconds) {
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
 }
 
+/** A thing dot's label: "Robin · 20m" for how long it has been in its spot (else its room),
+ * "Robin · 3m ago" for a ghost. Under a minute the name alone, so it does not tick every cycle. */
+export function dotLabel(thing, ghost, age, now = Date.now() / 1000) {
+  const name = thing.label || thing.ent;
+  if (ghost) return `${name} · ${shortAge(age)} ago`;
+  // Outside, a held spot is no stay: since is the spell outside then.
+  const inSpot = !thing.outside && thing.sub_zone && thing.sub_zone !== "unknown";
+  const since = inSpot ? (thing.spot_since ?? thing.since) : thing.since;
+  const stay = typeof since === "number" && since > 0 ? now - since : 0;
+  return stay >= 60 ? `${name} · ${shortAge(stay)}` : name;
+}
+
 /** How long since a thing's last fix, and whether that makes it a ghost. */
 export function staleness(thing, staleAfter, now = Date.now() / 1000) {
   const age = typeof thing?.updated === "number" ? Math.max(0, now - thing.updated) : 0;
@@ -2403,7 +2415,7 @@ export class SextantMap {
         ctx.textAlign = "center"; ctx.textBaseline = "middle";
         ctx.fillText((t.label || t.ent).slice(0, 2).toUpperCase(), t.cords[0], t.cords[1]);
       }
-      const label = ghost ? `${t.label || t.ent} · ${shortAge(age)} ago` : (t.label || t.ent);
+      const label = dotLabel(t, ghost, age);
       // With one thing picked out, the others keep their faded dots and lose their names.
       if (focused || (!focus && (this.options.labels || ghost))) {
         this._label(ctx, label, t.cords[0], t.cords[1] + r + 9 / k, focused ? 13 : 11, 0.9, null,
