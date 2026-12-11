@@ -634,6 +634,25 @@ state_content:
   - floor
 ```
 
+### A person on a phone's home screen
+
+The Home Assistant app's widgets (Entities or Sensors on iPhone, Entity
+State on Android) show a sensor's state and nothing else, so put the whole
+line in one: "Office since 3:15 PM", "Away since 8:12 AM". A template sensor
+(Settings → Devices & services → Helpers → Template → Sensor) with this state:
+
+```jinja
+{% set e = 'sensor.robin_smith_sextant_person_location' %}
+{% set s = state_attr(e, 'since') %}
+{% set s = s if s is number else as_timestamp(states[e].last_changed, 0) %}
+{% set where = states(e) | replace('_', ' ') %}
+{{ where[:1] | upper ~ where[1:] }} since {{ s | timestamp_custom('%-I:%M %p') }}
+```
+
+`since` is when they came into the room, and it survives a restart. Away
+from home there is none, so the line falls back to when the sensor last
+changed, which a restart resets. Use `%H:%M` for a 24-hour clock.
+
 ### The pets at a glance
 
 ```yaml
@@ -787,7 +806,9 @@ hours_to_show: 12
 - **GPS sources are per person and in order** (the People card on the Things
   page). A source that is unknown, unavailable, or has not reported for
   `gps_stale_secs` (two hours by default, on the Tuning page) is passed over;
-  the sensor's `gps_ignored` attribute and the card say which and why.
+  the sensor's `gps_ignored` attribute and the card say which and why. A
+  tracker with its own `last_seen` attribute (Life360, Google Maps) is dated
+  by that when it is older than Home Assistant's time for the tracker.
 - **A restart re-stamps every restored entity as fresh**, so a tracker that
   is frozen looks alive for `gps_stale_secs` after each restart. Put the
   source you trust most first.

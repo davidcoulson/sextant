@@ -473,6 +473,20 @@ def gps_sources(layout, person) -> list[str]:
     return [x for x in lst if isinstance(x, str) and x.startswith("device_tracker.")] if isinstance(lst, list) else []
 
 
+def tracker_seen(attrs):
+    """A tracker's own ``last_seen`` attribute (Life360, Google Maps) as epoch
+    seconds, or None: missing, unparseable, or without a time zone."""
+    seen = (attrs or {}).get("last_seen")
+    if isinstance(seen, str):
+        try:
+            seen = datetime.fromisoformat(seen)
+        except ValueError:
+            return None
+    if not isinstance(seen, datetime) or seen.tzinfo is None:
+        return None
+    return valid_time(seen.timestamp())
+
+
 def judge_source(entity_id, state, now, stale_secs=GPS_STALE_SECS):
     """Whether one tracker is usable right now: ``(ok, reason, info)``.
 
@@ -490,6 +504,11 @@ def judge_source(entity_id, state, now, stale_secs=GPS_STALE_SECS):
     attrs = getattr(state, "attributes", None) or {}
     stamps = [t for t in (getattr(state, "last_reported", None), getattr(state, "last_updated", None)) if t is not None]
     reported = max((t.timestamp() if hasattr(t, "timestamp") else float(t)) for t in stamps) if stamps else None
+    # A polled tracker (Life360, Google Maps) may be written again with every poll; its own
+    # last_seen says when the phone last sent a fix. Only ever makes the fix older: a fast clock is no news.
+    seen = tracker_seen(attrs)
+    if seen is not None and (reported is None or seen < reported):
+        reported = seen
     if reported is not None and now - reported > stale_secs:
         return False, f"no report for {(now - reported) / 3600:.1f} h", None
     lat, lon = attrs.get("latitude"), attrs.get("longitude")

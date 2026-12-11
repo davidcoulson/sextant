@@ -42,6 +42,18 @@ test("ages read as the shortest honest phrase", () => {
   assert.deepEqual([45, 180, 7300, 200000].map(shortAge), ["45s", "3m", "2h", "2d"]);
 });
 
+import { dotLabel } from "../../custom_components/sextant/frontend/sextant-map.js";
+
+test("a dot's label says how long it has been there, in its spot if it has one", () => {
+  const now = 10_000;
+  assert.equal(dotLabel({ label: "Robin", since: now - 1200 }, false, 0, now), "Robin · 20m");
+  assert.equal(dotLabel({ label: "Robin", since: now - 7300, sub_zone: "Desk", spot_since: now - 180 }, false, 0, now), "Robin · 3m");
+  assert.equal(dotLabel({ label: "Robin", since: now - 7300, sub_zone: "unknown", spot_since: now - 180 }, false, 0, now), "Robin · 2h");
+  assert.equal(dotLabel({ label: "Robin", since: now - 30 }, false, 0, now), "Robin");   // under a minute: no ticking
+  assert.equal(dotLabel({ ent: "robin" }, false, 0, now), "robin");                       // no since (a scrubbed history point)
+  assert.equal(dotLabel({ label: "Robin", since: now - 1200 }, true, 300, now), "Robin · 5m ago");
+});
+
 // --- right-angle snapping and squaring -----------------------------------------------
 import { snapCorner, squareUp, ORTHO_SNAP_DEG } from "../../custom_components/sextant/frontend/sextant-map.js";
 
