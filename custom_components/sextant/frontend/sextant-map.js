@@ -564,7 +564,9 @@ export function shortAge(seconds) {
 export function dotLabel(thing, ghost, age, now = Date.now() / 1000) {
   const name = thing.label || thing.ent;
   if (ghost) return `${name} · ${shortAge(age)} ago`;
-  const since = thing.sub_zone && thing.sub_zone !== "unknown" ? (thing.spot_since ?? thing.since) : thing.since;
+  // Outside, a held spot is no stay: since is the spell outside then.
+  const inSpot = !thing.outside && thing.sub_zone && thing.sub_zone !== "unknown";
+  const since = inSpot ? (thing.spot_since ?? thing.since) : thing.since;
   const stay = typeof since === "number" && since > 0 ? now - since : 0;
   return stay >= 60 ? `${name} · ${shortAge(stay)}` : name;
 }

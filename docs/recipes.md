@@ -643,13 +643,14 @@ line in one: "Office since 3:15 PM", "Away since 8:12 AM". A template sensor
 
 ```jinja
 {% set e = 'sensor.robin_smith_sextant_person_location' %}
-{% set s = state_attr(e, 'since') %}
+{% set s = state_attr(e, 'spot_since') if state_attr(e, 'spot') else state_attr(e, 'since') %}
 {% set s = s if s is number else as_timestamp(states[e].last_changed, 0) %}
 {% set where = states(e) | replace('_', ' ') %}
 {{ where[:1] | upper ~ where[1:] }} since {{ s | timestamp_custom('%-I:%M %p') }}
 ```
 
-`since` is when they came into the room, and it survives a restart. Away
+`spot_since` is when they came to the spot the sensor names, `since` when
+they came into the room when it names no spot; both survive a restart. Away
 from home there is none, so the line falls back to when the sensor last
 changed, which a restart resets. Use `%H:%M` for a 24-hour clock.
 
