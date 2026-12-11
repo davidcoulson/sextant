@@ -2178,6 +2178,24 @@ def test_a_family_class_takes_its_members():
     assert _settle("meg", BEDSIDE, polys, layout) == ("unknown", "Bedroom")
 
 
+def test_person_takes_what_stands_for_a_person():
+    """Issue 397: a spot asking for Person takes Paul's phone and watch, not his keys, a cat's
+    collar or a phone nobody owns; a spot asking for Phone is untouched."""
+    sofa = [("Sofa", "Bedroom", _class_polys()[0][2], frozenset({"person"}))]
+    layout = {"tuning": {"subzone_switch_secs": 20.0, "zone_prob_smoothing": 0.6},
+              "thing_classes": {"pauls_phone": "phone", "pauls_watch": "watch", "pauls_keys": "keys",
+                                "lone_phone": "phone", "meg": "cat", "his_tag": "keys"},
+              "thing_owners": {"pauls_phone": "person.paul", "pauls_watch": "person.paul",
+                               "pauls_keys": "person.paul", "meg": "person.meg", "his_tag": "person.paul"},
+              "thing_locates_owner": {"his_tag": True}}
+    for entity in ("pauls_phone", "pauls_watch", "his_tag"):
+        assert _settle(entity, BEDSIDE, sofa, layout) == ("Sofa", "Bedroom"), entity
+    for entity in ("pauls_keys", "lone_phone", "meg"):
+        assert _settle(entity, BEDSIDE, sofa, layout) == ("unknown", "Bedroom"), entity
+    assert sextant.spot_accepts(frozenset({"man"}), "phone", True) is False
+    assert sextant.spot_accepts(frozenset({"phone"}), "phone", True) is True
+
+
 def test_a_specific_class_is_not_satisfied_by_the_family():
     """A spot asking for Man is not met by something classed merely Person."""
     assert sextant.spot_accepts(frozenset({"man"}), "person") is False
