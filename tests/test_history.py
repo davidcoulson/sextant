@@ -549,3 +549,41 @@ def test_recent_points_is_a_lazy_full_resolution_view():
     assert [p[0] for p in pts] == [1120.0, 1180.0, 1240.0]
     assert pts[-1] == newest and pts[0][0] == 1120.0
     assert h.recent_points("nobody", 0) is None
+
+
+# --------------------------------------------------------------------------- #
+# A trail something else has already drawn (a robot's real path)
+# --------------------------------------------------------------------------- #
+def test_a_drawn_path_keeps_the_points_the_gate_would_drop():
+    # record() keeps a fix only once it has moved min_move_m, which is right
+    # for a BLE fix and wrong for a robot's zigzag: the shape IS the trail.
+    h = hist()
+    for i in range(20):
+        h.record_path(ENT, 1000 + i, 1.0 + i * 0.01, 2.0, FLOOR, SCALE)
+    assert len(all_points(h)["gap"]) == 20
+
+
+def test_a_drawn_path_breaks_the_line_on_another_floor():
+    # The two points live in different pixel frames: drawing them joined would
+    # put a line through the ceiling.
+    h = hist()
+    h.record_path(ENT, 1000, 1.0, 2.0, FLOOR, SCALE)
+    h.record_path(ENT, 1001, 1.0, 2.0, "Upstairs", SCALE)
+    assert all_points(h)["gap"] == [H.GAP_FRAME, H.GAP_FRAME]
+
+
+def test_a_drawn_path_survives_the_flush():
+    h = hist()
+    h.record_path(ENT, 1000, 1.0, 2.0, FLOOR, SCALE)
+    assert len(h._pending) == 1
+
+
+def test_last_ts_is_the_newest_kept_point():
+    # The trail asks for it so a fix kept after its read watermark is where the
+    # next batch starts, instead of appending behind it.
+    h = hist()
+    assert h.last_ts(ENT) is None
+    h.record_path(ENT, 1000, 1.0, 2.0, FLOOR, SCALE)
+    h.record_path(ENT, 1005, 1.1, 2.0, FLOOR, SCALE)
+    assert h.last_ts(ENT) == 1005
+    assert h.last_ts("nobody") is None

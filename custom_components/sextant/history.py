@@ -261,6 +261,45 @@ class PositionHistory:
         self.cfg = cfg
 
     # --- recording ---------------------------------------------------------
+    def record_path(self, ent, ts, x_m, y_m, floor, scale, zone=None):
+        """Keep one point of a trail something else has already drawn.
+
+        ``record`` gates on movement and time, which is right for a fix that
+        arrives on its own but wrong for a robot's real path: the zigzag IS
+        the shape, and a gate would straighten it. The caller spreads the
+        points over the time they were drawn, so the scrubber still walks it.
+        """
+        if not self.cfg.get("enabled", True):
+            return False
+        ts, x_m, y_m = _finite(ts), _finite(x_m), _finite(y_m)
+        if ts is None or x_m is None or y_m is None:
+            return False
+        track = self.tracks.get(ent)
+        if track is None:
+            track = self.tracks[ent] = _Track()
+        fi = track.floor_index(floor, scale)
+        zi = track.zone_index(zone)
+        si = track.spot_index(None)
+        gap = 0
+        last = track.last_kept
+        if last is None or ts < last[0]:
+            if last is not None:
+                track.reset()          # the clock stepped backwards
+            gap = GAP_FRAME
+            fi = track.floor_index(floor, scale)
+            zi = track.zone_index(zone)
+            si = track.spot_index(None)
+        elif fi != last[3]:
+            gap = GAP_FRAME           # different pixel frame: break the line
+        if track.force_gap:
+            gap = GAP_DROPOUT
+            track.force_gap = False
+        track.append(ts, x_m, y_m, fi, gap, zi, si)
+        self._queue(ent, ts, x_m, y_m, track.floors[fi], track.scales[fi], gap,
+                    track.zones[zi], track.spots[si])
+        track.evict(self.cfg["max_age"], self.cfg["max_points"], ts)
+        return True
+
     def record(self, ent, ts, x_m, y_m, floor, scale, zone=None, spot=None):
         """Keep this fix if it clears the gate. Returns True when kept.
 
@@ -355,6 +394,17 @@ class PositionHistory:
         now = time.time() if now is None else now
         for track in self.tracks.values():
             track.evict(self.cfg["max_age"], self.cfg["max_points"], now)
+
+    def last_ts(self, ent):
+        """When this thing's newest kept point was recorded, or None.
+
+        A trail is stamped over the time since the previous read; a fix kept
+        later than that (a placement publish, a restore) is where the next
+        batch has to start, or the append would step back through it and the
+        clock-order guard would answer by clearing the track.
+        """
+        track = self.tracks.get(ent)
+        return track.last_kept[0] if track is not None and track.last_kept else None
 
     def mark_gap(self, ent):
         """The next point for this thing starts a new polyline.
