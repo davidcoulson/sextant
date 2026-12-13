@@ -9874,6 +9874,7 @@ def _push_payload(hass):
     dom = hass.data.get(DOMAIN, {}) if isinstance(getattr(hass, "data", None), dict) else {}
     return {
         "stamp": time.time(),
+        "layout_version": get_layout_version(hass),   # a card drawing the layout reloads when it moves on
         "positions": [_wire_row(r) for r in dom.get("apitricords") or []],
         "offline_receivers": list(dom.get("rl_offline") or []),
         # mmWave radar targets on the plan: {floor, cords, radar_name, thing,

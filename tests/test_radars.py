@@ -868,6 +868,9 @@ def test_target_list_has_no_fixed_slot_count():
     assert [i for i, *_ in radars.read_targets(spec, lambda e: state(four), 6.0)] == [1, 2, 3, 4]
 
 
+def test_the_push_names_the_layout_version_so_a_card_can_reload(tmp_path):
+    hass, _ = _hass(tmp_path)
+    assert sextant._slim_payload(sextant._push_payload(hass))["layout_version"] == st.get_layout_version(hass)
 def test_a_rooms_presence_sensor_counts_with_no_radar_on_the_plan(tmp_path):
     hass, states = _hass(tmp_path)
     layout = st.get_layout(hass)

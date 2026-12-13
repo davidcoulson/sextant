@@ -71,6 +71,7 @@ class SextantMapCard extends LitElement {
   _subscribe() {
     subscribePositions(this, (payload) => {
       this._positions = payload;
+      if (payload.layout_version != null && this._data?.version != null && payload.layout_version !== this._data.version && !this._loading) this._load();
       if (this._config?.follow && this._config.entities?.length) {
         const first = payload.positions?.find((p) => p.ent === this._config.entities[0]);
         if (first?.floor && first.floor !== this._floor) this._floor = first.floor;
