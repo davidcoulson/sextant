@@ -58,3 +58,8 @@ it ([Hardware](hardware.md#what-every-proxy-runs)).
 Device integration (their IRK) and appear in Bermuda automatically. The
 heard list labels other Apple adverts by type so you can tell AirPods from
 an iPhone from a Find My tag before tracking anything.
+
+Bermuda's own *Select Devices* list skips Private BLE devices on purpose, so
+a phone added by its IRK (through Home Assistant's form or Sextant's
+Things → Add, which runs the same one) will not be in it. That is expected:
+if the phone has a position in Sextant, it is being tracked.
