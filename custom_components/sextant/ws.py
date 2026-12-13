@@ -182,7 +182,7 @@ def _tidy_device_name(name: str) -> str:
 @websocket_api.async_response
 async def ws_layout_get(hass, connection, msg):
     core = _core()
-    layout = get_layout(hass)
+    layout, version = get_layout(hass), get_layout_version(hass)   # together: an edit during the awaits below must not tag old geometry with its version
     maps_path = maps_dir(hass)
     icons_path = hass.config.path("www/sextant_icons")
     try:
@@ -211,7 +211,7 @@ async def ws_layout_get(hass, connection, msg):
     tracked = set(tracked) | set(robot_names)   # every robot, lined up or not, as the sweep has it
     connection.send_result(msg["id"], {
         "layout": layout if isinstance(layout, dict) else None,
-        "version": get_layout_version(hass),
+        "version": version,
         "maps": sorted(maps),
         "icons": icons,
         "entities": sorted(tracked),
