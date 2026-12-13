@@ -435,6 +435,13 @@ export function snapToVertex(p, rooms, radius) {
 
 const OBJECT_URLS = new Map(); // authenticated image path -> object URL, per page load
 
+// A plan's URL carries ?v=<map_sha>: a new revision frees the blob of the one it replaces.
+function cacheObjectUrl(url, objectUrl) {
+  const path = url.split("?")[0];
+  for (const [k, v] of OBJECT_URLS) if (k !== url && k.split("?")[0] === path) { URL.revokeObjectURL(v); OBJECT_URLS.delete(k); }
+  OBJECT_URLS.set(url, objectUrl);
+}
+
 async function resolveImageUrl(url, authFetch) {
   if (!authFetch || !url.startsWith("/api/")) return url;
   const cached = OBJECT_URLS.get(url);
@@ -442,7 +449,7 @@ async function resolveImageUrl(url, authFetch) {
   const resp = await authFetch(url);
   if (!resp.ok) throw new Error(`map image ${resp.status}`);
   const objectUrl = URL.createObjectURL(await resp.blob());
-  OBJECT_URLS.set(url, objectUrl);
+  cacheObjectUrl(url, objectUrl);
   return objectUrl;
 }
 

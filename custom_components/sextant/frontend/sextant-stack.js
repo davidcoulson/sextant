@@ -56,6 +56,13 @@ const SPREADS = { real: 1, apart: 1.8, exploded: 3 };
 
 const OBJECT_URLS = new Map(); // authenticated image path -> object URL, per page load
 
+// A plan's URL carries ?v=<map_sha>: a new revision frees the blob of the one it replaces.
+function cacheObjectUrl(url, objectUrl) {
+  const path = url.split("?")[0];
+  for (const [k, v] of OBJECT_URLS) if (k !== url && k.split("?")[0] === path) { URL.revokeObjectURL(v); OBJECT_URLS.delete(k); }
+  OBJECT_URLS.set(url, objectUrl);
+}
+
 /** Twice a ring's signed area: its sign says which way round it is drawn. */
 function signedArea(pts) {
   let a = 0;
@@ -189,7 +196,7 @@ class SextantStack extends LitElement {
     this.hass.fetchWithAuth(url).then(async (r) => {
       if (!r.ok) return failed();
       const o = URL.createObjectURL(await r.blob());
-      OBJECT_URLS.set(url, o);
+      cacheObjectUrl(url, o);
       img.src = o;
     }).catch(failed);   // no plan yet: the rooms still draw
     return null;
