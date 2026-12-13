@@ -14,6 +14,7 @@ message is meant to be shown to the user as is.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
