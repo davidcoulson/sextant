@@ -111,7 +111,7 @@ def test_robot_sensors_link_to_the_original_vacuum_at_setup_and_later(tmp_path, 
     assert "sensor.vacuum_rocky_sextant_room" in reg.entities
     assert all(sensors[f"sensor.vacuum_rocky_{kind}"]._attr_device_info["via_device_id"] == dev.id
                for kind, _ in sn.SENSOR_KINDS)
-    assert "via_device_id" not in sensors["sensor.vacuum_missing_sextant_room"]._attr_device_info
+    assert "sensor.vacuum_missing_sextant_room" not in sensors, "a vacuum Home Assistant does not know gets none"
     assert "via_device_id" not in sensors["sensor.cat_sextant_room"]._attr_device_info
 
     for kind, _ in sn.SENSOR_KINDS:
@@ -312,3 +312,14 @@ def test_setup_brings_back_a_battery_sensor_made_before_and_drops_an_untracked_o
     assert "sensor.cat_sextant_battery" in {e.entity_id for e in added}
     assert reg.async_get("sensor.gone_sextant_battery") is None
     assert "sensor.dog_sextant_battery" not in hass.data["sextant_sensors"]
+
+
+def test_a_list_layout_and_a_deleted_vacuum_do_not_break_robot_sensors(tmp_path, monkeypatch):
+    hass = _hass(tmp_path, tracked={"cat"})
+    _patch_bermuda(monkeypatch, hass)
+    run(st.save_layout(hass, {"robots": {"vacuum.gone": {"floor": "G", "fit": {"transform": {"scale": 1}}}}}))
+    added, add = _added()
+    run(sn.async_setup_entry(hass, None, add))
+    assert "sensor.vacuum_gone_sextant_room" not in hass.data["sextant_sensors"], "no sensors for a vacuum HA no longer has"
+    st._bucket(hass)["layout"] = [{"floor": []}]            # a legacy list layout
+    sn.ensure_sensors_for_entity(hass, "dog", {}, [])        # must not raise

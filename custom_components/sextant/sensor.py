@@ -111,9 +111,8 @@ def ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors):
                if f"sensor.{entity}_{suffix}" not in sensors_cache]
     if not missing:
         return
-    from . import robot_thing  # noqa: PLC0415 - sensor.py imports this package
-    robots = (get_layout(hass) or {}).get("robots") or {}
-    vacuum = next((vac for vac in robots if robot_thing(vac) == entity), None)
+    from . import _robots, robot_thing  # noqa: PLC0415 - sensor.py imports this package
+    vacuum = next((vac for vac in _robots(get_layout(hass)) if robot_thing(vac) == entity), None)
     entry = er.async_get(hass).async_get(vacuum) if vacuum else None
     via_device = entry.device_id if entry and entry.device_id and dr.async_get(hass).async_get(entry.device_id) else None
     if not via_device and not vacuum:
@@ -761,8 +760,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     cleanup_legacy_sextant_entities(hass)
     migrate_renamed_sensor_kinds(hass)
 
-    from . import robot_things  # noqa: PLC0415 - sensor.py imports this package
-    entities = sorted(set(get_filtered_entities(hass)) | set(robot_things(get_layout(hass))))
+    from . import robot_vacuums  # noqa: PLC0415 - sensor.py imports this package
+    entities = sorted(set(get_filtered_entities(hass)) | {t for t, vac in robot_vacuums(get_layout(hass)) if er.async_get(hass).async_get(vac)})
     _LOGGER.info(f"Creating sensors for entities: {entities}")
     normalize_sextant_registry_entity_ids(hass, entities)
 
