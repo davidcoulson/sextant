@@ -623,6 +623,8 @@ DOOR_WALK_UNHEARD_S = 20.0
 # shortcut: fixed, not tuning values, and readings over CROSS_GAP_S apart restart the count, so cycles of 30 s+ never qualify (the rule stays off); make them tuning if a house needs that.
 DOOR_HELD_MIN_S = 60.0
 DOOR_HELD_OUT_S = 120.0
+# Out of the shut room this long ends a door_let_in_secs clock: the fix wanders over the wall now and then.
+DOOR_LET_IN_GAP_S = 60.0
 # A thing shut in a room is let out when another floor starts out-scoring its own within
 # DOOR_OUT_START_S of the door shutting and keeps it up, every cycle, for DOOR_OUT_LEAD_S:
 # it was on its way out when the door closed behind it (David's phone, 2026-11-29 05:23:
@@ -1303,6 +1305,12 @@ TUNING_SPEC = {
     # phone, 2026-12-05 03:45: bedroom door shut, the floor followed 4 min later (3 min unheard),
     # and the proxies put it in Jack's Room across the hall. 0 is off.
     "door_arrival_secs": (300.0, float, 0.0, 3600.0),
+    # A phone or watch whose fix has sat inside a shut room this long, while kept out of it, is let in:
+    # it went in as the door shut and was placed a little too late for the entry grace. Jack's phone,
+    # 2026-12-13 04:45: his own proxy and a Master Bedroom one through the wall split the vote at his
+    # door, the door shut, and the fix sat in his room 2 h while he was published on the Catwalk. Over
+    # that day's log no other phone or watch read inside a shut room 10 min. Not pets. 0 is off.
+    "door_let_in_secs": (600.0, float, 0.0, 7200.0),
     # A thing in a room when its door shut is only placed outside it once other rooms have led
     # clearly and without a break this long; until then a blip through the wall changes nothing.
     # 300: Fry, really shut in the Office, read outside it for 3.4 minutes at most (2026-12-01).
@@ -8305,6 +8313,35 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             and isinstance(shut_at, (int, float)) and not isinstance(shut_at, bool)
             and 0 <= shut_at - held[3] <= DOOR_HELD_OUT_S):
         closed.add(held[1])   # at the door until just before this shutting, not through it: no entry grace
+    # Kept out of a shut room the fix has sat in for door_let_in_secs: it is in there (see the tuning).
+    # Before the claim: a cross-over that names a room outside is the proxies that kept it out.
+    # Strictly inside (a point on the wall is not), no anchor on a proxy outside, the same shutting
+    # throughout, and not a room this shutting already let it out of.
+    let_in_secs = _tuning(layout, "door_let_in_secs")
+    inside = None
+    if (let_in_secs > 0 and not hold   # no incumbent too: just up from another floor, it waits at "unknown"
+            and (layout.get("thing_classes") or {}).get(entity) in ("phone", "watch")):
+        here = Point(center[0], center[1])
+        for zid, p, _b, no_go in zone_polys:
+            if zid in closed and zid != incumbent and not no_go and p.contains(here):
+                shutting = (floor_name, zid, at_of(doors_shut.get(zid)) if isinstance(doors_shut, dict) else None)
+                if _let_out.get(entity) != shutting and (anchor_point is None or p.contains(anchor_point)):
+                    inside = shutting
+                break
+    was = st.get("let_in")
+    if was is not None and (now - was[2] > DOOR_LET_IN_GAP_S or let_in_secs <= 0 or hold or inside not in (None, was[0])
+                            or was[0][1] not in closed):   # opened (or unreadable) meanwhile: a closing unseen has no time of its own
+        was = None
+    if inside is not None:
+        was = (inside, was[1] if was else now, now)
+    st["let_in"] = was
+    if inside is not None and now - was[1] >= let_in_secs:
+        room = inside[1]
+        st["probs"] = {room: 1.0}
+        st.update(zone=room, since=now, challenge=None, locked=False, clear=None, agree=None, left_at=None,
+                  still_since=None, away_since=None, outvoted_since=None, let_in=None, entering=False)
+        _habits_last[entity] = now
+        return room, False, speed
     # Claimed: the cross-over elector (see _cross_over) names this room. No lock,
     # smoothing or dwell, and a thing just pulled onto this floor needs no first pick.
     left = st.get("stay_left")
