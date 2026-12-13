@@ -980,8 +980,8 @@ class SextantEdit extends LitElement {
     const chip = (o) => html`<button class="chip ${picked(item[step.pick], o.value) ? "on" : ""}" title=${o.value}
           aria-pressed=${picked(item[step.pick], o.value)} @click=${() => this._edit(step.pick, toggled(item[step.pick], o.value, step.many))}>${o.label}</button>`;
     // Every other fitting entity, drawn only while open: Home Assistant can have thousands of states.
-    const elsewhere = () => suggestions(step.key, Object.values(this.hass?.states || {}).filter((s) => !/_sextant_/.test(s.entity_id)))
-      .filter((o) => !offers.some((a) => a.value === o.value)).slice(0, 60);
+    const elsewhere = () => suggestions(step.key, Object.values(this.hass?.states || {}).filter((s) => !/_sextant_/.test(s.entity_id) && this.hass?.entities?.[s.entity_id]?.platform !== "sextant"))
+      .filter((o) => !offers.some((a) => a.value === o.value)).slice(0, 300);
     return html`
       ${guided ? html`<div class="muted small">${step.help}</div>` : nothing}
       ${offers.length ? html`<div class="chips">${offers.map(chip)}</div>`
