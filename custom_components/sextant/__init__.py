@@ -5434,6 +5434,13 @@ def _record_robot_path(hass, vac, path, at):
             # (rebuilt from the whole path) correctly does not draw.
             history.mark_gap(thing)
         drawn, total = 0, max(1, sum(1 for item in fresh if item is not None))
+        # The placement snaps a fix out of no-go space (keeping to the room it
+        # was in when that is about as near) before naming its room; the trail
+        # does the same, or a point the fit puts in a void gets no room while
+        # the robot is published in one.
+        zone_polys = _floor_zone_polygons(hass, zones_at, thing, floor)
+        stick_px = NO_GO_SNAP_STICK_M * scale
+        room = next((r.get("zone") for r in apitricords if r.get("ent") == thing), None)
         for item in fresh:
             if item is None:
                 history.mark_gap(thing)
@@ -5449,9 +5456,10 @@ def _record_robot_path(hass, vac, path, at):
                 # over, even when the robot never left it - and spent the
                 # timeline's segment budget doing so.
                 at_point = Point(x, y)
+                at_point = snap_point_into_zones(zone_polys, at_point, prefer=room, prefer_margin_px=stick_px) or at_point
+                room = find_zone_for_point(hass, zones_at, thing, floor, at_point)
                 history.record_path(thing, since + span * drawn / total,
-                                    x / scale, y / scale, floor, scale,
-                                    find_zone_for_point(hass, zones_at, thing, floor, at_point),
+                                    x / scale, y / scale, floor, scale, room,
                                     find_sub_zone_for_point(hass, zones_at, thing, floor, at_point)[0])
             except Exception as e:  # noqa: BLE001 - the trail must never break placing
                 _LOGGER.debug("Robot %s: trail point not recorded: %s", vac, e)

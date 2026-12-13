@@ -476,9 +476,10 @@ def test_a_clean_that_stays_in_one_room_is_one_stay(tmp_path):
     assert [(s.get("room"), s.get("spot")) for s in stays] == [("Dining Room", None)], stays
 
 
-def test_a_trail_point_that_leaves_the_rooms_has_no_room_rather_than_the_last_one(tmp_path):
-    # A point no zone covers is honestly "no room" (index 0, named ""), not
-    # the room the point before it was in.
+def test_a_trail_point_that_leaves_the_rooms_has_the_room_the_placement_would_give(tmp_path):
+    # The placement snaps a point outside every room to the nearest one, so
+    # the trail does too: a point beyond the walls is the fit's error, not a
+    # stay with no room in the timeline.
     hass, _calls, _tasks = _hass_with_robot(tmp_path, "cleaning", position=(1000.0, 1000.0))
     h = sextant.get_position_history(hass)
     thing = sextant.robot_thing("vacuum.rocky")
@@ -486,5 +487,26 @@ def test_a_trail_point_that_leaves_the_rooms_has_no_room_rather_than_the_last_on
     sextant._record_robot_path(hass, "vacuum.rocky",                                             # then inside, then outside
                                [(1000.0, 1000.0), (1100.0, 1000.0), (3000.0, 6000.0)], 1030.0)
     track = h.tracks[thing]
-    assert [track.zones[z] for z in track.z] == ["Dining Room", ""]
-    assert [track.spots[s] for s in track.sp] == ["", ""]
+    assert {track.zones[z] for z in track.z} == {"Dining Room"}
+    assert {track.spots[s] for s in track.sp} == {""}
+
+
+def test_a_trail_point_in_a_no_go_zone_takes_the_room_it_is_snapped_to(tmp_path):
+    # Out of a void the placement snaps a fix to the nearest room, or to the
+    # room it was in when that is nearly as close; the trail has to agree, or
+    # a clean beside a void alternates between stays with and without a room.
+    hass, _calls, _tasks = _hass_with_robot(tmp_path, "cleaning", position=(1000.0, 1000.0))
+    layout = st.get_layout(hass)
+    layout["floor"][0]["zones"].append(box("Void", 0, 500, 1000, 800, no_go=True))
+    run(st.save_layout(hass, layout))
+    h = sextant.get_position_history(hass)
+    thing = sextant.robot_thing("vacuum.rocky")
+    sextant._record_robot_path(hass, "vacuum.rocky", [(1000.0, 1000.0)], 1000.0)                    # baseline read
+    sextant._record_robot_path(hass, "vacuum.rocky",
+                               [(1000.0, 1000.0),
+                                (1000.0, 1000.0),      # plan (100, 100): the Dining Room
+                                (5200.0, 5600.0),      # (520, 560) in the void, a shade nearer the Kitchen: stays in the Dining Room
+                                (3000.0, 7000.0)],     # (300, 700) deep in the void: snapped up into the Dining Room
+                               1030.0)
+    track = h.tracks[thing]
+    assert {track.zones[z] for z in track.z} == {"Dining Room"}, [track.zones[z] for z in track.z]
