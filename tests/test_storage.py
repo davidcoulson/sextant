@@ -6,6 +6,8 @@ that the truncate-then-write path that caused issue #104 is gone (we only ever
 hand the store a complete dict, via async_save, never async_delay_save).
 """
 import asyncio
+import json
+import pytest
 from pathlib import Path
 
 import sextant.storage as st
@@ -309,3 +311,22 @@ def test_rename_leaves_a_new_style_layout_alone(tmp_path):
     assert st.rename_thing_keys({"thing_names": {"a": 1}})[1] == 0
     # An odd shape must not raise.
     assert st.rename_thing_keys(None)[1] == 0 and st.rename_thing_keys([1, "x"])[1] == 0
+
+
+def test_a_write_that_did_not_land_raises_before_the_cache_moves(tmp_path):
+    hass = make_hass(tmp_path)
+    run(st.save_layout(hass, {"floor": [{"name": "Old"}]}))
+    store = st._layout_store(hass)
+    path = tmp_path / "layout.json"
+    store.path = str(path)                      # the fake has no file: give it one
+    real = store.async_save
+
+    async def lossy(data):                      # HA logs a full disk and returns
+        await real(data)
+    store.async_save = lossy
+    with pytest.raises(OSError):                # nothing at the path
+        run(st.save_layout(hass, {"floor": [{"name": "New"}]}))
+    assert st.get_layout(hass) == {"floor": [{"name": "Old"}]}
+    path.write_text(json.dumps({"data": {"floor": [{"name": "New"}]}}))
+    run(st.save_layout(hass, {"floor": [{"name": "New"}]}))
+    assert st.get_layout(hass) == {"floor": [{"name": "New"}]}

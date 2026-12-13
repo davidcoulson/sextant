@@ -257,6 +257,26 @@ async def _load_layout_locked(hass):
     return _bucket(hass)["layout"]
 
 
+async def _confirm_written(hass, store, data) -> None:
+    """HA's Store logs some write errors (a full disk) and returns as if all
+    were well. Read the file back and raise unless it holds ``data``, so the
+    cache and callers (an import about to drop its old plans) never run ahead
+    of disk. A store with no file path (a test's fake) is not checked."""
+    path = getattr(store, "path", None)
+    if path is None:
+        return
+
+    def landed():
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))["data"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    # shortcut: judged by JSON text, so a numeric type change HA's encoder makes would read as a failure; none today.
+    if json.dumps(await hass.async_add_executor_job(landed), sort_keys=True) != json.dumps(data, sort_keys=True, default=str):
+        raise OSError(f"{path} does not hold what was just saved")
+
+
 async def save_layout(hass, data, source: str = "sextant", also=()) -> list:
     """Persist the layout dict atomically, THEN refresh the cache.
 
@@ -284,7 +304,9 @@ async def save_layout(hass, data, source: str = "sextant", also=()) -> list:
     for line in losses:
         _LOGGER.warning("Layout save: %s", line)
     await take(hass, before, get_layout_version(hass))
-    await _layout_store(hass).async_save(data)
+    store = _layout_store(hass)
+    await store.async_save(data)
+    await _confirm_written(hass, store, data)
     _bucket(hass)["layout"] = data
     _bump_layout_version(hass)
     from .layout_import import changed_floors  # noqa: PLC0415
