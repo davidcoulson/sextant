@@ -976,12 +976,19 @@ class SextantEdit extends LitElement {
       ? uiField({ label: f.label, type: "number", step: 1, min: f.num[0], max: f.num[1], value: item[f.key] ?? "", placeholder: usual(f.tuning), style: "width: 190px",
           onChange: (v) => this._edit(f.key, v === "" || !Number.isFinite(Number(v)) ? undefined : Math.min(f.num[1], Math.max(f.num[0], Number(v)))) })
       : uiField({ label: f.label, value: show(item[f.key]), placeholder: f.placeholder, onChange: (v) => this._edit(f.key, v.trim() || undefined), style: "width: 100%" });
-    const offers = guided && step.pick ? suggestions(step.key, areaEntities(this.hass, item.area_id)) : [];
+    const offers = step.pick ? suggestions(step.key, areaEntities(this.hass, item.area_id)) : [];
+    const chip = (o) => html`<button class="chip ${picked(item[step.pick], o.value) ? "on" : ""}" title=${o.value}
+          aria-pressed=${picked(item[step.pick], o.value)} @click=${() => this._edit(step.pick, toggled(item[step.pick], o.value, step.many))}>${o.label}</button>`;
+    // Every other fitting entity, drawn only while open: Home Assistant can have thousands of states.
+    const elsewhere = () => suggestions(step.key, Object.values(this.hass?.states || {}).filter((s) => !/_sextant_/.test(s.entity_id) && this.hass?.entities?.[s.entity_id]?.platform !== "sextant"))
+      .filter((o) => !offers.some((a) => a.value === o.value)).slice(0, 300);
     return html`
       ${guided ? html`<div class="muted small">${step.help}</div>` : nothing}
-      ${offers.length ? html`<div class="chips">${offers.map((o) => html`<button class="chip ${picked(item[step.pick], o.value) ? "on" : ""}" title=${o.value}
-          aria-pressed=${picked(item[step.pick], o.value)} @click=${() => this._edit(step.pick, toggled(item[step.pick], o.value, step.many))}>${o.label}</button>`)}</div>`
+      ${offers.length ? html`<div class="chips">${offers.map(chip)}</div>`
         : guided && step.pick ? html`<div class="muted small">${item.area_id ? "Nothing of this kind in the room's area: type an entity id, or leave it blank." : "Link the room to its Home Assistant area (above) and its sensors are offered here."}</div>` : nothing}
+      ${step.pick ? html`<details class="more" @toggle=${(e) => { this._elsewhere = { ...this._elsewhere, [step.key]: e.target.open }; this.requestUpdate(); }}>
+        <summary>Pick from the other sensors</summary>
+        ${this._elsewhere?.[step.key] ? html`<div class="chips">${elsewhere().map(chip)}</div>` : nothing}</details>` : nothing}
       ${step.fields.some((f) => f.num) ? html`<div class="row">${step.fields.filter((f) => f.num).map(field)}</div>` : nothing}
       ${step.fields.filter((f) => !f.num).map(field)}`;
   }
