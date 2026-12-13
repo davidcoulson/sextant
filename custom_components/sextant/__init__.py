@@ -5094,6 +5094,19 @@ _room_presence_on = {}
 _radar_pet_claims = {}
 
 
+def _room_holds(layout):
+    """(floor, room) -> the room's own Hold, where it has one."""
+    return {(f.get("name"), z.get("entity_id")): float(z["hold_s"]) for f in layout["floor"] for z in (f.get("zones") or [])
+            if isinstance(z, dict) and not z.get("no_go") and isinstance(z.get("hold_s"), (int, float)) and z["hold_s"] >= 0}
+
+
+def _presence_sensors(hass, layout):
+    """(floor, room) -> is the room's presence sensor on."""
+    return {(f.get("name"), z.get("entity_id")): getattr(hass.states.get(z["presence_entity"]), "state", None) == "on"
+            for f in layout["floor"] for z in (f.get("zones") or [])
+            if isinstance(z, dict) and not z.get("no_go") and isinstance(z.get("presence_entity"), str) and z["presence_entity"]}
+
+
 async def _radar_cycle(hass, layout, now=None):
     """One reading: every placed radar's targets, followed as tracks and
     paired with things; the untracked count, the rooms and the subscribers
@@ -5105,7 +5118,20 @@ async def _radar_cycle(hass, layout, now=None):
     placed = [(f, r) for f in layout.get("floor", []) for r in (f.get("radars") or [])
               if isinstance(r, dict) and r.get("device_id") and isinstance(r.get("cords"), dict)]
     if not placed:
-        if _radar_frame["targets"] or _radar_tracker.tracks:
+        sensors = _presence_sensors(hass, layout) if _tuning(layout, "mmwave_rooms") else {}
+        if sensors:
+            # No radar on the plan: the rooms' presence sensors alone, on the radar's clock.
+            if _radar_frame["targets"] or _radar_tracker.tracks:   # a radar just taken off
+                _radar_frame = {"t": now, "targets": [], "claims": {}}
+                _radar_tracker.clear()
+                update_sextant_sensor_state(hass, UNTRACKED_ENTITY_ID, 0, {"rooms": [], "targets": []})
+                _radar_push(hass, [])
+            hass.data["sextant_radar_rooms"] = radars_mod.presence_rooms(
+                {}, sensors, _room_presence_on, now, _room_holds(layout), _tuning(layout, "mmwave_hold_s"))
+            _publish_rooms(hass)
+            return True
+        _room_presence_on.clear()
+        if _radar_frame["targets"] or _radar_tracker.tracks or hass.data.get("sextant_radar_rooms"):
             _radar_frame = {"t": now, "targets": [], "claims": {}}
             _radar_tracker.clear()
             update_sextant_sensor_state(hass, UNTRACKED_ENTITY_ID, 0, {"rooms": [], "targets": []})
@@ -5143,8 +5169,7 @@ async def _radar_cycle(hass, layout, now=None):
     _radar_tracker.verify_s = _tuning(layout, "mmwave_verify_s")
     _radar_tracker.hold_s = _tuning(layout, "mmwave_hold_s")
     scales = {f.get("name"): f["scale"] for f in layout["floor"] if isinstance(f.get("scale"), (int, float)) and f["scale"] > 0}
-    holds = {(f.get("name"), z.get("entity_id")): float(z["hold_s"]) for f in layout["floor"] for z in (f.get("zones") or [])
-             if isinstance(z, dict) and not z.get("no_go") and isinstance(z.get("hold_s"), (int, float)) and z["hold_s"] >= 0}
+    holds = _room_holds(layout)
     tracks = _radar_tracker.update(targets, now, scales, holds)
     # Pair per floor, against each thing's Bluetooth fix from the last cycle.
     rows = [r for r in apitricords if isinstance(r, dict) and now - (r.get("updated") or 0) <= RADAR_FRESH_S
@@ -5186,11 +5211,7 @@ async def _radar_cycle(hass, layout, now=None):
                 seen["held"] += t["state"] == "held"
                 seen["unknown"] += not t["thing"] and t["id"] not in pets   # no phone, watch, pet tag or robot accounts for it
                 seen["pets"] += t["id"] in pets
-        # shortcut: read on the radar's clock, so a room's presence sensor counts only while some radar is placed; give it its own tick if one is wanted without.
-        sensors = {(f.get("name"), z.get("entity_id")): getattr(hass.states.get(z["presence_entity"]), "state", None) == "on"
-                   for f in layout["floor"] for z in (f.get("zones") or [])
-                   if isinstance(z, dict) and not z.get("no_go") and isinstance(z.get("presence_entity"), str) and z["presence_entity"]}
-        by_room = radars_mod.presence_rooms(by_room, sensors, _room_presence_on, now, holds, _radar_tracker.hold_s)
+        by_room = radars_mod.presence_rooms(by_room, _presence_sensors(hass, layout), _room_presence_on, now, holds, _radar_tracker.hold_s)
     hass.data["sextant_radar_rooms"] = by_room
     _publish_rooms(hass)       # every reading: a hold or "extended" runs out with nothing else changing
     _radar_push(hass, tracks)

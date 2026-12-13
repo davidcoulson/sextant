@@ -866,3 +866,18 @@ def test_target_list_has_no_fixed_slot_count():
     spec = radars.device_spec(["sensor.k_mmwave_targets"])
     four = "[" + ",".join('{"x": %d, "y": 200}' % (100 * n) for n in range(1, 5)) + "]"
     assert [i for i, *_ in radars.read_targets(spec, lambda e: state(four), 6.0)] == [1, 2, 3, 4]
+
+
+def test_a_rooms_presence_sensor_counts_with_no_radar_on_the_plan(tmp_path):
+    hass, states = _hass(tmp_path)
+    layout = st.get_layout(hass)
+    layout["floor"][0]["radars"] = []
+    layout["floor"][0]["zones"][0]["presence_entity"] = "binary_sensor.office_occ"
+    states["binary_sensor.office_occ"] = state("on")
+    assert run(sextant._radar_cycle(hass, layout)) is True     # keeps its own tick
+    assert hass.data["sextant_radar_rooms"] == {("Office Floor", "Office"): {"count": 1, "held": 0}}
+    states["binary_sensor.office_occ"] = state("off")
+    run(sextant._radar_cycle(hass, layout, now=time.time() + 1000))
+    assert hass.data["sextant_radar_rooms"] == {}
+    del layout["floor"][0]["zones"][0]["presence_entity"]
+    assert run(sextant._radar_cycle(hass, layout)) is False
