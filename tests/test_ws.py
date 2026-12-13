@@ -855,7 +855,7 @@ def test_restoring_a_snapshot_puts_its_kept_plan_back(tmp_path):
     assert st.get_layout(hass)["floor"][0]["map_sha"] == old
     # The editor replaces the plan: the old file is kept, not deleted.
     sextant._keep_removed_plan(maps / "F.png")
-    (maps / "F.png").write_bytes(b"new plan")
+    (maps / "F.png").write_bytes(b"a newer and longer plan")   # size differs: the hash cache keys on mtime and size
     run(st.save_layout(hass, {**_layout(), "tuning": {"zone_switch_secs": 31}}))
     assert st.get_layout(hass)["floor"][0]["map_sha"] != old
     snap = run(sn.listing(hass))[0]["id"]
