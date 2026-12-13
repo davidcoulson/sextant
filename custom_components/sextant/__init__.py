@@ -446,20 +446,29 @@ def _undo_floor_images(undo):
 REPLACED_PLANS_KEPT = 8
 
 
+def _keep_replaced_plan(path, suffix, delete_on_fail=True):
+    """Move a plan that is no longer in use into ``.replaced`` under its map_sha, and
+    keep only the newest REPLACED_PLANS_KEPT there. Never raises: the plan is only history.
+    A failed move deletes the file only for an import's backup, never for a map the editor dropped."""
+    try:
+        keep = path.parent / ".replaced"
+        keep.mkdir(exist_ok=True)
+        kept = keep / f"{hashlib.sha256(path.read_bytes()).hexdigest()[:16]}{suffix.lower()}"
+        os.replace(path, kept)
+        os.utime(kept)   # newest now, whatever the plan's age: the prune below must not take it first
+        for old in sorted(keep.iterdir(), key=lambda f: f.stat().st_mtime)[:-REPLACED_PLANS_KEPT]:
+            old.unlink(missing_ok=True)
+    except OSError as e:
+        _LOGGER.warning("Could not keep the replaced plan %s: %s", path.name, e)
+        if delete_on_fail:
+            path.unlink(missing_ok=True)
+
+
 def _drop_backups(undo):
-    """A plan that was replaced is kept under its map_sha in ``.replaced`` (the
-    newest REPLACED_PLANS_KEPT), so restoring a snapshot can put it back."""
+    """A plan that was replaced is kept (see _keep_replaced_plan), so restoring a snapshot can put it back."""
     for step in undo:
         for backup, original in step["moved"]:
-            try:
-                keep = backup.parent / ".replaced"
-                keep.mkdir(exist_ok=True)
-                os.replace(backup, keep / f"{hashlib.sha256(backup.read_bytes()).hexdigest()[:16]}{original.suffix.lower()}")
-                for old in sorted(keep.iterdir(), key=lambda f: f.stat().st_mtime)[:-REPLACED_PLANS_KEPT]:
-                    old.unlink(missing_ok=True)
-            except OSError as e:   # the plan is only history now: losing it loses nothing live
-                _LOGGER.warning("Could not keep the replaced plan %s: %s", original.name, e)
-                backup.unlink(missing_ok=True)
+            _keep_replaced_plan(backup, original.suffix)
 
 
 def _plans_to_restore(maps_path, restored, current):
@@ -11395,12 +11404,18 @@ class SextantSaveAPIText(HomeAssistantView):
         # Never delete the map we just wrote (a replace with the same filename).
         if remove_target is not None and remove_target != map_target:
             try:
-                await hass.async_add_executor_job(_unlink_if_exists, remove_target)
+                await hass.async_add_executor_job(_keep_removed_plan, remove_target)
                 _LOGGER.info(f"Removed file: {remove_target.name}")
             except Exception as e:
                 _LOGGER.error(f"Failed to remove file {remove_target.name}: {e}")
                 return web.Response(status=500, text="Failed to remove file")
         return None
+
+
+def _keep_removed_plan(path):
+    """A map the editor drops goes to ``.replaced`` too: a snapshot of the floor still names it."""
+    if path.is_file():
+        _keep_replaced_plan(path, path.suffix, delete_on_fail=False)
 
 
 def _unlink_if_exists(path):
