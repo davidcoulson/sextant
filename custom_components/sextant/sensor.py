@@ -306,8 +306,12 @@ class CustomDistanceSensor(SensorEntity, RestoreEntity):
     # every cycle a thing is heard. Left out of the recorder's attribute rows
     # so a day of them does not fill the database with copies of attributes
     # that differ only by a timestamp or a centimetre; presence is kept, it is
-    # the one automations and history care about.
-    _unrecorded_attributes = frozenset({"last_heard", *FIT_ATTRIBUTES})
+    # the one automations and history care about. trail_d is a robot's whole
+    # task as path data: tens of KB on a long clean, and a state whose
+    # attributes pass ~16 KB makes the recorder drop ALL of them with a
+    # warning. The dashboard reads it live off the state; nothing needs it
+    # written down.
+    _unrecorded_attributes = frozenset({"last_heard", "trail_d", *FIT_ATTRIBUTES})
 
     # Set by update_sextant_sensor_state: "unknown" alone cannot tell a seed
     # state from a cycle that found nothing.
