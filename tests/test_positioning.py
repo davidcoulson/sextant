@@ -3343,6 +3343,53 @@ def test_the_entry_grace_still_lets_in_one_that_walked_in(monkeypatch):
     sextant._held_out.clear()
 
 
+
+def _phone_by_shut_hall(monkeypatch, layout, shut_at=lambda t: 5.0, x_at=lambda t: 250):
+    """A phone published in the Office, then read (or not) in the Hall behind its shut door for 610 s."""
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._away_since.clear()
+    got = []
+    for t in [0.0] + [10.0 * i for i in range(1, 62)]:
+        x = 450 if t == 0.0 else x_at(t)
+        monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples, x=x: {"Office" if x >= 400 else "Hall": 1.0})
+        got.append(sextant._elect_zone("meg", "F", None, Point(x, 50), None, _three_rooms(), 100.0, layout, now=t,
+                                       closed={"Hall"} if t else set(), doors_shut={"Hall": shut_at(t)} if t else {})[0])
+    return got
+
+
+def test_a_phone_long_inside_a_shut_room_is_let_in(monkeypatch):
+    """Jack's phone, 2026-12-13 04:45: the door shut while it was still published on the Catwalk,
+    and its fix sat in his room for 2 h; the shut door kept it out the whole time."""
+    phone = {"tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0},
+             "thing_classes": {"meg": "phone"}}
+    got = _phone_by_shut_hall(monkeypatch, phone)
+    assert got[59] == "Office" and got[-1] == "Hall"   # door_let_in_secs (600 s) inside, not before
+    # A spell outside the room over DOOR_LET_IN_GAP_S starts the clock again.
+    assert set(_phone_by_shut_hall(monkeypatch, phone, x_at=lambda t: 450 if 300 <= t < 380 else 250)) == {"Office"}
+    # Not a pet: one is read through walls. And 0 turns it off.
+    assert set(_phone_by_shut_hall(monkeypatch, {**phone, "thing_classes": {"meg": "cat"}})) == {"Office"}
+    off = {**phone, "tuning": {**phone["tuning"], "door_let_in_secs": 0.0}}
+    assert set(_phone_by_shut_hall(monkeypatch, off)) == {"Office"}
+    # Not back into a room this shutting already let it out of (Codex review), nor across a new shutting.
+    sextant._let_out["meg"] = ("F", "Hall", 5.0)
+    assert set(_phone_by_shut_hall(monkeypatch, phone)) == {"Office"}
+    sextant._let_out.clear()
+    assert set(_phone_by_shut_hall(monkeypatch, phone, shut_at=lambda t: 5.0 if t < 300 else 300.0)) == {"Office"}
+    # Opened meanwhile, even with no new shutting time to show for it (one nobody saw): the clock starts over (Codex review).
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._away_since.clear()
+    got = []
+    for t in [0.0] + [10.0 * i for i in range(1, 62)]:
+        monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples, t=t: {"Office" if t in (0.0, 300.0) else "Hall": 1.0})
+        shut = t and t != 300.0   # opened for a cycle at 300 while it stood outside
+        got.append(sextant._elect_zone("meg", "F", None, Point(450 if not shut else 250, 50), None, _three_rooms(), 100.0, phone,
+                                       now=t, closed={"Hall"} if shut else set(), doors_shut={"Hall": 5.0} if shut else {})[0])
+    assert got == ["Office"] * 62   # the same shutting time either side: only the opening between tells
+    # Just up from another floor with only the shut room's evidence: let in too, not "unknown" for good.
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._away_since.clear()
+    monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: {"Hall": 1.0})
+    got = [sextant._elect_zone("meg", "F", None, Point(250, 50), None, _three_rooms(), 100.0, phone, now=10.0 * i,
+                               closed={"Hall"}, doors_shut={"Hall": 5.0}, new_floor=(i == 0))[0] for i in range(62)]
+    assert got[0] == "unknown" and got[-1] == "Hall"
+
 def _elect_meg(monkeypatch, t, shares, **kw):
     monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: dict(shares))
     return sextant._elect_zone("meg", "F", None, Point(250, 50), None, _three_rooms(), 100.0,
