@@ -435,15 +435,25 @@ export function snapToVertex(p, rooms, radius) {
 
 const OBJECT_URLS = new Map(); // authenticated image path -> object URL, per page load
 
+// A plan's URL carries ?v=<map_sha>: a new revision frees the blob of the one it replaces.
+const NEWEST = new Map(); // plan path -> the revision asked for last
+function cacheObjectUrl(url, objectUrl) {
+  const path = url.split("?")[0];
+  if (OBJECT_URLS.has(url)) { URL.revokeObjectURL(objectUrl); return OBJECT_URLS.get(url); }   // a second fetch of one URL
+  if (NEWEST.get(path) === url) for (const [k, v] of OBJECT_URLS) if (k.split("?")[0] === path) { URL.revokeObjectURL(v); OBJECT_URLS.delete(k); }
+  OBJECT_URLS.set(url, objectUrl);   // a late old revision is kept, not allowed to evict the newest
+  return objectUrl;
+}
+
 async function resolveImageUrl(url, authFetch) {
   if (!authFetch || !url.startsWith("/api/")) return url;
+  NEWEST.set(url.split("?")[0], url);
   const cached = OBJECT_URLS.get(url);
   if (cached) return cached;
   const resp = await authFetch(url);
   if (!resp.ok) throw new Error(`map image ${resp.status}`);
   const objectUrl = URL.createObjectURL(await resp.blob());
-  OBJECT_URLS.set(url, objectUrl);
-  return objectUrl;
+  return cacheObjectUrl(url, objectUrl);
 }
 
 /** Within this many degrees of horizontal, vertical or 45°, an edge is snapped exact. */
