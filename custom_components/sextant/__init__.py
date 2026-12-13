@@ -4353,8 +4353,8 @@ def _position_timeout(layout):
 
 def _robot_timeout(layout):
     """The position timeout for a robot, never shorter than a few timer passes: it is refreshed
-    every ROBOT_TICK_SECS, and a row must not lapse between two of them."""
-    return max(_position_timeout(layout), 3 * ROBOT_TICK_SECS)
+    every ROBOT_TICK_SECS, and its map is read every robot_poll_secs: a row must not lapse between two of either."""
+    return max(_position_timeout(layout), 3 * ROBOT_TICK_SECS, _tuning(layout, "robot_poll_secs") + 2 * ROBOT_TICK_SECS)
 
 
 async def prune_stale_positions(hass):
