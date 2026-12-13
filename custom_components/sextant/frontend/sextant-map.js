@@ -1092,7 +1092,8 @@ export class SextantMap {
       this.selection = null;
       if (this.host.onSelect) this.host.onSelect(null);
     }
-    const onThing = hit && (hit.kind === "thing" || hit.kind === "receiver" || hit.kind === "ap");
+    // On the error map a proxy's hit region may cover a whole 1 m square: the square wins.
+    const onThing = !this.errorMap && hit && (hit.kind === "thing" || hit.kind === "receiver" || hit.kind === "ap");
     const planClick = e.button === 0 && this.mode !== "edit" && !onThing ? this.toMap(p) : null;
     this._drag = { kind: "pan", start: p, view: { ...this.view }, moved: false, slop: e.pointerType === "touch" ? 10 : 3, planClick };
   }

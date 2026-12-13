@@ -35,6 +35,7 @@ MARGIN_M = 1.0                      # grid margin around the rooms and proxies
 STEP_CAP_S = 600.0                  # a longer wait for a thing's next point is not time spent
 ROOM_FLOOR_S = 600.0                # every room counts a little, visited or not
 MAX_STARS = 2
+MAX_CANDIDATES = 300      # wall spots tried per floor, evenly spread
 STAR_GAP_M = 2.0                    # the second star is at least this far from the first
 MAX_CELLS = 40_000                  # a bigger floor gets coarser squares: 100 x 100 m stays at GRID_M
 MIN_GAIN = 0.03                     # a star must cut the weighted error by this share
@@ -226,6 +227,8 @@ def floor_map(floor, noise, seconds):
     base = cur = _err(*info)
     k_new = float(np.median(list(factor.values()))) if factor else 1.0
     cands = [(x / scale, y / scale, room) for room, poly in rooms for x, y in _wall_candidates(poly, scale)]
+    if len(cands) > MAX_CANDIDATES:   # a big hall has ~1500: every one against every cell is tens of millions of evaluations
+        cands = cands[::-(-len(cands) // MAX_CANDIDATES)]
     cand_x, cand_y = np.array([c[0] for c in cands]), np.array([c[1] for c in cands])
     stars = []
     while len(stars) < MAX_STARS and cands and w.sum() > 0:

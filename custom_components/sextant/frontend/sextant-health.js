@@ -274,7 +274,7 @@ class SextantHealth extends LitElement {
     this._errMap = this._errMap || new SextantMap(canvas, { fetch: (url) => this.hass.fetchWithAuth(url), onPlanClick: (pt) => this._errClick(pt) });
     this._errKey = key;
     const floor = (this.data?.layout?.floor || []).find((f) => f.name === name) || null;
-    this._errMap.setFloor(floor, mapUrlFor(name, this.data?.maps));
+    this._errMap.setFloor(floor, mapUrlFor(name, this.data?.maps, floor?.map_sha));
     this._errMap.setOptions({ labels: true });
     const m = this._advice?.maps?.[name];
     this._errMap.setErrorMap(m ? { ...m, after: !!this._errAfter } : null);
@@ -709,6 +709,7 @@ class SextantHealth extends LitElement {
 
   _renderErrorMap(a, floors) {
     const name = this._errFloor(), m = a.maps[name];
+    if (!m || !m.grid) return html`<div class="muted small">No error map for ${name || "this floor"}: it needs rooms drawn and a scale set.</div>`;
     const order = [...floors.map((f) => f.floor), ...Object.keys(a.maps)].filter((f, i, all) => a.maps[f] && all.indexOf(f) === i);
     const rgb = (v) => `rgb(${errorRgb(v).join(",")})`;
     const swatch = (bg, text) => html`<span class="chips"><span class="swatch" style="background:${bg}"></span>${text}</span>`;
