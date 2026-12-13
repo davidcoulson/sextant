@@ -354,7 +354,7 @@ async def ws_layout_save(hass, connection, msg):
         losses = await save_layout(hass, layout)
         if remove_target is not None and await hass.async_add_executor_job(remove_target.exists):
             try:
-                await hass.async_add_executor_job(remove_target.unlink)
+                await hass.async_add_executor_job(core._keep_removed_plan, remove_target)
             except Exception as e:  # noqa: BLE001
                 _LOGGER.warning("Could not remove map %s: %s", remove_target.name, e)
         try:

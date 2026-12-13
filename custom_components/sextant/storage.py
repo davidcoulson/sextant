@@ -277,6 +277,36 @@ async def _confirm_written(hass, store, data) -> None:
         raise OSError(f"{path} does not hold what was just saved")
 
 
+_SHA_SEEN = {}   # plan path -> (mtime_ns, size, sha): a calibration save every few minutes must not rehash 25 MB
+
+
+def _stamp_map_shas(maps_path, layout) -> None:
+    """Name each floor's plan revision (``map_sha``) from the image on disk, so a
+    snapshot of the layout says which plan it was drawn on. A floor with no
+    plan file keeps what it had. Runs in the executor."""
+    import hashlib  # noqa: PLC0415
+    from . import _ALLOWED_MAP_EXTS, _map_key  # noqa: PLC0415 - the package imports this module
+
+    try:
+        files = [p for p in Path(maps_path).iterdir() if p.is_file() and p.suffix.lower() in _ALLOWED_MAP_EXTS]
+    except OSError:
+        return
+    for floor in (layout.get("floor") or []) if isinstance(layout, dict) else []:
+        if not isinstance(floor, dict):
+            continue
+        hit = next((p for p in files if _map_key(p.name) == _map_key(floor.get("name"))), None)
+        if hit is None:
+            continue
+        try:
+            stat = hit.stat()
+            seen = _SHA_SEEN.get(hit)
+            if seen is None or seen[:2] != (stat.st_mtime_ns, stat.st_size):
+                seen = _SHA_SEEN[hit] = (stat.st_mtime_ns, stat.st_size, hashlib.sha256(hit.read_bytes()).hexdigest()[:16])
+            floor["map_sha"] = seen[2]
+        except OSError:
+            continue
+
+
 async def save_layout(hass, data, source: str = "sextant", also=()) -> list:
     """Persist the layout dict atomically, THEN refresh the cache.
 
@@ -299,6 +329,7 @@ async def save_layout(hass, data, source: str = "sextant", also=()) -> list:
     """
     from .snapshots import degraded, take  # noqa: PLC0415 - keeps storage importable on its own
 
+    await hass.async_add_executor_job(_stamp_map_shas, maps_dir(hass), data)
     before = get_layout(hass)
     losses = degraded(before, data)
     for line in losses:
