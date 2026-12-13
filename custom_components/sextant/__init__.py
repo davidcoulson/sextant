@@ -443,10 +443,38 @@ def _undo_floor_images(undo):
                 _LOGGER.error("import_layout: could not restore %s from %s: %s", original.name, backup.name, e)
 
 
+REPLACED_PLANS_KEPT = 8
+
+
 def _drop_backups(undo):
+    """A plan that was replaced is kept under its map_sha in ``.replaced`` (the
+    newest REPLACED_PLANS_KEPT), so restoring a snapshot can put it back."""
     for step in undo:
-        for backup, _original in step["moved"]:
-            backup.unlink(missing_ok=True)
+        for backup, original in step["moved"]:
+            try:
+                keep = backup.parent / ".replaced"
+                keep.mkdir(exist_ok=True)
+                os.replace(backup, keep / f"{hashlib.sha256(backup.read_bytes()).hexdigest()[:16]}{original.suffix.lower()}")
+                for old in sorted(keep.iterdir(), key=lambda f: f.stat().st_mtime)[:-REPLACED_PLANS_KEPT]:
+                    old.unlink(missing_ok=True)
+            except OSError as e:   # the plan is only history now: losing it loses nothing live
+                _LOGGER.warning("Could not keep the replaced plan %s: %s", original.name, e)
+                backup.unlink(missing_ok=True)
+
+
+def _plans_to_restore(maps_path, restored, current):
+    """(floor, kept file, sha) for each floor of ``restored`` whose plan revision
+    (map_sha) differs from the live one and is still kept."""
+    live = {f.get("name"): f.get("map_sha") for f in (current or {}).get("floor", []) if isinstance(f, dict)}
+    keep = Path(maps_path) / ".replaced"
+    out = []
+    for f in restored.get("floor", []):
+        sha = f.get("map_sha") if isinstance(f, dict) else None
+        if isinstance(sha, str) and sha and sha != live.get(f.get("name")):
+            hit = next((p for p in keep.glob(f"{sha}.*") if p.is_file()), None) if keep.is_dir() else None
+            if hit is not None:
+                out.append((f["name"], hit, sha))
+    return out
 
 
 def _safe_maps_child(maps_path, raw_name, allowed_exts=None):

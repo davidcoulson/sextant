@@ -2107,10 +2107,19 @@ async def ws_snapshots_restore(hass, connection, msg):
         return _error(connection, msg, "That snapshot has no floors in it")
     if (problem := layout_check.layout_problem(layout)) is not None:
         return _error(connection, msg, f"That snapshot cannot be restored: {problem}")
+    core = _core()
     async with LAYOUT_LOCK:
-        await save_layout(hass, layout)
+        # The plan images the snapshot's floors were drawn on, where they are still kept.
+        maps_path = maps_dir(hass)
+        plans = await hass.async_add_executor_job(core._plans_to_restore, maps_path, layout, get_layout(hass))
+        undo = await hass.async_add_executor_job(core._install_floor_images, maps_path, plans) if plans else []
+        try:
+            await save_layout(hass, layout)
+        except BaseException:
+            await hass.async_add_executor_job(core._undo_floor_images, undo)
+            raise
+        await hass.async_add_executor_job(core._drop_backups, undo)
     try:
-        core = _core()
         core.refresh_receivers_from_coords(hass, layout)
     except Exception as e:  # noqa: BLE001
         _LOGGER.debug("refresh_receivers_from_coords: %s", e)
