@@ -132,7 +132,7 @@ def test_image_is_copied_from_local_and_replaces_the_old_map(tmp_path, monkeypat
     (maps / "Basement.png").write_bytes(b"keep")
     out = run(imp(_Call(source="df", floors=[_floor(image="/local/df/ground.png")])))
     assert out["images"] == ["Ground"]
-    assert sorted(p.name for p in maps.iterdir()) == ["Basement.png", "Ground.png"] and (maps / "Ground.png").read_bytes() == b"png"
+    assert sorted(p.name for p in maps.iterdir() if p.is_file()) == ["Basement.png", "Ground.png"] and (maps / "Ground.png").read_bytes() == b"png"
     (tmp_path / "secret.png").write_bytes(b"x")
     for bad in ("/local/../secret.png", "/config/secret.png", "/local/df/missing.png"):
         with pytest.raises(Exception, match="must be an image file under /local/"):
@@ -242,7 +242,7 @@ def test_maps_are_in_place_when_the_event_fires_and_a_replaced_map_is_put_back(t
     assert seen == [True]
     (maps / "Ground.png").write_bytes(b"drawn over in the editor")
     assert run(imp(_Call(source="df", floors=[_floor(image="/local/g.png")])))["images"] == ["Ground"]
-    assert (maps / "Ground.png").read_bytes() == b"plan" and not [p for p in maps.iterdir() if p.name.startswith(".")]
+    assert (maps / "Ground.png").read_bytes() == b"plan" and not [p for p in maps.iterdir() if p.is_file() and p.name.startswith(".")]
 
 
 def test_a_failed_install_puts_every_map_back(tmp_path, monkeypatch):
@@ -365,7 +365,7 @@ def test_round_six_edges(tmp_path, monkeypatch):
     maps = Path(st.maps_dir(hass))
     (maps / "Ground.jpg").write_bytes(b"rival")
     assert run(imp(_Call(source="df", floors=[_floor(rooms=None, image="/local/g.png")])))["images"] == ["Ground"]
-    assert sorted(p.name for p in maps.iterdir()) == ["Ground.png"]
+    assert sorted(p.name for p in maps.iterdir() if p.is_file()) == ["Ground.png"]
 
 
 def test_a_proxy_placed_on_two_floors_keeps_its_other_placement(tmp_path, monkeypatch):
@@ -564,3 +564,28 @@ def test_an_unreadable_truth_store_refuses_and_a_failed_mark_write_puts_the_layo
     with pytest.raises(OSError):
         run(imp(_Call(source="df", floors=sent)))
     assert run(st.load_truth(hass))["marks"][0]["x"] == 10.0   # the marks written first are put back
+
+
+def test_a_replaced_plan_is_kept_by_its_sha_and_comes_back_with_its_snapshot(tmp_path):
+    import hashlib
+    maps = tmp_path / "maps"
+    maps.mkdir()
+    (maps / "Home.png").write_bytes(b"old plan")
+    old_sha = hashlib.sha256(b"old plan").hexdigest()[:16]
+    new = tmp_path / "new.png"
+    new.write_bytes(b"new plan")
+    new_sha = hashlib.sha256(b"new plan").hexdigest()[:16]
+    sextant._drop_backups(sextant._install_floor_images(str(maps), [("Home", new, new_sha)]))
+    assert (maps / "Home.png").read_bytes() == b"new plan"
+    assert (maps / ".replaced" / f"{old_sha}.png").read_bytes() == b"old plan"
+    assert [p.name for p in maps.iterdir() if p.is_file()] == ["Home.png"], "no backup left lying about"
+    # The snapshot names the old revision: its plan is found, and only while the live one differs.
+    snap = {"floor": [{"name": "Home", "map_sha": old_sha}]}
+    live = {"floor": [{"name": "Home", "map_sha": new_sha}]}
+    plans = sextant._plans_to_restore(str(maps), snap, live)
+    assert [(n, sha) for n, _f, sha in plans] == [("Home", old_sha)]
+    assert sextant._plans_to_restore(str(maps), snap, snap) == []
+    assert sextant._plans_to_restore(str(maps), {"floor": [{"name": "Home", "map_sha": "gone"}]}, live) == []
+    sextant._drop_backups(sextant._install_floor_images(str(maps), plans))
+    assert (maps / "Home.png").read_bytes() == b"old plan"
+    assert (maps / ".replaced" / f"{new_sha}.png").is_file(), "the restore can be undone too"
