@@ -378,9 +378,9 @@ def test_config_flow_discovers_sensor_and_aligns_ecovacs(tmp_path):
         bad = Bad()
         _run(ws.ws_robot_align(hass, bad, {
             "id": 3, "vacuum": "vacuum.eco", "floor": "F",
-            "map_entity": "sensor.eco_map_geometry", "room_overrides": overrides,
+            "map_entity": "sensor.eco_map_geometry", "room_overrides": overrides, "map_id": "map-1",   # the right map: only the room check can refuse
         }))
-        assert "override" in bad.error
+        assert "names a room" in bad.error   # not the map-changed refusal
 
 
 def test_explicit_override_wins_over_an_earlier_automatic_match():
@@ -542,3 +542,8 @@ def test_submitted_overrides_must_be_for_the_active_map(tmp_path):
     conn = Conn()
     _run(ws.ws_robot_align(hass, conn, {**base, "map_id": "map-1"}))
     assert conn.error is None and conn.result["map_id"] == "map-1"
+
+
+def test_a_robot_row_outlives_a_slow_poll():
+    assert sextant._robot_timeout({"tuning": {"robot_poll_secs": 300}}) >= 300 + sextant.ROBOT_TICK_SECS
+    assert sextant._robot_timeout({}) >= 3 * sextant.ROBOT_TICK_SECS

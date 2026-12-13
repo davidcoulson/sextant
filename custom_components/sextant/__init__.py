@@ -443,10 +443,38 @@ def _undo_floor_images(undo):
                 _LOGGER.error("import_layout: could not restore %s from %s: %s", original.name, backup.name, e)
 
 
+REPLACED_PLANS_KEPT = 8
+
+
 def _drop_backups(undo):
+    """A plan that was replaced is kept under its map_sha in ``.replaced`` (the
+    newest REPLACED_PLANS_KEPT), so restoring a snapshot can put it back."""
     for step in undo:
-        for backup, _original in step["moved"]:
-            backup.unlink(missing_ok=True)
+        for backup, original in step["moved"]:
+            try:
+                keep = backup.parent / ".replaced"
+                keep.mkdir(exist_ok=True)
+                os.replace(backup, keep / f"{hashlib.sha256(backup.read_bytes()).hexdigest()[:16]}{original.suffix.lower()}")
+                for old in sorted(keep.iterdir(), key=lambda f: f.stat().st_mtime)[:-REPLACED_PLANS_KEPT]:
+                    old.unlink(missing_ok=True)
+            except OSError as e:   # the plan is only history now: losing it loses nothing live
+                _LOGGER.warning("Could not keep the replaced plan %s: %s", original.name, e)
+                backup.unlink(missing_ok=True)
+
+
+def _plans_to_restore(maps_path, restored, current):
+    """(floor, kept file, sha) for each floor of ``restored`` whose plan revision
+    (map_sha) differs from the live one and is still kept."""
+    live = {f.get("name"): f.get("map_sha") for f in (current or {}).get("floor", []) if isinstance(f, dict)}
+    keep = Path(maps_path) / ".replaced"
+    out = []
+    for f in restored.get("floor", []):
+        sha = f.get("map_sha") if isinstance(f, dict) else None
+        if isinstance(sha, str) and sha and sha != live.get(f.get("name")):
+            hit = next((p for p in keep.glob(f"{sha}.*") if p.is_file()), None) if keep.is_dir() else None
+            if hit is not None:
+                out.append((f["name"], hit, sha))
+    return out
 
 
 def _safe_maps_child(maps_path, raw_name, allowed_exts=None):
@@ -2400,6 +2428,10 @@ def _kf_step(x, P, meas, dt, r_var, a_var_move, a_var_still, moving, move_nis, h
 # one is logged every so often instead of every fifteen seconds.
 _cycle_error_last = None
 _cycle_error_count = 0
+# When the cycle last failed and the line of ours it failed in, for the diagnostics download
+# (which leaves the message out: it can name things and rooms).
+_cycle_error_at = None
+_cycle_error_where = None
 CYCLE_ERROR_REPEAT_EVERY = 40   # roughly every ten minutes at a 15 s cycle
 # thing -> cycles in a row its positioning has raised; rate-limits its log line.
 _thing_error_counts = {}
@@ -2561,8 +2593,12 @@ async def update_tracked_entities(hass):
             # elections was invisible for a day. Repeats of the same failure
             # are counted rather than repeated, so a persistent one does not
             # bury the log.
-            global _cycle_error_last, _cycle_error_count
+            global _cycle_error_last, _cycle_error_count, _cycle_error_at, _cycle_error_where
             message = f"{type(e).__name__}: {e}"
+            _cycle_error_at = time.time()
+            import traceback  # noqa: PLC0415 - only on a failure
+            ours = [f for f in traceback.extract_tb(e.__traceback__) if "/sextant/" in f.filename.replace("\\", "/")]
+            _cycle_error_where = f"{ours[-1].filename.replace(chr(92), '/').rsplit('/', 1)[-1]}:{ours[-1].lineno} in {ours[-1].name}" if ours else None
             if message == _cycle_error_last:
                 _cycle_error_count += 1
                 if _cycle_error_count % CYCLE_ERROR_REPEAT_EVERY == 0:
@@ -4353,8 +4389,8 @@ def _position_timeout(layout):
 
 def _robot_timeout(layout):
     """The position timeout for a robot, never shorter than a few timer passes: it is refreshed
-    every ROBOT_TICK_SECS, and a row must not lapse between two of them."""
-    return max(_position_timeout(layout), 3 * ROBOT_TICK_SECS)
+    every ROBOT_TICK_SECS, and its map is read every robot_poll_secs: a row must not lapse between two of either."""
+    return max(_position_timeout(layout), 3 * ROBOT_TICK_SECS, _tuning(layout, "robot_poll_secs") + 2 * ROBOT_TICK_SECS)
 
 
 async def prune_stale_positions(hass):
@@ -5086,6 +5122,19 @@ _room_presence_on = {}
 _radar_pet_claims = {}
 
 
+def _room_holds(layout):
+    """(floor, room) -> the room's own Hold, where it has one."""
+    return {(f.get("name"), z.get("entity_id")): float(z["hold_s"]) for f in layout["floor"] for z in (f.get("zones") or [])
+            if isinstance(z, dict) and not z.get("no_go") and isinstance(z.get("hold_s"), (int, float)) and z["hold_s"] >= 0}
+
+
+def _presence_sensors(hass, layout):
+    """(floor, room) -> is the room's presence sensor on."""
+    return {(f.get("name"), z.get("entity_id")): getattr(hass.states.get(z["presence_entity"]), "state", None) == "on"
+            for f in layout["floor"] for z in (f.get("zones") or [])
+            if isinstance(z, dict) and not z.get("no_go") and isinstance(z.get("presence_entity"), str) and z["presence_entity"]}
+
+
 async def _radar_cycle(hass, layout, now=None):
     """One reading: every placed radar's targets, followed as tracks and
     paired with things; the untracked count, the rooms and the subscribers
@@ -5097,7 +5146,20 @@ async def _radar_cycle(hass, layout, now=None):
     placed = [(f, r) for f in layout.get("floor", []) for r in (f.get("radars") or [])
               if isinstance(r, dict) and r.get("device_id") and isinstance(r.get("cords"), dict)]
     if not placed:
-        if _radar_frame["targets"] or _radar_tracker.tracks:
+        sensors = _presence_sensors(hass, layout) if _tuning(layout, "mmwave_rooms") else {}
+        if sensors:
+            # No radar on the plan: the rooms' presence sensors alone, on the radar's clock.
+            if _radar_frame["targets"] or _radar_tracker.tracks:   # a radar just taken off
+                _radar_frame = {"t": now, "targets": [], "claims": {}}
+                _radar_tracker.clear()
+                update_sextant_sensor_state(hass, UNTRACKED_ENTITY_ID, 0, {"rooms": [], "targets": []})
+                _radar_push(hass, [])
+            hass.data["sextant_radar_rooms"] = radars_mod.presence_rooms(
+                {}, sensors, _room_presence_on, now, _room_holds(layout), _tuning(layout, "mmwave_hold_s"))
+            _publish_rooms(hass)
+            return True
+        _room_presence_on.clear()
+        if _radar_frame["targets"] or _radar_tracker.tracks or hass.data.get("sextant_radar_rooms"):
             _radar_frame = {"t": now, "targets": [], "claims": {}}
             _radar_tracker.clear()
             update_sextant_sensor_state(hass, UNTRACKED_ENTITY_ID, 0, {"rooms": [], "targets": []})
@@ -5135,8 +5197,7 @@ async def _radar_cycle(hass, layout, now=None):
     _radar_tracker.verify_s = _tuning(layout, "mmwave_verify_s")
     _radar_tracker.hold_s = _tuning(layout, "mmwave_hold_s")
     scales = {f.get("name"): f["scale"] for f in layout["floor"] if isinstance(f.get("scale"), (int, float)) and f["scale"] > 0}
-    holds = {(f.get("name"), z.get("entity_id")): float(z["hold_s"]) for f in layout["floor"] for z in (f.get("zones") or [])
-             if isinstance(z, dict) and not z.get("no_go") and isinstance(z.get("hold_s"), (int, float)) and z["hold_s"] >= 0}
+    holds = _room_holds(layout)
     tracks = _radar_tracker.update(targets, now, scales, holds)
     # Pair per floor, against each thing's Bluetooth fix from the last cycle.
     rows = [r for r in apitricords if isinstance(r, dict) and now - (r.get("updated") or 0) <= RADAR_FRESH_S
@@ -5178,11 +5239,7 @@ async def _radar_cycle(hass, layout, now=None):
                 seen["held"] += t["state"] == "held"
                 seen["unknown"] += not t["thing"] and t["id"] not in pets   # no phone, watch, pet tag or robot accounts for it
                 seen["pets"] += t["id"] in pets
-        # shortcut: read on the radar's clock, so a room's presence sensor counts only while some radar is placed; give it its own tick if one is wanted without.
-        sensors = {(f.get("name"), z.get("entity_id")): getattr(hass.states.get(z["presence_entity"]), "state", None) == "on"
-                   for f in layout["floor"] for z in (f.get("zones") or [])
-                   if isinstance(z, dict) and not z.get("no_go") and isinstance(z.get("presence_entity"), str) and z["presence_entity"]}
-        by_room = radars_mod.presence_rooms(by_room, sensors, _room_presence_on, now, holds, _radar_tracker.hold_s)
+        by_room = radars_mod.presence_rooms(by_room, _presence_sensors(hass, layout), _room_presence_on, now, holds, _radar_tracker.hold_s)
     hass.data["sextant_radar_rooms"] = by_room
     _publish_rooms(hass)       # every reading: a hold or "extended" runs out with nothing else changing
     _radar_push(hass, tracks)

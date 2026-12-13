@@ -180,3 +180,5 @@ are in [Sensors, card, services and API](automation.md).
 | Nothing is placed at all | Fewer than three proxies hear it, or Bermuda is not tracking it. Check the proxy list on Live and the Things page. |
 | A proxy shows orange on Edit | Bermuda does not report it any more: renamed, offline, or its address changed. |
 | Everything on one floor is a little off | That floor's scale. Pins will tell you if it is. |
+
+If none of that helps, or the page itself looks wrong, use **Report a problem** under **Setup → Proxies**. It opens a GitHub issue with this browser's details already filled in: versions, window size and scaling, theme, and any errors Sextant hit in this browser. **Copy debug info** copies the same text instead. Attach HA's diagnostics file too (Settings → Devices & services → Sextant → ⋮ → Download diagnostics). It has counts and timings only, no names, addresses or plan: whether the positioning cycle runs and how long it takes, its last error, and how long since each kind of thing was heard and last moved.

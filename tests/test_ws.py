@@ -817,3 +817,23 @@ def test_a_pin_refused_for_a_recent_move_saves_nothing(tmp_path, monkeypatch):
 def test_mark_public_span_follows_the_current_samples():
     assert ws._mark_public({"id": 1, "samples": [{"t": 10.0}, {"t": 40.0}]})["span_secs"] == 30
     assert ws._mark_public({"id": 1, "samples": [{"t": 10.0}, {"t": 295.0}]})["span_secs"] == 285
+
+
+def test_restoring_a_snapshot_puts_its_kept_plan_back(tmp_path):
+    import hashlib
+    import sextant.snapshots as sn
+    hass = _hass_with_layout(tmp_path, None)
+    maps = tmp_path / "sextant_maps"
+    (maps / ".replaced").mkdir(parents=True)
+    (maps / "F.png").write_bytes(b"new plan")
+    old = hashlib.sha256(b"old plan").hexdigest()[:16]
+    (maps / ".replaced" / f"{old}.png").write_bytes(b"old plan")
+    base = _layout()
+    run(st.save_layout(hass, {**base, "floor": [{**base["floor"][0], "map_sha": old}]}))
+    run(st.save_layout(hass, {**base, "floor": [{**base["floor"][0], "map_sha": "newnewnewnewnewn"}]}))
+    snap = run(sn.listing(hass))[0]["id"]
+    conn = _Conn()
+    run(ws.ws_snapshots_restore(hass, conn, {"type": "sextant/snapshots/restore", "id": snap}))
+    assert not conn.errors
+    assert (maps / "F.png").read_bytes() == b"old plan"
+    assert st.get_layout(hass)["floor"][0]["map_sha"] == old

@@ -33,6 +33,14 @@ proxy is within `outside_near_m`. And once no proxy hears her at all, a dog whos
 thing is already in while that room's wall is within 1.5 m of the nearest one
 (a fix inside a void is no evidence for either side of it).
 
+**Fixes on the walls.** A fix that lands outside every room is snapped to the
+nearest room (unless it reads Outside, above), which puts it on that room's wall. A history full of dots along
+the walls means fixes are landing outside the rooms: proxies reading long
+(not calibrated yet), proxy positions that are off, or a floor plan that is
+not lined up with the one above or below. Check the proxies sit where the plan
+says, run [calibration](calibration.md), and add location pins where a thing
+sits often.
+
 **Fingerprints.** Every proxy that advertises is heard by every other
 proxy, so Bermuda continuously measures a labelled vector of ranges at a
 known position: one reference fingerprint per proxy, for free. With

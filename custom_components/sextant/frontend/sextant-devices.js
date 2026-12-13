@@ -995,14 +995,16 @@ class SextantDevices extends LitElement {
         const f = r.fit, busy = this._busy === `robot:${r.vacuum}`;
         const floor = this._robotFloor?.[r.vacuum] || r.floor || floors[0];
         const mapEntity = this._robotMap?.[r.vacuum] || r.map_entity || "";
-        const roomOverrides = this._robotOverrides?.[r.vacuum] || r.room_overrides || {};
+        // A draft belongs to the map it was edited against: a list refresh onto another map drops it.
+        const draft = this._robotOverrides?.[r.vacuum]?.mapId === r.map_id ? this._robotOverrides[r.vacuum].rooms : null;
+        const roomOverrides = draft || r.room_overrides || {};
         const floorZones = (this.data?.layout?.floor || []).find((item) => item.name === floor)?.zones || [];
         const roomOptions = floorZones.filter((z) => z.entity_id && !z.no_go)
           .map((z) => ({ value: z.entity_id, label: z.entity_id }));
         return html`<div class="robot" style="padding: 8px 0; border-top: 1px solid var(--divider-color)">
           <div class="row"><b>${r.name}</b><span class="muted small">${r.state || "unknown"}${r.map_name ? ` · map "${r.map_name}"` : ""}</span><span class="grow"></span>
             ${uiSelect({ label: "Floor", value: floor, options: floors.map((n) => ({ value: n, label: n })), onChange: (v) => { this._robotFloor = { ...(this._robotFloor || {}), [r.vacuum]: v }; }, style: "width: 180px" })}
-            ${uiButton({ label: busy ? "Reading its map…" : f ? "Line up again" : "Line up", kind: "primary", icon: "mdi:vector-link", disabled: busy || (r.provider === "roborock" && !this._robots?.action_available) || (r.provider === "ecovacs" && !mapEntity), onClick: () => this._alignRobot(r.vacuum, floor, mapEntity, r.provider === "ecovacs" ? this._robotOverrides?.[r.vacuum] || null : null, r.map_id) })}
+            ${uiButton({ label: busy ? "Reading its map…" : f ? "Line up again" : "Line up", kind: "primary", icon: "mdi:vector-link", disabled: busy || (r.provider === "roborock" && !this._robots?.action_available) || (r.provider === "ecovacs" && !mapEntity), onClick: () => this._alignRobot(r.vacuum, floor, mapEntity, r.provider === "ecovacs" ? draft : null, r.map_id) })}
             ${r.floor ? html`<button class="iconbtn danger" title="Stop placing ${r.name}" aria-label="Stop placing ${r.name}" @click=${() => this._removeRobot(r.vacuum, r.name)}><ha-icon icon="mdi:trash-can-outline"></ha-icon></button>` : nothing}
           </div>
           ${r.provider === "ecovacs" ? html`<div class="row" style="padding-top: 6px">
@@ -1016,7 +1018,7 @@ class SextantDevices extends LitElement {
               ${uiSelect({ label: `Match ${room.name}`, value: roomOverrides[String(room.id)] || "", options: [{ value: "", label: "Automatic" }, ...roomOptions], onChange: (v) => {
                 const next = { ...roomOverrides };
                 if (v) next[String(room.id)] = v; else delete next[String(room.id)];
-                this._robotOverrides = { ...(this._robotOverrides || {}), [r.vacuum]: next };
+                this._robotOverrides = { ...(this._robotOverrides || {}), [r.vacuum]: { mapId: r.map_id, rooms: next } };
               }, style: "width: 220px" })}
             </div>`)}
           </details>` : nothing}` : nothing}

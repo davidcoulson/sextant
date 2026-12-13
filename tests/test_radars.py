@@ -871,3 +871,16 @@ def test_target_list_has_no_fixed_slot_count():
 def test_the_push_names_the_layout_version_so_a_card_can_reload(tmp_path):
     hass, _ = _hass(tmp_path)
     assert sextant._slim_payload(sextant._push_payload(hass))["layout_version"] == st.get_layout_version(hass)
+def test_a_rooms_presence_sensor_counts_with_no_radar_on_the_plan(tmp_path):
+    hass, states = _hass(tmp_path)
+    layout = st.get_layout(hass)
+    layout["floor"][0]["radars"] = []
+    layout["floor"][0]["zones"][0]["presence_entity"] = "binary_sensor.office_occ"
+    states["binary_sensor.office_occ"] = state("on")
+    assert run(sextant._radar_cycle(hass, layout)) is True     # keeps its own tick
+    assert hass.data["sextant_radar_rooms"] == {("Office Floor", "Office"): {"count": 1, "held": 0}}
+    states["binary_sensor.office_occ"] = state("off")
+    run(sextant._radar_cycle(hass, layout, now=time.time() + 1000))
+    assert hass.data["sextant_radar_rooms"] == {}
+    del layout["floor"][0]["zones"][0]["presence_entity"]
+    assert run(sextant._radar_cycle(hass, layout)) is False
