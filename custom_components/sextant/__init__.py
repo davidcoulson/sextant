@@ -5397,6 +5397,7 @@ def _record_robot_path(hass, vac, path, at):
     rs["path_at"], rs["path_head"] = at, head
     history = get_position_history(hass)
     thing = robot_thing(vac)
+    zones_at = [{"entity": thing, "data": layout}]   # the placement's own room and spot lookups
     if fresh and not first_read:
         # A busy robot draws thousands of points per task; the ring is shared
         # with every other thing's trail, so keep the shape and drop the rest.
@@ -5441,8 +5442,17 @@ def _record_robot_path(hass, vac, path, at):
             x, y = robots_mod.apply(transform, (map_x, map_y))
             drawn += 1
             try:
+                # Where the point is, by the placement's own lookups. A point
+                # with no room starts a stay with no room in the timeline, so
+                # every poll of a clean became a stay with no room (the batch)
+                # followed by a short one in the room (the placement), over and
+                # over, even when the robot never left it - and spent the
+                # timeline's segment budget doing so.
+                at_point = Point(x, y)
                 history.record_path(thing, since + span * drawn / total,
-                                    x / scale, y / scale, floor, scale)
+                                    x / scale, y / scale, floor, scale,
+                                    find_zone_for_point(hass, zones_at, thing, floor, at_point),
+                                    find_sub_zone_for_point(hass, zones_at, thing, floor, at_point)[0])
             except Exception as e:  # noqa: BLE001 - the trail must never break placing
                 _LOGGER.debug("Robot %s: trail point not recorded: %s", vac, e)
                 return

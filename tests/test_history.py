@@ -587,3 +587,13 @@ def test_last_ts_is_the_newest_kept_point():
     h.record_path(ENT, 1005, 1.1, 2.0, FLOOR, SCALE)
     assert h.last_ts(ENT) == 1005
     assert h.last_ts("nobody") is None
+
+
+def test_record_path_keeps_the_room_and_spot_it_is_given():
+    # A trail point is a point like any other: the timeline splits stays on
+    # room and spot, so a trail with no room is a timeline with no room.
+    h = hist()
+    h.record_path(ENT, 1000, 1.0, 1.0, FLOOR, SCALE, "Kitchen", "Sink")
+    h.record_path(ENT, 1010, 1.1, 1.0, FLOOR, SCALE)
+    track = h.tracks[ENT]
+    assert [(track.zones[z], track.spots[s]) for z, s in zip(track.z, track.sp)] == [("Kitchen", "Sink"), ("", "")]

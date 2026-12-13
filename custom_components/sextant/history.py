@@ -261,13 +261,15 @@ class PositionHistory:
         self.cfg = cfg
 
     # --- recording ---------------------------------------------------------
-    def record_path(self, ent, ts, x_m, y_m, floor, scale, zone=None):
+    def record_path(self, ent, ts, x_m, y_m, floor, scale, zone=None, spot=None):
         """Keep one point of a trail something else has already drawn.
 
         ``record`` gates on movement and time, which is right for a fix that
         arrives on its own but wrong for a robot's real path: the zigzag IS
         the shape, and a gate would straighten it. The caller spreads the
         points over the time they were drawn, so the scrubber still walks it.
+        ``zone`` and ``spot`` are where the point is, like for ``record``: a
+        point with no room starts a stay with no room in the timeline.
         """
         if not self.cfg.get("enabled", True):
             return False
@@ -279,7 +281,7 @@ class PositionHistory:
             track = self.tracks[ent] = _Track()
         fi = track.floor_index(floor, scale)
         zi = track.zone_index(zone)
-        si = track.spot_index(None)
+        si = track.spot_index(spot)
         gap = 0
         last = track.last_kept
         if last is None or ts < last[0]:
@@ -288,7 +290,7 @@ class PositionHistory:
             gap = GAP_FRAME
             fi = track.floor_index(floor, scale)
             zi = track.zone_index(zone)
-            si = track.spot_index(None)
+            si = track.spot_index(spot)
         elif fi != last[3]:
             gap = GAP_FRAME           # different pixel frame: break the line
         if track.force_gap:

@@ -455,3 +455,36 @@ def test_the_trail_is_not_written_to_the_recorder():
     # drop every attribute of the state instead of storing it.
     from sextant import sensor
     assert "trail_d" in sensor.CustomDistanceSensor._unrecorded_attributes
+
+
+# --- third round: the trail is part of the room timeline ------------------------
+
+def test_a_clean_that_stays_in_one_room_is_one_stay(tmp_path):
+    # The timeline starts a new stay whenever floor, room or spot changes, and
+    # every trail point used to carry no room: each poll of a clean became a
+    # stay with no room (the batch) followed by a short one in the room (the
+    # placement), over and over, even though the robot never left it.
+    hass, _calls, _tasks = _hass_with_robot(tmp_path, "cleaning", position=(1000.0, 1000.0))
+    h = sextant.get_position_history(hass)
+    thing = sextant.robot_thing("vacuum.rocky")
+    path = [(1000.0 + 50.0 * i, 1000.0) for i in range(20)]     # plan x 100..195: the Dining Room
+    sextant._record_robot_path(hass, "vacuum.rocky", path[:5], 1000.0)              # baseline read
+    for n, at in ((10, 1030.0), (15, 1060.0), (20, 1090.0)):
+        sextant._record_robot_path(hass, "vacuum.rocky", path[:n], at)
+        h.record(thing, at, 1.9, 1.0, "G", 100.0, "Dining Room", "unknown")       # the placement of that read
+    stays = h.timeline(thing, 0.0, 2000.0)["stays"]
+    assert [(s.get("room"), s.get("spot")) for s in stays] == [("Dining Room", None)], stays
+
+
+def test_a_trail_point_that_leaves_the_rooms_has_no_room_rather_than_the_last_one(tmp_path):
+    # A point no zone covers is honestly "no room" (index 0, named ""), not
+    # the room the point before it was in.
+    hass, _calls, _tasks = _hass_with_robot(tmp_path, "cleaning", position=(1000.0, 1000.0))
+    h = sextant.get_position_history(hass)
+    thing = sextant.robot_thing("vacuum.rocky")
+    sextant._record_robot_path(hass, "vacuum.rocky", [(1000.0, 1000.0)], 1000.0)                     # baseline read
+    sextant._record_robot_path(hass, "vacuum.rocky",                                             # then inside, then outside
+                               [(1000.0, 1000.0), (1100.0, 1000.0), (3000.0, 6000.0)], 1030.0)
+    track = h.tracks[thing]
+    assert [track.zones[z] for z in track.z] == ["Dining Room", ""]
+    assert [track.spots[s] for s in track.sp] == ["", ""]
