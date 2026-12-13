@@ -446,18 +446,22 @@ def _undo_floor_images(undo):
 REPLACED_PLANS_KEPT = 8
 
 
-def _keep_replaced_plan(path, suffix):
+def _keep_replaced_plan(path, suffix, delete_on_fail=True):
     """Move a plan that is no longer in use into ``.replaced`` under its map_sha, and
-    keep only the newest REPLACED_PLANS_KEPT there. Never raises: the plan is only history."""
+    keep only the newest REPLACED_PLANS_KEPT there. Never raises: the plan is only history.
+    A failed move deletes the file only for an import's backup, never for a map the editor dropped."""
     try:
         keep = path.parent / ".replaced"
         keep.mkdir(exist_ok=True)
-        os.replace(path, keep / f"{hashlib.sha256(path.read_bytes()).hexdigest()[:16]}{suffix.lower()}")
+        kept = keep / f"{hashlib.sha256(path.read_bytes()).hexdigest()[:16]}{suffix.lower()}"
+        os.replace(path, kept)
+        os.utime(kept)   # newest now, whatever the plan's age: the prune below must not take it first
         for old in sorted(keep.iterdir(), key=lambda f: f.stat().st_mtime)[:-REPLACED_PLANS_KEPT]:
             old.unlink(missing_ok=True)
     except OSError as e:
         _LOGGER.warning("Could not keep the replaced plan %s: %s", path.name, e)
-        path.unlink(missing_ok=True)
+        if delete_on_fail:
+            path.unlink(missing_ok=True)
 
 
 def _drop_backups(undo):
@@ -11411,7 +11415,7 @@ class SextantSaveAPIText(HomeAssistantView):
 def _keep_removed_plan(path):
     """A map the editor drops goes to ``.replaced`` too: a snapshot of the floor still names it."""
     if path.is_file():
-        _keep_replaced_plan(path, path.suffix)
+        _keep_replaced_plan(path, path.suffix, delete_on_fail=False)
 
 
 def _unlink_if_exists(path):

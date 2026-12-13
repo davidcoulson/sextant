@@ -840,3 +840,18 @@ def test_restoring_a_snapshot_puts_its_kept_plan_back(tmp_path):
     assert not conn.errors
     assert (maps / "F.png").read_bytes() == b"old plan"
     assert st.get_layout(hass)["floor"][0]["map_sha"] == old
+
+
+def test_a_floor_deleted_by_a_save_is_still_named_in_its_snapshot(tmp_path):
+    import hashlib
+    import sextant.snapshots as sn
+    hass = _hass_with_layout(tmp_path, None)
+    maps = tmp_path / "sextant_maps"
+    maps.mkdir(parents=True)
+    (maps / "F.png").write_bytes(b"kitchen plan")
+    run(st.save_layout(hass, _layout()))
+    first = st.get_layout(hass)
+    del first["floor"][0]["map_sha"]                         # a layout saved before plans were named
+    run(st.save_layout(hass, {"floor": [{"name": "G", "scale": 100.0, "receivers": [], "zones": [], "subzones": []}]}))
+    snap = run(sn.read(hass, run(sn.listing(hass))[0]["id"]))
+    assert snap["floor"][0]["map_sha"] == hashlib.sha256(b"kitchen plan").hexdigest()[:16]
