@@ -866,3 +866,8 @@ def test_target_list_has_no_fixed_slot_count():
     spec = radars.device_spec(["sensor.k_mmwave_targets"])
     four = "[" + ",".join('{"x": %d, "y": 200}' % (100 * n) for n in range(1, 5)) + "]"
     assert [i for i, *_ in radars.read_targets(spec, lambda e: state(four), 6.0)] == [1, 2, 3, 4]
+
+
+def test_the_push_names_the_layout_version_so_a_card_can_reload(tmp_path):
+    hass, _ = _hass(tmp_path)
+    assert sextant._slim_payload(sextant._push_payload(hass))["layout_version"] == st.get_layout_version(hass)
