@@ -57,10 +57,13 @@ const SPREADS = { real: 1, apart: 1.8, exploded: 3 };
 const OBJECT_URLS = new Map(); // authenticated image path -> object URL, per page load
 
 // A plan's URL carries ?v=<map_sha>: a new revision frees the blob of the one it replaces.
+const NEWEST = new Map(); // plan path -> the revision asked for last
 function cacheObjectUrl(url, objectUrl) {
   const path = url.split("?")[0];
-  for (const [k, v] of OBJECT_URLS) if (k !== url && k.split("?")[0] === path) { URL.revokeObjectURL(v); OBJECT_URLS.delete(k); }
-  OBJECT_URLS.set(url, objectUrl);
+  if (OBJECT_URLS.has(url)) { URL.revokeObjectURL(objectUrl); return OBJECT_URLS.get(url); }   // a second fetch of one URL
+  if (NEWEST.get(path) === url) for (const [k, v] of OBJECT_URLS) if (k.split("?")[0] === path) { URL.revokeObjectURL(v); OBJECT_URLS.delete(k); }
+  OBJECT_URLS.set(url, objectUrl);   // a late old revision is kept, not allowed to evict the newest
+  return objectUrl;
 }
 
 /** Twice a ring's signed area: its sign says which way round it is drawn. */
@@ -190,14 +193,14 @@ class SextantStack extends LitElement {
       this._draw();
     };
     this._images.set(floorName, img);
+    NEWEST.set(url.split("?")[0], url);
     const cached = OBJECT_URLS.get(url);
     if (cached) { img.src = cached; return null; }
     const failed = () => { img.failedAt = Date.now(); };
     this.hass.fetchWithAuth(url).then(async (r) => {
       if (!r.ok) return failed();
       const o = URL.createObjectURL(await r.blob());
-      cacheObjectUrl(url, o);
-      img.src = o;
+      img.src = cacheObjectUrl(url, o);
     }).catch(failed);   // no plan yet: the rooms still draw
     return null;
   }
