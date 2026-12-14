@@ -10699,12 +10699,15 @@ async def _reload_code_once(hass) -> None:
     unloaded = []
     try:
         for entry in entries:
+            from homeassistant.helpers.entity_platform import async_get_platforms  # noqa: PLC0415
+            # Kept from before the unload: a destroyed platform leaves Home Assistant's list.
+            platforms = [p for p in async_get_platforms(hass, DOMAIN) if p.config_entry is entry]
             if not await hass.config_entries.async_unload(entry.entry_id):
                 # Its platforms are torn down one by one and some may be gone already:
                 # only a restart makes that entry whole again.
                 raise HomeAssistantError(f"Sextant: {entry.title} did not unload and may be partly torn down")
-            from homeassistant.helpers.entity_platform import async_get_platforms  # noqa: PLC0415
-            if any(p.entities for p in async_get_platforms(hass, DOMAIN) if p.config_entry is entry):
+            if any(p.entities for p in platforms):
+                hass.data["sextant_reload_blocked"] = True  # old entities live on: only a restart helps
                 raise HomeAssistantError(f"Sextant: {entry.title} unloaded but left entities behind")
             unloaded.append(entry)
     except Exception as err:

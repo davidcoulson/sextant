@@ -512,6 +512,9 @@ def test_entities_left_by_the_first_unload_stop_the_reload(tmp_path, monkeypatch
         reload()
     assert sys.modules["reloadme"] is old
     assert entry.state is sextant.ConfigEntryState.LOADED
+    with pytest.raises(Exception, match="restart Home Assistant"):
+        reload()  # latched: a retry leaves the modules in place too
+    assert sys.modules["reloadme"] is old
 
 
 def test_a_loaded_entry_whose_entities_survive_its_unload_blocks_the_swap(tmp_path, monkeypatch):
