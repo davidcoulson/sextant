@@ -456,3 +456,34 @@ def test_a_retrying_entry_is_set_up_again_when_the_new_code_is_kept(tmp_path, mo
         reload()
     assert "did not set up again" not in str(raised.value)
     assert retrying.state is sextant.ConfigEntryState.SETUP_RETRY  # unloaded, then set up again
+
+
+def test_a_refused_unload_blocks_the_next_reload(tmp_path, monkeypatch):
+    import asyncio
+
+    import pytest
+
+    hass, entry, second, old, reload, write, _ = _two_entries(tmp_path, monkeypatch)
+    hass.config_entries.entries.remove(second)
+    failed_unload = object()  # Home Assistant's FAILED_UNLOAD: not loaded, entities still running
+
+    async def unload(entry_id):
+        entry.state = failed_unload
+        return False
+
+    hass.config_entries.async_unload = unload
+    with pytest.raises(Exception, match="Sextant did not unload"):
+        reload()
+    with pytest.raises(Exception, match="restart Home Assistant"):
+        asyncio.run(sextant.reload_code(hass))
+    assert sys.modules.get("reloadme") is old  # nothing was dropped under the half-unloaded entry
+
+
+def test_a_rollback_unloads_a_platform_only_the_new_code_has(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    write("__init__.py", "from .sub import VALUE\n\n_PLATFORMS = ('sensor', 'lawn_mower')\n\n\ndef setup():\n    raise RuntimeError\n")
+    with pytest.raises(Exception, match="previous code"):
+        reload()
+    assert "lawn_mower" in hass.config_entries.forwarded

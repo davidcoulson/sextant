@@ -10705,6 +10705,9 @@ async def _reload_code_once(hass) -> None:
                 raise HomeAssistantError(f"Sextant: {entry.title} did not unload and may be partly torn down")
             unloaded.append(entry)
     except Exception as err:
+        # That entry may be partly torn down with entities still on this code, so a later call
+        # (which drops the modules first when nothing is loaded) must not run before a restart.
+        hass.data["sextant_reload_blocked"] = True
         # The old code is still in place: bring back what this call already unloaded.
         down = await _set_up_entries(hass, unloaded)
         note = f"; {down} did not set up again either" if down else ""
@@ -10724,7 +10727,9 @@ async def _reload_code_once(hass) -> None:
         for entry in entries:  # every entry, even after one that will not unload; the repair listener goes with it
             if entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY):
                 # Home Assistant never unloads a failed setup, but it may have forwarded platforms already.
-                for platform in _PLATFORMS:
+                # This module is the old code; the new code may have forwarded platforms the old one lacks.
+                new_platforms = getattr(sys.modules.get(__name__), "_PLATFORMS", ())
+                for platform in dict.fromkeys((*_PLATFORMS, *new_platforms)):
                     try:
                         cleaned = await hass.config_entries.async_forward_entry_unload(entry, platform)
                     except ValueError:  # that platform never got set up
