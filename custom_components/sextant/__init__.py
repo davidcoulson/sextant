@@ -10745,7 +10745,8 @@ async def _reload_code_once(hass) -> None:
                         cleaned = False
                     # Older Home Assistant reports a platform that never loaded (it still lists it) as a
                     # failed unload: that is a failure only when something of it lives on (entities, or a retry).
-                    if not cleaned and (platform.entities or getattr(platform, "_async_cancel_retry_setup", None)):
+                    if not cleaned and (platform.entities or getattr(platform, "_async_cancel_retry_setup", None)
+                                        or getattr(platform, "_setup_complete", False)):
                         cleanup_failed.add(entry.entry_id)
             try:
                 ok = await hass.config_entries.async_unload(entry.entry_id)
