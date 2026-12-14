@@ -10711,6 +10711,7 @@ async def _reload_code_once(hass) -> None:
                 raise HomeAssistantError(f"Sextant: {entry.title} unloaded but left entities behind")
             unloaded.append(entry)
     except Exception as err:
+        hass.data["sextant_reload_blocked"] = True  # an entry may be partly torn down: only a restart helps
         # The old code is still in place: bring back what this call already unloaded.
         down = await _set_up_entries(hass, unloaded)
         note = f"; {down} did not set up again either" if down else ""

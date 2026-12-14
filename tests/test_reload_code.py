@@ -338,6 +338,11 @@ def test_a_refused_unload_sets_the_earlier_entries_up_again(tmp_path, monkeypatc
         reload()
     assert entry.state is sextant.ConfigEntryState.LOADED and second.state is sextant.ConfigEntryState.LOADED
     assert sys.modules["reloadme"] is old
+    import asyncio
+
+    with pytest.raises(Exception, match="last rollback left"):
+        asyncio.run(sextant.reload_code(hass))  # latched: the stuck entry may be partly torn down
+    assert sys.modules["reloadme"] is old
 
 
 def test_an_unload_that_raises_sets_the_earlier_entries_up_again(tmp_path, monkeypatch):
@@ -512,8 +517,10 @@ def test_entities_left_by_the_first_unload_stop_the_reload(tmp_path, monkeypatch
         reload()
     assert sys.modules["reloadme"] is old
     assert entry.state is sextant.ConfigEntryState.LOADED
-    with pytest.raises(Exception, match="restart Home Assistant"):
-        reload()  # latched: a retry leaves the modules in place too
+    import asyncio
+
+    with pytest.raises(Exception, match="last rollback left"):
+        asyncio.run(sextant.reload_code(hass))  # latched: a retry leaves the modules in place too
     assert sys.modules["reloadme"] is old
 
 
