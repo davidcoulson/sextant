@@ -369,7 +369,7 @@ def _install_homeassistant_stubs():
 
     import enum
     _module("homeassistant.config_entries", ConfigFlow=_FakeConfigFlow, OptionsFlow=_FakeOptionsFlow,
-            AbortFlow=_AbortFlow, ConfigEntryState=enum.Enum("ConfigEntryState", "LOADED NOT_LOADED SETUP_ERROR SETUP_RETRY"))
+            AbortFlow=_AbortFlow, HANDLERS={}, ConfigEntryState=enum.Enum("ConfigEntryState", "LOADED NOT_LOADED SETUP_ERROR SETUP_RETRY"))
     sys.modules["homeassistant.helpers.event"].async_call_later = lambda *a, **k: None
     sys.modules["homeassistant.helpers.event"].async_track_time_interval = lambda *a, **k: (lambda: None)
     _module("homeassistant.const", UnitOfLength=types.SimpleNamespace(METERS="m"),
