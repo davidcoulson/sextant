@@ -141,6 +141,9 @@ def _reload_fixture(tmp_path, monkeypatch):
     bus = types.SimpleNamespace(async_fire=lambda event_type, data, context=None: events.append((event_type, data, context)))
     hass = types.SimpleNamespace(data={"components": {}, "missing_platforms": {}}, config_entries=_Entries([entry]),
                                  async_add_executor_job=run, async_add_import_executor_job=run, bus=bus, events=events)
+    # Platforms the entries have set up, as Home Assistant's entity_platform lists them
+    hass.platforms = lambda: [types.SimpleNamespace(domain=p, config_entry=e, entities=[1])
+                              for e in hass.config_entries.entries for p in sextant._PLATFORMS]
     asyncio.run(hass.config_entries.async_setup("x"))
     assert entry.running == 1
     old = sys.modules["reloadme"]
@@ -456,3 +459,38 @@ def test_a_retrying_entry_is_set_up_again_when_the_new_code_is_kept(tmp_path, mo
         reload()
     assert "did not set up again" not in str(raised.value)
     assert retrying.state is sextant.ConfigEntryState.SETUP_RETRY  # unloaded, then set up again
+
+
+def test_entries_with_the_same_title_are_told_apart(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, second, old, reload, write, new_init = _two_entries(tmp_path, monkeypatch)
+    second.title = entry.title
+
+    async def forward(e, platform):
+        return not (e is second and sys.modules["reloadme"] is not old)
+
+    hass.config_entries.async_forward_entry_unload = forward
+    write("__init__.py", new_init.replace("entry.title == 'Second'", "entry.entry_id == 'y'"))
+    write("sub.py", "VALUE = 2\n")
+    with pytest.raises(Exception, match="new code is still running") as raised:
+        reload()
+    assert "did not set up again" not in str(raised.value)
+    assert entry.state is sextant.ConfigEntryState.LOADED  # same title as the stuck one, set up again
+
+
+def test_a_platform_that_never_loaded_is_not_a_failed_cleanup(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+
+    async def forward(e, platform):
+        return False  # older Home Assistant, for a platform that never loaded
+
+    hass.config_entries.async_forward_entry_unload = forward
+    hass.platforms = lambda: [types.SimpleNamespace(domain=p, config_entry=entry, entities=[]) for p in sextant._PLATFORMS]
+    write("__init__.py", "from .sub import VALUE\n\n\ndef setup():\n    if VALUE != 1:\n        raise RuntimeError\n    return VALUE\n")
+    write("sub.py", "VALUE = 2\n")
+    with pytest.raises(Exception, match="previous code is running again"):
+        reload()
+    assert sys.modules["reloadme"] is old

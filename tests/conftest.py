@@ -367,6 +367,7 @@ def _install_homeassistant_stubs():
     class _AbortFlow(Exception):
         pass
 
+    _module("homeassistant.helpers.entity_platform", async_get_platforms=lambda hass, domain: hass.platforms())
     import enum
     _module("homeassistant.config_entries", ConfigFlow=_FakeConfigFlow, OptionsFlow=_FakeOptionsFlow,
             AbortFlow=_AbortFlow, HANDLERS={}, ConfigEntryState=enum.Enum("ConfigEntryState", "LOADED NOT_LOADED SETUP_ERROR SETUP_RETRY"))

@@ -10718,36 +10718,45 @@ async def _reload_code_once(hass) -> None:
         if not previous:
             raise HomeAssistantError("Sextant's new code failed and there was no previous code to go back to; "
                                      "fix it and call sextant.reload_code again, or restart Home Assistant")
+        from homeassistant.helpers.entity_platform import async_get_platforms  # noqa: PLC0415
         # A retrying entry is cancelled and reset by its unload, so it needs setting up again.
-        was_running = [e for e in entries if e.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)]
-        unloaded, stuck, stuck_platforms = [], [], []
+        running = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)
+        was_running = {e.entry_id for e in entries if e.state in running}
+        unloaded = []
+        stuck = {}  # entry_id -> title: still running the new code
+        cleanup_failed = set()  # entry_ids whose platforms may outlive a module swap
         for entry in entries:  # every entry, even after one that will not unload; the repair listener goes with it
             if entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY):
                 # Home Assistant never unloads a failed setup, but it may have forwarded platforms already.
-                for platform in _PLATFORMS:
+                for platform in [p for p in async_get_platforms(hass, DOMAIN) if p.config_entry is entry]:
                     try:
-                        cleaned = await hass.config_entries.async_forward_entry_unload(entry, platform)
-                    except ValueError:  # that platform never got set up
-                        continue
+                        cleaned = await hass.config_entries.async_forward_entry_unload(entry, platform.domain)
                     except Exception:  # noqa: BLE001
                         cleaned = False
-                    if not cleaned and entry.title not in stuck_platforms:
-                        stuck_platforms.append(entry.title)
+                    # Older Home Assistant reports a platform that never loaded (it still lists it) as a
+                    # failed unload: only one with entities left is a failure.
+                    if not cleaned and platform.entities:
+                        cleanup_failed.add(entry.entry_id)
             try:
                 ok = await hass.config_entries.async_unload(entry.entry_id)
             except Exception:  # noqa: BLE001 - e.g. OperationNotAllowed for FAILED_UNLOAD
                 ok = False
-            (unloaded if ok else stuck).append(entry if ok else entry.title)
-        stuck += [t for t in stuck_platforms if t not in stuck]  # entities may outlive a module swap
+            if ok:
+                unloaded.append(entry)
+            else:
+                stuck[entry.entry_id] = entry.title
+        for entry in entries:  # entities may outlive a module swap
+            if entry.entry_id in cleanup_failed:
+                stuck[entry.entry_id] = entry.title
         if stuck:
             hass.data["sextant_reload_blocked"] = True  # a second call would swap modules under it
             # The new code is still partly running, so swapping modules under it is unsafe.
             # Keep it, and bring back the entries that had been running on it.
             down = await _set_up_entries(
-                hass, [e for e in unloaded if e in was_running and e.title not in stuck_platforms])
+                hass, [e for e in unloaded if e.entry_id in was_running and e.entry_id not in stuck])
             note = f"; {down} did not set up again" if down else ""
-            raise HomeAssistantError(f"Sextant's new code failed and {stuck} did not unload, so the previous "
-                                     f"code was not put back and the new code is still running{note}; "
+            raise HomeAssistantError(f"Sextant's new code failed and {list(stuck.values())} did not unload, so the "
+                                     f"previous code was not put back and the new code is still running{note}; "
                                      "restart Home Assistant")
         await _reset_runtime_state(hass)  # a setup that failed partway left its flags set
         _restore_code(hass, previous)
