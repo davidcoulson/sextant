@@ -10703,6 +10703,9 @@ async def _reload_code_once(hass) -> None:
                 # Its platforms are torn down one by one and some may be gone already:
                 # only a restart makes that entry whole again.
                 raise HomeAssistantError(f"Sextant: {entry.title} did not unload and may be partly torn down")
+            from homeassistant.helpers.entity_platform import async_get_platforms  # noqa: PLC0415
+            if any(p.entities for p in async_get_platforms(hass, DOMAIN) if p.config_entry is entry):
+                raise HomeAssistantError(f"Sextant: {entry.title} unloaded but left entities behind")
             unloaded.append(entry)
     except Exception as err:
         # The old code is still in place: bring back what this call already unloaded.
@@ -10726,16 +10729,17 @@ async def _reload_code_once(hass) -> None:
         stuck = {}  # entry_id -> title: still running the new code
         cleanup_failed = set()  # entry_ids whose platforms may outlive a module swap
         for entry in entries:  # every entry, even after one that will not unload; the repair listener goes with it
+            platforms = [p for p in async_get_platforms(hass, DOMAIN) if p.config_entry is entry]
             if entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY):
                 # Home Assistant never unloads a failed setup, but it may have forwarded platforms already.
-                for platform in [p for p in async_get_platforms(hass, DOMAIN) if p.config_entry is entry]:
+                for platform in platforms:
                     try:
                         cleaned = await hass.config_entries.async_forward_entry_unload(entry, platform.domain)
                     except Exception:  # noqa: BLE001
                         cleaned = False
                     # Older Home Assistant reports a platform that never loaded (it still lists it) as a
-                    # failed unload: only one with entities left is a failure.
-                    if not cleaned and platform.entities:
+                    # failed unload: that is a failure only when something of it lives on (entities, or a retry).
+                    if not cleaned and (platform.entities or getattr(platform, "_async_cancel_retry_setup", None)):
                         cleanup_failed.add(entry.entry_id)
             try:
                 ok = await hass.config_entries.async_unload(entry.entry_id)
@@ -10743,6 +10747,8 @@ async def _reload_code_once(hass) -> None:
                 ok = False
             if ok:
                 unloaded.append(entry)
+                if any(p.entities for p in platforms):  # Home Assistant swallows an entity's removal error
+                    cleanup_failed.add(entry.entry_id)
             else:
                 stuck[entry.entry_id] = entry.title
         for entry in entries:  # entities may outlive a module swap

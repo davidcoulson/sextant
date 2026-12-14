@@ -142,8 +142,15 @@ def _reload_fixture(tmp_path, monkeypatch):
     hass = types.SimpleNamespace(data={"components": {}, "missing_platforms": {}}, config_entries=_Entries([entry]),
                                  async_add_executor_job=run, async_add_import_executor_job=run, bus=bus, events=events)
     # Platforms the entries have set up, as Home Assistant's entity_platform lists them
-    hass.platforms = lambda: [types.SimpleNamespace(domain=p, config_entry=e, entities=[1])
-                              for e in hass.config_entries.entries for p in sextant._PLATFORMS]
+    class _Platform:
+        def __init__(self, domain, config_entry):
+            self.domain, self.config_entry = domain, config_entry
+
+        @property
+        def entities(self):  # live, as Home Assistant's: gone once the entry is unloaded
+            return [] if self.config_entry.state is sextant.ConfigEntryState.NOT_LOADED else [1]
+
+    hass.platforms = lambda: [_Platform(p, e) for e in hass.config_entries.entries for p in sextant._PLATFORMS]
     asyncio.run(hass.config_entries.async_setup("x"))
     assert entry.running == 1
     old = sys.modules["reloadme"]
@@ -494,3 +501,28 @@ def test_a_platform_that_never_loaded_is_not_a_failed_cleanup(tmp_path, monkeypa
     with pytest.raises(Exception, match="previous code is running again"):
         reload()
     assert sys.modules["reloadme"] is old
+
+
+def test_entities_left_by_the_first_unload_stop_the_reload(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, second, old, reload, write, _ = _two_entries(tmp_path, monkeypatch)
+    hass.platforms = lambda: [types.SimpleNamespace(domain="sensor", config_entry=second, entities=[1])]
+    with pytest.raises(Exception, match="left entities behind"):
+        reload()
+    assert sys.modules["reloadme"] is old
+    assert entry.state is sextant.ConfigEntryState.LOADED
+
+
+def test_a_loaded_entry_whose_entities_survive_its_unload_blocks_the_swap(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, second, old, reload, write, new_init = _two_entries(tmp_path, monkeypatch)
+    hass.platforms = lambda: (
+        [types.SimpleNamespace(domain="sensor", config_entry=entry, entities=[1])]
+        if sys.modules["reloadme"] is not old else [])
+    write("__init__.py", new_init)
+    write("sub.py", "VALUE = 2\n")
+    with pytest.raises(Exception, match="new code is still running"):
+        reload()
+    assert sys.modules["reloadme"] is not old
