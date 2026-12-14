@@ -92,6 +92,9 @@ class _Entries:
     def async_entries(self, domain, **_kw):
         return self.entries
 
+    def async_get_entry(self, entry_id):
+        return next((e for e in self.entries if e.entry_id == entry_id), None)
+
     def async_loaded_entries(self, domain):
         return [e for e in self.entries if e.state is sextant.ConfigEntryState.LOADED]
 
@@ -536,3 +539,31 @@ def test_a_loaded_entry_whose_entities_survive_its_unload_blocks_the_swap(tmp_pa
     with pytest.raises(Exception, match="new code is still running"):
         reload()
     assert sys.modules["reloadme"] is not old
+
+
+def test_a_setup_that_raises_after_the_swap_rolls_back(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, second, old, reload, write, _ = _two_entries(tmp_path, monkeypatch)
+    real = hass.config_entries.async_setup
+
+    async def setup(entry_id):
+        if entry_id == "y" and sys.modules["reloadme"] is not old:
+            raise RuntimeError("entry was removed")
+        return await real(entry_id)
+
+    hass.config_entries.async_setup = setup
+    write("sub.py", "VALUE = 2\n")
+    with pytest.raises(Exception, match="previous code is running again"):
+        reload()
+    assert sys.modules["reloadme"] is old
+    assert entry.state is sextant.ConfigEntryState.LOADED and second.state is sextant.ConfigEntryState.LOADED
+
+
+def test_a_removed_entry_is_skipped_after_the_swap(tmp_path, monkeypatch):
+    hass, entry, second, old, reload, write, _ = _two_entries(tmp_path, monkeypatch)
+    hass.config_entries.async_get_entry = lambda eid: next((e for e in hass.config_entries.entries if e.entry_id == eid and e is not second), None)
+    write("sub.py", "VALUE = 2\n")
+    reload()
+    assert sys.modules["reloadme"] is not old
+    assert entry.state is sextant.ConfigEntryState.LOADED

@@ -10782,12 +10782,16 @@ async def _reload_code_once(hass) -> None:
 
     try:
         await hass.async_add_import_executor_job(_import_code, __name__)
+        for entry in entries:
+            # Looked up again: the entry may have been removed or set up meanwhile.
+            current = hass.config_entries.async_get_entry(entry.entry_id)
+            if current is not None and current.state is ConfigEntryState.NOT_LOADED:
+                await hass.config_entries.async_setup(entry.entry_id)
     except Exception as err:
         await roll_back()
         raise HomeAssistantError(f"Sextant's new code did not load ({err}), so the previous code is running "
                                  "again. Fix it and call sextant.reload_code again") from err
-    for entry in entries:
-        await hass.config_entries.async_setup(entry.entry_id)
+    entries = [e for e in entries if hass.config_entries.async_get_entry(e.entry_id)]  # not the removed ones
     # A setup error is the new code's fault; a retry (the device is offline) is not.
     if broken := [entry.title for entry in entries if entry.state is ConfigEntryState.SETUP_ERROR]:
         await roll_back()
