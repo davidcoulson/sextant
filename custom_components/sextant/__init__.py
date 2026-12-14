@@ -10725,6 +10725,8 @@ async def _reload_code_once(hass) -> None:
             raise HomeAssistantError("Sextant's new code failed and there was no previous code to go back to; "
                                      "fix it and call sextant.reload_code again, or restart Home Assistant")
         from homeassistant.helpers.entity_platform import async_get_platforms  # noqa: PLC0415
+        # Listed again: an entry removed meanwhile is gone, one added meanwhile runs the new code.
+        entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False, include_disabled=False)
         # A retrying entry is cancelled and reset by its unload, so it needs setting up again.
         running = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)
         was_running = {e.entry_id for e in entries if e.state in running}
