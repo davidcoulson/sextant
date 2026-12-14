@@ -28,6 +28,7 @@ import numpy as np
 from .solver_numpy import fit_point
 import voluptuous as vol
 from homeassistant.core import ServiceCall, ServiceResponse, SupportsResponse
+from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
@@ -10634,13 +10635,26 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
     async with LAYOUT_LOCK:
         for key in [k for k in hass.data if str(k).startswith("sextant_")
                     and k not in ("sextant_views_registered", "sextant_stop_listeners", "sextant_reloading",
-                                  "sextant_started_requirements")]:  # installed only at a restart
+                                  "sextant_reload_blocked", "sextant_started_requirements")]:  # installed only at a restart
             hass.data.pop(key, None)
         hass.data.pop(DOMAIN, None)
         return _forget_code(hass, __name__, DOMAIN) if forget else []
 
 
 RELOAD_NOTICE = "sextant_reload_code"
+_BLOCKED_MESSAGE = "Sextant's last rollback left the new code running; restart Home Assistant"
+
+
+async def _set_up_entries(hass, entries) -> list:
+    """Set each entry up whatever happens to the others; return the titles that are down."""
+    ok = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)  # a retry finishes by itself
+    down = []
+    for entry in entries:
+        with contextlib.suppress(Exception):  # the state says what happened
+            await hass.config_entries.async_setup(entry.entry_id)
+        if entry.state not in ok:
+            down.append(entry.title)
+    return down
 
 
 async def reload_code(hass, context=None) -> None:
@@ -10652,6 +10666,10 @@ async def reload_code(hass, context=None) -> None:
         busy = HomeAssistantError("Sextant is already reloading its code")
         _fire_hot_reload(hass, context, False, str(busy))
         raise busy
+    if hass.data.get("sextant_reload_blocked"):  # a rollback left the new code running
+        blocked = HomeAssistantError(_BLOCKED_MESSAGE)
+        _fire_hot_reload(hass, context, False, str(blocked))
+        raise blocked
     hass.data["sextant_reloading"] = True
     try:
         await _reload_code_once(hass)
@@ -10678,31 +10696,71 @@ async def _reload_code_once(hass) -> None:
         # imports the package to unload it, and a half-imported module
         # left in the caches would fail that again after the file is fixed.
         _forget_code(hass, __name__, DOMAIN)
-    for entry in entries:
-        if not await hass.config_entries.async_unload(entry.entry_id):
-            raise HomeAssistantError("Sextant did not unload; restart Home Assistant instead")
+    unloaded = []
+    try:
+        for entry in entries:
+            if not await hass.config_entries.async_unload(entry.entry_id):
+                # Its platforms are torn down one by one and some may be gone already:
+                # only a restart makes that entry whole again.
+                raise HomeAssistantError(f"Sextant: {entry.title} did not unload and may be partly torn down")
+            unloaded.append(entry)
+    except Exception as err:
+        # That entry may be partly torn down with entities still on this code, so a later call
+        # (which drops the modules first when nothing is loaded) must not run before a restart.
+        hass.data["sextant_reload_blocked"] = True
+        # The old code is still in place: bring back what this call already unloaded.
+        down = await _set_up_entries(hass, unloaded)
+        note = f"; {down} did not set up again either" if down else ""
+        raise HomeAssistantError(f"{err}{note}; restart Home Assistant") from err
     previous = await _reset_runtime_state(hass, forget=True)
+    # Importing config_flow registers the new flow class; a rollback puts this one back.
+    old_flow = config_entries.HANDLERS.get(DOMAIN)
 
     async def roll_back() -> None:
         """Put the code that ran before back and set the entries up on it."""
         if not previous:
             raise HomeAssistantError("Sextant's new code failed and there was no previous code to go back to; "
                                      "fix it and call sextant.reload_code again, or restart Home Assistant")
-        for entry in entries:  # the repair listener goes with the entry
-            if entry.state is ConfigEntryState.SETUP_ERROR:
+        # A retrying entry is cancelled and reset by its unload, so it needs setting up again.
+        was_running = [e for e in entries if e.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)]
+        unloaded, stuck, stuck_platforms = [], [], []
+        for entry in entries:  # every entry, even after one that will not unload; the repair listener goes with it
+            if entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY):
                 # Home Assistant never unloads a failed setup, but it may have forwarded platforms already.
-                for platform in _PLATFORMS:
-                    with contextlib.suppress(ValueError):  # that platform never got set up
-                        await hass.config_entries.async_forward_entry_unload(entry, platform)
-            if not await hass.config_entries.async_unload(entry.entry_id):
-                raise HomeAssistantError("Sextant's new code failed and did not unload; restart Home Assistant")
+                # This module is the old code; the new code may have forwarded platforms the old one lacks.
+                new_platforms = getattr(sys.modules.get(__name__), "_PLATFORMS", ())
+                for platform in dict.fromkeys((*_PLATFORMS, *new_platforms)):
+                    try:
+                        cleaned = await hass.config_entries.async_forward_entry_unload(entry, platform)
+                    except ValueError:  # that platform never got set up
+                        continue
+                    except Exception:  # noqa: BLE001
+                        cleaned = False
+                    if not cleaned and entry.title not in stuck_platforms:
+                        stuck_platforms.append(entry.title)
+            try:
+                ok = await hass.config_entries.async_unload(entry.entry_id)
+            except Exception:  # noqa: BLE001 - e.g. OperationNotAllowed for FAILED_UNLOAD
+                ok = False
+            (unloaded if ok else stuck).append(entry if ok else entry.title)
+        stuck += [t for t in stuck_platforms if t not in stuck]  # entities may outlive a module swap
+        if stuck:
+            hass.data["sextant_reload_blocked"] = True  # a second call would swap modules under it
+            # The new code is still partly running, so swapping modules under it is unsafe.
+            # Keep it, and bring back the entries that had been running on it.
+            down = await _set_up_entries(
+                hass, [e for e in unloaded if e in was_running and e.title not in stuck_platforms])
+            note = f"; {down} did not set up again" if down else ""
+            raise HomeAssistantError(f"Sextant's new code failed and {stuck} did not unload, so the previous "
+                                     f"code was not put back and the new code is still running{note}; "
+                                     "restart Home Assistant")
         await _reset_runtime_state(hass)  # a setup that failed partway left its flags set
         _restore_code(hass, previous)
-        for entry in entries:
-            await hass.config_entries.async_setup(entry.entry_id)
-        # A retry (the device is offline) is not a failure.
-        failed = [e.title for e in entries if e.state not in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)]
-        if failed:
+        if old_flow is None:
+            config_entries.HANDLERS.pop(DOMAIN, None)
+        else:
+            config_entries.HANDLERS[DOMAIN] = old_flow
+        if failed := await _set_up_entries(hass, entries):
             raise HomeAssistantError("Sextant's new code failed, and the previous code did not set up "
                                      f"{failed} again either; restart Home Assistant")
 

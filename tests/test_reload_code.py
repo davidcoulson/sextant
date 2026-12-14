@@ -97,6 +97,7 @@ class _Entries:
 
     async def async_forward_entry_unload(self, entry, platform):
         self.forwarded.append(platform)
+        return True
 
     async def async_unload(self, entry_id):
         for e in self.entries:
@@ -280,3 +281,209 @@ def test_a_rollback_unloads_the_platforms_of_an_entry_whose_setup_failed(tmp_pat
     with pytest.raises(Exception, match="previous code"):
         reload()
     assert hass.config_entries.forwarded == list(sextant._PLATFORMS)
+
+
+def _per_entry(hass, refuse=None, when=lambda: True):
+    """Make the fake entries unload and set up one by one; `refuse` is an entry id (or None)
+    whose unload returns False once `when()` says so."""
+    entries = hass.config_entries
+    by_id = {e.entry_id: e for e in entries.entries}
+
+    async def unload(entry_id):
+        if entry_id == refuse and when():
+            return False
+        by_id[entry_id].state = sextant.ConfigEntryState.NOT_LOADED
+        return True
+
+    async def setup(entry_id):
+        e = by_id[entry_id]
+        try:
+            fn = importlib.import_module("reloadme").setup
+            e.running = fn(e) if fn.__code__.co_argcount else fn()  # the old code's takes no entry
+            e.state = sextant.ConfigEntryState.LOADED
+        except Exception:  # noqa: BLE001
+            e.state = sextant.ConfigEntryState.SETUP_ERROR
+        return e.state is sextant.ConfigEntryState.LOADED
+
+    entries.async_unload = unload
+    entries.async_setup = setup
+
+
+def _two_entries(tmp_path, monkeypatch):
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    second = types.SimpleNamespace(entry_id="y", title="Second", state=sextant.ConfigEntryState.LOADED, running=1)
+    hass.config_entries.entries.append(second)
+    _per_entry(hass)
+    # The new code fails for the second entry only
+    new_init = "from .sub import VALUE\n\n\ndef setup(entry=None):\n    if VALUE == 2 and entry.title == 'Second':\n        raise RuntimeError\n    return VALUE\n"
+    return hass, entry, second, old, reload, write, new_init
+
+
+def test_a_refused_unload_sets_the_earlier_entries_up_again(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, second, old, reload, write, _ = _two_entries(tmp_path, monkeypatch)
+    _per_entry(hass, refuse="y")
+    with pytest.raises(Exception, match="Second did not unload"):
+        reload()
+    assert entry.state is sextant.ConfigEntryState.LOADED and second.state is sextant.ConfigEntryState.LOADED
+    assert sys.modules["reloadme"] is old
+
+
+def test_an_unload_that_raises_sets_the_earlier_entries_up_again(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, second, old, reload, write, _ = _two_entries(tmp_path, monkeypatch)
+    real = hass.config_entries.async_unload
+
+    async def unload(entry_id):
+        if entry_id == "y":
+            raise RuntimeError("not allowed")
+        return await real(entry_id)
+
+    hass.config_entries.async_unload = unload
+    with pytest.raises(Exception, match="not allowed"):
+        reload()
+    assert entry.state is sextant.ConfigEntryState.LOADED
+
+
+def test_an_entry_that_stays_down_is_named(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, second, old, reload, write, _ = _two_entries(tmp_path, monkeypatch)
+    _per_entry(hass, refuse="y")
+    real = hass.config_entries.async_setup
+
+    async def setup(entry_id):
+        if entry_id == "x":
+            raise RuntimeError("boom")
+        return await real(entry_id)
+
+    hass.config_entries.async_setup = setup
+    with pytest.raises(Exception, match=r"\['Sextant'\] did not set up again either"):
+        reload()
+
+
+def test_a_rollback_puts_the_config_flow_handler_back(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    old_flow = object()
+    monkeypatch.setitem(sextant.config_entries.HANDLERS, "reloadme", old_flow)
+    # What importing config_flow does: register the new class
+    write("sub.py", "from homeassistant import config_entries\nconfig_entries.HANDLERS['reloadme'] = 'new'\nVALUE = no_such_name\n")
+    with pytest.raises(Exception, match="previous code"):
+        reload()
+    assert sextant.config_entries.HANDLERS["reloadme"] is old_flow
+
+
+def test_a_rollback_removes_a_handler_that_was_not_registered(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    monkeypatch.delitem(sextant.config_entries.HANDLERS, "reloadme", raising=False)
+    write("sub.py", "from homeassistant import config_entries\nconfig_entries.HANDLERS['reloadme'] = 'new'\nVALUE = no_such_name\n")
+    with pytest.raises(Exception, match="previous code"):
+        reload()
+    assert "reloadme" not in sextant.config_entries.HANDLERS
+
+
+def test_a_refused_unload_in_the_rollback_keeps_the_new_code(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, second, old, reload, write, new_init = _two_entries(tmp_path, monkeypatch)
+    _per_entry(hass, refuse="y", when=lambda: sys.modules["reloadme"] is not old)
+    write("__init__.py", new_init)
+    write("sub.py", "VALUE = 2\n")
+    with pytest.raises(Exception, match=r"\['Second'\] did not unload") as raised:
+        reload()
+    assert "did not set up again" not in str(raised.value)
+    assert entry.state is sextant.ConfigEntryState.LOADED  # back, on the new code
+    new = sys.modules["reloadme"]
+    assert new is not old
+    with pytest.raises(Exception, match="restart Home Assistant"):
+        reload_again = sextant.reload_code(hass)
+        import asyncio
+        asyncio.run(reload_again)
+    assert sys.modules["reloadme"] is new
+
+
+def test_failed_platform_cleanup_keeps_the_new_code(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, second, old, reload, write, new_init = _two_entries(tmp_path, monkeypatch)
+
+    async def forward(e, platform):
+        return not (e is second and sys.modules["reloadme"] is not old)
+
+    hass.config_entries.async_forward_entry_unload = forward
+    setups = []
+    real = hass.config_entries.async_setup
+
+    async def setup(entry_id):
+        setups.append(entry_id)
+        return await real(entry_id)
+
+    hass.config_entries.async_setup = setup
+    write("__init__.py", new_init)
+    write("sub.py", "VALUE = 2\n")
+    with pytest.raises(Exception, match="new code is still running"):
+        reload()
+    assert sys.modules["reloadme"] is not old
+    assert setups.count("y") == 1  # the new code's failed setup; the fallback does not repeat it
+
+
+def test_a_retrying_entry_is_set_up_again_when_the_new_code_is_kept(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, second, old, reload, write, _ = _two_entries(tmp_path, monkeypatch)
+    retrying = types.SimpleNamespace(entry_id="z", title="Retrying", state=sextant.ConfigEntryState.LOADED, running=1)
+    hass.config_entries.entries.append(retrying)
+    _per_entry(hass, refuse="y", when=lambda: sys.modules["reloadme"] is not old)
+    by_id = {e.entry_id: e for e in hass.config_entries.entries}
+    real = hass.config_entries.async_setup
+
+    async def setup(entry_id):
+        ok = await real(entry_id)
+        if entry_id == "z" and sys.modules["reloadme"] is not old:
+            by_id["z"].state = sextant.ConfigEntryState.SETUP_RETRY  # the new code asks to retry
+        return ok
+
+    hass.config_entries.async_setup = setup
+    write("__init__.py", "from .sub import VALUE\n\n\ndef setup(entry=None):\n    if VALUE == 2 and entry.title == 'Second':\n        raise RuntimeError\n    return VALUE\n")
+    write("sub.py", "VALUE = 2\n")
+    with pytest.raises(Exception, match="new code is still running") as raised:
+        reload()
+    assert "did not set up again" not in str(raised.value)
+    assert retrying.state is sextant.ConfigEntryState.SETUP_RETRY  # unloaded, then set up again
+
+
+def test_a_refused_unload_blocks_the_next_reload(tmp_path, monkeypatch):
+    import asyncio
+
+    import pytest
+
+    hass, entry, second, old, reload, write, _ = _two_entries(tmp_path, monkeypatch)
+    hass.config_entries.entries.remove(second)
+    failed_unload = object()  # Home Assistant's FAILED_UNLOAD: not loaded, entities still running
+
+    async def unload(entry_id):
+        entry.state = failed_unload
+        return False
+
+    hass.config_entries.async_unload = unload
+    with pytest.raises(Exception, match="Sextant did not unload"):
+        reload()
+    with pytest.raises(Exception, match="restart Home Assistant"):
+        asyncio.run(sextant.reload_code(hass))
+    assert sys.modules.get("reloadme") is old  # nothing was dropped under the half-unloaded entry
+
+
+def test_a_rollback_unloads_a_platform_only_the_new_code_has(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    write("__init__.py", "from .sub import VALUE\n\n_PLATFORMS = ('sensor', 'lawn_mower')\n\n\ndef setup():\n    raise RuntimeError\n")
+    with pytest.raises(Exception, match="previous code"):
+        reload()
+    assert "lawn_mower" in hass.config_entries.forwarded
