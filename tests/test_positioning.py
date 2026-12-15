@@ -2875,6 +2875,26 @@ def test_an_anchor_moves_the_room_at_once_even_through_a_lock():
     assert elect(450, 64.0)[0] == "Office"                              # anchor gone: the shares carry it
 
 
+def test_an_anchor_moves_the_room_under_the_collars_still_hold():
+    """Willow in the Fish Bed, 2026-12-15: anchored on the proxy under it and still, she was held
+    three minutes in the Foyer the noisy fix had put her in before the proxy was set up."""
+    sextant._zone_state.clear()
+    layout = {"tuning": {"zone_lock_warmup_secs": 0.0}}
+
+    def elect(x, t, anchored=False, hold=False):
+        instant = "Kitchen" if x < 100 else "Hall" if x < 400 else "Office"
+        return sextant._elect_zone("e", "F", instant, Point(x, 50.0), None if anchored else _kf(x, 50.0, sigma_px=5.0),
+                                   _three_rooms(), 100.0, layout, now=t, hold=hold, still=True,
+                                   anchor_point=Point(x, 50.0) if anchored else None)
+
+    for t in range(0, 60, 5):
+        elect(50, float(t))
+    assert elect(50, 60.0)[:2] == ("Kitchen", True)                       # still: locked
+    assert elect(250, 61.0)[0] == "Kitchen"                               # a fix alone does not move it
+    assert elect(250, 62.0, anchored=True, hold=True)[0] == "Kitchen"     # a floor challenge still holds it
+    assert elect(250, 63.0, anchored=True)[:2] == ("Hall", False)         # on a proxy: that proxy's room
+
+
 def test_a_fix_and_the_nearest_proxy_agreeing_move_the_room_without_waiting_out_the_lock():
     """David's phone, Office to Kitchen: the fix was there in 3 s and the room 56 s later."""
     rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False),

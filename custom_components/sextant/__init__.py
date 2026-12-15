@@ -8783,13 +8783,16 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     # extra switch or bounce; 0.1 m added 33 bounces.
     # The proxy's own position, not the filtered point: the filter lags it and
     # a snap can move it. Before habit learning, so the room left gains nothing.
+    # Not held by the collar's still hold: an anchor is no noisy fix (Willow,
+    # still in the Fish Bed and anchored on the proxy under it, 2026-12-15, was
+    # held three minutes in the Foyer her fix had put her in before).
     inset = _tuning(layout, "zone_anchor_inset_m")
     lone_secs = _tuning(layout, "unattended_move_secs") if unattended else 0.0
     park_px = _tuning(layout, "park_move_m") * (scale if isinstance(scale, (int, float)) and scale > 0 else 1.0)
     if parks and st["locked"] and not st.get("park"):   # locked before parking existed (a reload)
         st["park"], st["park_away"] = [center[0], center[1]], None
     parked = bool(parks and park_px > 0 and st["locked"])   # no clear-move shortcut for it either (a proxy anchor still moves it)
-    if anchor_point is not None and inset > 0 and not hold and not still and not lone_secs and (incumbent != home or fresh) and not _point_in_no_go(anchor_point, zone_polys):
+    if anchor_point is not None and inset > 0 and not hold and not lone_secs and (incumbent != home or fresh) and not _point_in_no_go(anchor_point, zone_polys):
         az = next((zid for zid, p, _b, no_go in zone_polys if not no_go and p.covers(anchor_point)), None)
         if az is not None and az != incumbent and az not in closed and _inset_m(zone_polys, az, anchor_point, scale) >= inset:
             if incumbent == home:
