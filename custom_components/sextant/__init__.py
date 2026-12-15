@@ -4041,6 +4041,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             kf_for_election, zone_polys, scale, layout, now=now,
             hold=(_floor_challenge.get(entity) or {}).get("since") is not None,  # a margin challenge, not a small lead
             anchor_point=Point(anchor["x"], anchor["y"]) if anchor is not None else None,
+            anchor_steady=anchor is not None and _anchor_steady(entity, layout, now),
             closed=closed, doors_shut=doors_shut,
             new_floor=came_from is not None and came_from != lowest_floor_name,
             still=_still_hold(entity, activity, now, layout, test_point, scale, floor=lowest_floor_name),
@@ -8488,7 +8489,7 @@ def _cross_over(entity, heard, cur, secs, now):
     return cur, fired
 
 
-def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, scale, layout, now=None, hold=False, anchor_point=None, closed=(), new_floor=False, doors_shut=None, still=False, unattended=False, parks=False, near_point=None, claim=None, proxied=()):
+def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, scale, layout, now=None, hold=False, anchor_point=None, closed=(), new_floor=False, doors_shut=None, still=False, unattended=False, parks=False, near_point=None, claim=None, proxied=(), anchor_steady=False):
     """The zone to PUBLISH for a thing this cycle. Returns
     (zone, locked, speed_m_s).
 
@@ -8783,16 +8784,18 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     # extra switch or bounce; 0.1 m added 33 bounces.
     # The proxy's own position, not the filtered point: the filter lags it and
     # a snap can move it. Before habit learning, so the room left gains nothing.
-    # Not held by the collar's still hold: an anchor is no noisy fix (Willow,
-    # still in the Fish Bed and anchored on the proxy under it, 2026-12-15, was
-    # held three minutes in the Foyer her fix had put her in before).
+    # Under the collar's still hold only a steady anchor (anchor_steady: on the
+    # same proxy anchor_secs, not letting go) moves it: Willow, still in the Fish
+    # Bed and anchored on the proxy under it, 2026-12-15, was held two minutes in
+    # the Foyer her fix had put her in before. A takeover by another proxy is at
+    # once, and a released anchor stays up to anchor_secs, so neither alone.
     inset = _tuning(layout, "zone_anchor_inset_m")
     lone_secs = _tuning(layout, "unattended_move_secs") if unattended else 0.0
     park_px = _tuning(layout, "park_move_m") * (scale if isinstance(scale, (int, float)) and scale > 0 else 1.0)
     if parks and st["locked"] and not st.get("park"):   # locked before parking existed (a reload)
         st["park"], st["park_away"] = [center[0], center[1]], None
     parked = bool(parks and park_px > 0 and st["locked"])   # no clear-move shortcut for it either (a proxy anchor still moves it)
-    if anchor_point is not None and inset > 0 and not hold and not lone_secs and (incumbent != home or fresh) and not _point_in_no_go(anchor_point, zone_polys):
+    if anchor_point is not None and inset > 0 and not hold and (anchor_steady or not still) and not lone_secs and (incumbent != home or fresh) and not _point_in_no_go(anchor_point, zone_polys):
         az = next((zid for zid, p, _b, no_go in zone_polys if not no_go and p.covers(anchor_point)), None)
         if az is not None and az != incumbent and az not in closed and _inset_m(zone_polys, az, anchor_point, scale) >= inset:
             if incumbent == home:
@@ -9272,6 +9275,12 @@ def _elect_anchor(entity, floor_name, receivers, layout, now=None):
         return _place(current[1])
     # No reading at all: hold the last known position of the anchor.
     return {"slug": st["slug"], "x": st["x"], "y": st["y"]}
+
+
+def _anchor_steady(entity, layout, now):
+    """Whether the thing has been on the same proxy for anchor_secs and is not letting go of it."""
+    st = _anchor_state.get(entity) or {}
+    return bool(st.get("slug")) and not st.get("away_since") and now - st.get("since", now) >= _tuning(layout, "anchor_secs")
 
 
 def _adopt_anchor(entity, floor_name, rx, now):

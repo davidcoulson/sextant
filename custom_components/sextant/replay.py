@@ -86,6 +86,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
     mute = {(f.get("name"), str(rx.get("entity_id"))) for f in lay.get("floor") or [] for rx in f.get("receivers") or [] if rx.get("floor_vote") is False}
 
     spots = {}   # and its own _still_spot
+    held = {}    # thing -> (anchor proxy, since): the log has no release state, so a run of one proxy stands in for a steady anchor
 
     def still_hold(ent, activity, t, lay, point, scale, floor):
         return core._still_hold(ent, activity, t, lay, point, scale, last_moving=moved, spots=spots, floor=floor, cycle=float(core.secToUpdate))
@@ -98,6 +99,11 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
             continue
         x, y = r["cords"]
         anchor = proxies.get(str(r["anchor"])) if r.get("anchor") is not None else None
+        if r.get("anchor") is None:
+            held.pop(r["ent"], None)
+        elif (held.get(r["ent"]) or (None,))[0] != r["anchor"]:
+            held[r["ent"]] = (r["anchor"], r["t"])
+        steady = anchor is not None and r["t"] - held[r["ent"]][1] >= core._tuning(lay, "anchor_secs")
         kf = None
         if r.get("anchor") is None:
             sig = max(0.05, (r.get("rms_m") or 1.0) * SIGMA_K) * scale
@@ -120,7 +126,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
                                      closed=set(r.get("closed") or ()),
                                      still=still_hold(r["ent"], r.get("activity"), r["t"], lay, Point(x, y), scale, r["floor"]),
                                      parks=(lay.get("thing_classes") or {}).get(r["ent"]) in core.UNATTENDED_CLASSES,
-                                     near_point=near, claim=claim, proxied=proxied)
+                                     near_point=near, claim=claim, proxied=proxied, anchor_steady=steady)
         last[r["ent"]] = zone
         out.setdefault(r["ent"], []).append((r["t"], r["floor"], zone))
     return out
