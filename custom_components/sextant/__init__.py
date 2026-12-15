@@ -9263,6 +9263,8 @@ def _elect_anchor(entity, floor_name, receivers, layout, now=None):
     tied = current is not None and rival is not None and not beaten and rival < current[0] * 1.1
     # Only a clock a rival started survives a tie; one the release distance started does not.
     if current is not None and current[0] <= release_m and not beaten and not (tied and st.get("away_since") and st.get("away_beaten")):
+        if st.get("away_since") or not isinstance(st.get("steady_since"), (int, float)):
+            st["steady_since"] = now   # back from letting go, or restored: steady from here (_anchor_steady)
         st["away_since"] = None
         return _place(current[1])
     # Reading gone, opened past the release distance, or beaten: let go after the dwell.
@@ -9278,14 +9280,16 @@ def _elect_anchor(entity, floor_name, receivers, layout, now=None):
 
 
 def _anchor_steady(entity, layout, now):
-    """Whether the thing has been on the same proxy for anchor_secs and is not letting go of it."""
+    """Whether the thing has held the same proxy for anchor_secs without letting go of it since."""
     st = _anchor_state.get(entity) or {}
-    return bool(st.get("slug")) and not st.get("away_since") and now - st.get("since", now) >= _tuning(layout, "anchor_secs")
+    since = st.get("steady_since")
+    return (bool(st.get("slug")) and not st.get("away_since") and isinstance(since, (int, float))
+            and now - since >= _tuning(layout, "anchor_secs"))
 
 
 def _adopt_anchor(entity, floor_name, rx, now):
     _anchor_state[entity] = {
-        "floor": floor_name, "slug": rx.get("entity_id"), "since": now, "pending": None, "away_since": None,
+        "floor": floor_name, "slug": rx.get("entity_id"), "since": now, "steady_since": now, "pending": None, "away_since": None,
         "x": float(rx["cords"]["x"]), "y": float(rx["cords"]["y"]), "m": rx.get("distance"),
     }
     return {"slug": rx.get("entity_id"), "x": float(rx["cords"]["x"]), "y": float(rx["cords"]["y"])}

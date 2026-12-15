@@ -4217,16 +4217,30 @@ def test_a_door_shut_just_before_a_floor_arrival_does_not_keep_the_thing_out(mon
     assert sextant._arrived_through("e", "Up", shut, {"tuning": {}}, 1100.0) == set()
 
 
-def test_an_anchor_is_steady_only_on_one_proxy_for_anchor_secs_and_not_letting_go():
+def test_an_anchor_is_steady_only_after_anchor_secs_on_one_proxy_without_letting_go():
+    """Under the still hold only a steady anchor moves the room: not a takeover (at once), not one
+    letting go, and not one back from letting go until it has held anchor_secs again."""
     sextant._anchor_state.clear()
     layout = {"tuning": {}}
     secs = sextant._tuning(layout, "anchor_secs")
-    assert not sextant._anchor_steady("e", layout, 100.0)                              # no anchor
-    sextant._anchor_state["e"] = {"slug": "p", "since": 100.0, "away_since": None}
-    assert not sextant._anchor_steady("e", layout, 100.0 + secs - 1)                   # just taken (a takeover is at once)
-    assert sextant._anchor_steady("e", layout, 100.0 + secs)
-    sextant._anchor_state["e"]["away_since"] = 100.0 + secs
-    assert not sextant._anchor_steady("e", layout, 100.0 + secs + 1)                   # letting go
-    sextant._anchor_state["e"] = {"slug": None, "pending": ("p", 0.0)}
-    assert not sextant._anchor_steady("e", layout, 1000.0)                             # only pending
+    near = lambda m: [{"entity_id": "p", "distance": m, "cords": {"x": 0, "y": 0}},
+                      {"entity_id": "q", "distance": 3.0, "cords": {"x": 500, "y": 0}}]
+    assert not sextant._anchor_steady("e", layout, 0.0)                                # no anchor
+    for t in (0.0, secs):
+        sextant._elect_anchor("e", "F", near(0.3), layout, now=t)                     # pending, then adopted
+    assert not sextant._anchor_steady("e", layout, secs + 1)                          # just adopted
+    sextant._elect_anchor("e", "F", near(0.3), layout, now=2 * secs)
+    assert sextant._anchor_steady("e", layout, 2 * secs)
+    sextant._elect_anchor("e", "F", near(2.5), layout, now=2 * secs + 1)              # past release: letting go
+    assert not sextant._anchor_steady("e", layout, 2 * secs + 1)
+    sextant._elect_anchor("e", "F", near(1.4), layout, now=2 * secs + 2)              # back: the clock starts again
+    assert not sextant._anchor_steady("e", layout, 2 * secs + 3)
+    sextant._elect_anchor("e", "F", near(0.3), layout, now=3 * secs + 2)
+    assert sextant._anchor_steady("e", layout, 3 * secs + 2)
+    # Restored after a restart with no usable timestamps: steady only after a held reading and anchor_secs.
+    sextant._anchor_state["e"] = {"floor": "F", "slug": "p", "since": None, "pending": None, "away_since": None, "x": 0.0, "y": 0.0}
+    assert not sextant._anchor_steady("e", layout, 1000.0)
+    sextant._elect_anchor("e", "F", near(0.3), layout, now=1000.0)
+    assert not sextant._anchor_steady("e", layout, 1000.0)
+    assert sextant._anchor_steady("e", layout, 1000.0 + secs)
     sextant._anchor_state.clear()

@@ -86,7 +86,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
     mute = {(f.get("name"), str(rx.get("entity_id"))) for f in lay.get("floor") or [] for rx in f.get("receivers") or [] if rx.get("floor_vote") is False}
 
     spots = {}   # and its own _still_spot
-    held = {}    # thing -> (anchor proxy, since): the log has no release state, so a run of one proxy stands in for a steady anchor
+    held = {}    # thing -> (anchor proxy, since its reading last held it): the replay's steady-anchor clock
 
     def still_hold(ent, activity, t, lay, point, scale, floor):
         return core._still_hold(ent, activity, t, lay, point, scale, last_moving=moved, spots=spots, floor=floor, cycle=float(core.secToUpdate))
@@ -99,17 +99,23 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
             continue
         x, y = r["cords"]
         anchor = proxies.get(str(r["anchor"])) if r.get("anchor") is not None else None
-        if r.get("anchor") is None:
-            held.pop(r["ent"], None)
-        elif (held.get(r["ent"]) or (None,))[0] != r["anchor"]:
-            held[r["ent"]] = (r["anchor"], r["t"])
-        steady = anchor is not None and r["t"] - held[r["ent"]][1] >= core._tuning(lay, "anchor_secs")
         kf = None
         if r.get("anchor") is None:
             sig = max(0.05, (r.get("rms_m") or 1.0) * SIGMA_K) * scale
             kf = {"floor": r["floor"], "P": np.diag([sig * sig, sig * sig, 1.0, 1.0]),
                   "x": np.array([x, y, (r.get("speed") or 0.0) * scale, 0.0])}
         heard = ((r.get("floor_cands") or {}).get(r["floor"]) or {}).get("heard") or []
+        # _anchor_steady from the log: a run of rows on one proxy, its reading within anchor_release_m and
+        # not beaten by 10%, stands in for the live anchor's steady clock (the log keeps no release state).
+        mine = next((m for n, m in heard if str(n) == str(r.get("anchor"))), None)
+        rival = min((m for n, m in heard if str(n) != str(r.get("anchor"))), default=None)
+        holding = (anchor is not None and mine is not None and mine <= core._tuning(lay, "anchor_release_m")
+                   and not (rival is not None and rival * 1.1 < mine))
+        if not holding:
+            held.pop(r["ent"], None)
+        elif (held.get(r["ent"]) or (None,))[0] != r["anchor"]:
+            held[r["ent"]] = (r["anchor"], r["t"])
+        steady = holding and r["t"] - held[r["ent"]][1] >= core._tuning(lay, "anchor_secs")
         near = (proxies.get(str(min(heard, key=lambda h: h[1])[0]))
                 if heard and (lay.get("thing_classes") or {}).get(r["ent"]) in ("phone", "watch") else None)
         # shortcut: the cross-over elector on the row's own floor only (the log's rows are one floor's), so no floor pull here.
