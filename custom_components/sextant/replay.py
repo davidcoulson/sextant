@@ -86,6 +86,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
     mute = {(f.get("name"), str(rx.get("entity_id"))) for f in lay.get("floor") or [] for rx in f.get("receivers") or [] if rx.get("floor_vote") is False}
 
     spots = {}   # and its own _still_spot
+    held = {}    # thing -> (anchor proxy, steady since, last row): the replay's steady-anchor clock
 
     def still_hold(ent, activity, t, lay, point, scale, floor):
         return core._still_hold(ent, activity, t, lay, point, scale, last_moving=moved, spots=spots, floor=floor, cycle=float(core.secToUpdate))
@@ -104,6 +105,20 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
             kf = {"floor": r["floor"], "P": np.diag([sig * sig, sig * sig, 1.0, 1.0]),
                   "x": np.array([x, y, (r.get("speed") or 0.0) * scale, 0.0])}
         heard = ((r.get("floor_cands") or {}).get(r["floor"]) or {}).get("heard") or []
+        # _anchor_steady from the log: the anchor's proxy winning it afresh (within anchor_max_m, every
+        # other anchor_ratio farther) row after row, with no gap, stands in for the live steady clock.
+        mine = next((m for n, m in heard if str(n) == str(r.get("anchor"))), None)
+        rival = min((m for n, m in heard if str(n) != str(r.get("anchor"))), default=None)
+        holding = (anchor is not None and mine is not None and mine <= core._tuning(lay, "anchor_max_m")
+                   and (rival is None or mine * core._tuning(lay, "anchor_ratio") <= rival))
+        prev = held.get(r["ent"])
+        if not holding:
+            held.pop(r["ent"], None)
+        elif prev is None or prev[0] != r["anchor"] or r["t"] - prev[2] > 2.5 * float(core.secToUpdate):
+            held[r["ent"]] = (r["anchor"], r["t"], r["t"])
+        else:
+            held[r["ent"]] = (prev[0], prev[1], r["t"])
+        steady = holding and r["t"] - held[r["ent"]][1] >= core._tuning(lay, "anchor_secs")
         near = (proxies.get(str(min(heard, key=lambda h: h[1])[0]))
                 if heard and (lay.get("thing_classes") or {}).get(r["ent"]) in ("phone", "watch") else None)
         # shortcut: the cross-over elector on the row's own floor only (the log's rows are one floor's), so no floor pull here.
@@ -120,7 +135,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
                                      closed=set(r.get("closed") or ()),
                                      still=still_hold(r["ent"], r.get("activity"), r["t"], lay, Point(x, y), scale, r["floor"]),
                                      parks=(lay.get("thing_classes") or {}).get(r["ent"]) in core.UNATTENDED_CLASSES,
-                                     near_point=near, claim=claim, proxied=proxied)
+                                     near_point=near, claim=claim, proxied=proxied, anchor_steady=steady)
         last[r["ent"]] = zone
         out.setdefault(r["ent"], []).append((r["t"], r["floor"], zone))
     return out

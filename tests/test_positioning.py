@@ -2875,6 +2875,27 @@ def test_an_anchor_moves_the_room_at_once_even_through_a_lock():
     assert elect(450, 64.0)[0] == "Office"                              # anchor gone: the shares carry it
 
 
+def test_an_anchor_moves_the_room_under_the_collars_still_hold():
+    """Willow in the Fish Bed, 2026-12-15: anchored on the proxy under it and still, she was held
+    two minutes in the Foyer the noisy fix had put her in before the proxy was set up."""
+    sextant._zone_state.clear()
+    layout = {"tuning": {"zone_lock_warmup_secs": 0.0}}
+
+    def elect(x, t, anchored=False, hold=False, steady=True):
+        instant = "Kitchen" if x < 100 else "Hall" if x < 400 else "Office"
+        return sextant._elect_zone("e", "F", instant, Point(x, 50.0), None if anchored else _kf(x, 50.0, sigma_px=5.0),
+                                   _three_rooms(), 100.0, layout, now=t, hold=hold, still=True,
+                                   anchor_point=Point(x, 50.0) if anchored else None, anchor_steady=anchored and steady)
+
+    for t in range(0, 60, 5):
+        elect(50, float(t))
+    assert elect(50, 60.0)[:2] == ("Kitchen", True)                       # still: locked
+    assert elect(250, 61.0)[0] == "Kitchen"                               # a fix alone does not move it
+    assert elect(250, 62.0, anchored=True, hold=True)[0] == "Kitchen"     # a floor challenge still holds it
+    assert elect(250, 62.5, anchored=True, steady=False)[0] == "Kitchen"  # a takeover or a release: not yet
+    assert elect(250, 63.0, anchored=True)[:2] == ("Hall", False)         # on a proxy: that proxy's room
+
+
 def test_a_fix_and_the_nearest_proxy_agreeing_move_the_room_without_waiting_out_the_lock():
     """David's phone, Office to Kitchen: the fix was there in 3 s and the room 56 s later."""
     rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False),
@@ -4194,3 +4215,36 @@ def test_a_door_shut_just_before_a_floor_arrival_does_not_keep_the_thing_out(mon
     # A first sighting (or a restart) sets no arrival.
     monkeypatch.delitem(sextant._floor_arrived, "e")
     assert sextant._arrived_through("e", "Up", shut, {"tuning": {}}, 1100.0) == set()
+
+
+def test_an_anchor_is_steady_only_after_anchor_secs_on_one_proxy_without_letting_go():
+    """Under the still hold only a steady anchor moves the room: not a takeover (at once), not one
+    letting go, and not one back from letting go until it has held anchor_secs again."""
+    sextant._anchor_state.clear()
+    layout = {"tuning": {}}
+    secs = sextant._tuning(layout, "anchor_secs")
+    near = lambda m: [{"entity_id": "p", "distance": m, "cords": {"x": 0, "y": 0}},
+                      {"entity_id": "q", "distance": 3.0, "cords": {"x": 500, "y": 0}}]
+    assert not sextant._anchor_steady("e", layout, 0.0)                                # no anchor
+    for t in (0.0, secs):
+        sextant._elect_anchor("e", "F", near(0.3), layout, now=t)                     # pending, then adopted
+    assert not sextant._anchor_steady("e", layout, secs + 1)                          # just adopted
+    sextant._elect_anchor("e", "F", near(0.3), layout, now=2 * secs)
+    assert sextant._anchor_steady("e", layout, 2 * secs)
+    sextant._elect_anchor("e", "F", near(2.5), layout, now=2 * secs + 1)              # past release: letting go
+    assert not sextant._anchor_steady("e", layout, 2 * secs + 1)
+    sextant._elect_anchor("e", "F", near(1.4), layout, now=2 * secs + 2)              # held, but would not win it afresh
+    assert not sextant._anchor_steady("e", layout, 3 * secs + 2)
+    sextant._elect_anchor("e", "F", near(0.3), layout, now=3 * secs + 2)              # wins it again: the clock starts
+    assert not sextant._anchor_steady("e", layout, 3 * secs + 3)
+    sextant._elect_anchor("e", "F", near(0.3), layout, now=4 * secs + 2)
+    assert sextant._anchor_steady("e", layout, 4 * secs + 2)
+    sextant._elect_anchor("e", "F", near(0.3), layout, now=4 * secs + 200)            # cycles missed: starts again
+    assert not sextant._anchor_steady("e", layout, 4 * secs + 200)
+    # Restored after a restart with no usable timestamps: steady only after a held reading and anchor_secs.
+    sextant._anchor_state["e"] = {"floor": "F", "slug": "p", "since": None, "pending": None, "away_since": None, "x": 0.0, "y": 0.0}
+    assert not sextant._anchor_steady("e", layout, 1000.0)
+    sextant._elect_anchor("e", "F", near(0.3), layout, now=1000.0)
+    assert not sextant._anchor_steady("e", layout, 1000.0)
+    assert sextant._anchor_steady("e", layout, 1000.0 + secs)
+    sextant._anchor_state.clear()
