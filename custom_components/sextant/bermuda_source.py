@@ -451,7 +451,9 @@ def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dic
     when the Bermuda build provides them, the path-loss parameters it applied
     (``ref_power``, ``attenuation``, ``rssi_offset``) and - only with
     ``include_history`` - ``history``: the recent raw ``[rssi, stamp]`` samples,
-    newest first. Those let a caller run its own estimator on Bermuda's scale.
+    newest first, or on a Bermuda with ``rssi_history_columns`` the same samples
+    as two aligned tuples, ``hist_rssi`` and ``hist_stamp``. Those let a caller
+    run its own estimator on Bermuda's scale.
 
     ``distance`` is metres always - unlike the entities, which render feet or
     metres per the user's unit settings and which Sextant therefore had to convert.

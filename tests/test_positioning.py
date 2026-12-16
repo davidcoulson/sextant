@@ -4211,3 +4211,11 @@ def test_history_columns_read_as_the_pair_list():
     every_second = [[-60, 100.0 - i] for i in range(8)]
     assert sextant._stale_limit(_columns(every_second), 45.0, 5.0) == sextant._stale_limit(_reading(every_second), 45.0, 5.0) == 10.0
     assert sextant._median_distance(_columns([]), 15.0, 1) is None
+
+
+def test_history_pairs_tolerate_bad_samples_and_mixed_shapes():
+    bad = _reading([[-65, 100.0], [-66], None, ["x", 99.0], [-64, 98.0], [-65, 97.0]])
+    assert sextant._median_distance(bad, 15.0, 3) == sextant._median_distance(_reading([[-65, 100.0], [-64, 98.0], [-65, 97.0]]), 15.0, 3)
+    mixed = _reading([[-60, 100.0 - i] for i in range(8)])
+    mixed["hist_rssi"], mixed["hist_stamp"] = (), ()          # empty columns: the pair list still counts
+    assert sextant._stale_limit(mixed, 45.0, 5.0) == 10.0

@@ -2004,10 +2004,10 @@ def _median_distance(reading, window_secs, min_samples):
     age = reading.get("age") or 0.0
     newest = None
     samples = []
-    for item in _history_pairs(reading):
+    for rssi, stamp in _history_pairs(reading):
         try:
-            rssi, stamp = float(item[0]), float(item[1])
-        except (TypeError, ValueError, IndexError):
+            rssi, stamp = float(rssi), float(stamp)
+        except (TypeError, ValueError):
             continue
         if not math.isfinite(rssi) or rssi >= 0:
             continue    # Android's 127 = "no RSSI", relayed as +127 dBm by some proxies; no BLE reading is >= 0 dBm
@@ -2033,9 +2033,9 @@ def _history_pairs(reading):
     flat columns (``hist_rssi``/``hist_stamp``, feature rssi_history_columns)
     or its older list of pairs."""
     rssi = reading.get("hist_rssi")
-    if rssi is not None:
+    if rssi:   # unpacked straight from zip, so it reuses one tuple for every sample
         return zip(rssi, reading.get("hist_stamp") or (), strict=False)
-    return reading.get("history") or ()
+    return ((item[0], item[1]) for item in reading.get("history") or () if isinstance(item, (list, tuple)) and len(item) >= 2)
 
 
 def _stale_limit(reading, max_age, factor):
@@ -2048,10 +2048,10 @@ def _stale_limit(reading, max_age, factor):
     if not max_age or not factor or not isinstance(reading, dict):
         return max_age
     stamps = []
-    for item in _history_pairs(reading):
+    for _rssi, stamp in _history_pairs(reading):
         try:
-            stamp = float(item[1])
-        except (TypeError, ValueError, IndexError):
+            stamp = float(stamp)
+        except (TypeError, ValueError):
             continue
         if math.isfinite(stamp):
             stamps.append(stamp)
