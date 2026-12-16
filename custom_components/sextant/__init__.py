@@ -2546,10 +2546,16 @@ async def update_tracked_entities(hass):
                 # sweep_untracked_things has run out.
                 await sweep_untracked_things(hass, full_tracked)
                 unique_values = sorted(tracked_prefixes)
+                # One snapshot for the whole cycle (bermuda_source.hold): released below.
+                bermuda_source.hold(hass, True)
                 # With the stamps when the stale rule is on, so presence drops a
                 # reading by the rule the solver uses, from the one snapshot.
+                # History when the solver will want it (update_receiver_radii's want_history),
+                # so one build serves the count and every thing.
+                cycle_tuning = get_layout(hass) or {}
                 readings = bermuda_source.async_get_readings(
-                    hass, include_history=bool(_tuning(get_layout(hass) or {}, "stale_interval_factor"))) or {}
+                    hass, include_history=_tuning(cycle_tuning, "distance_estimator") == "median"
+                    or bool(_tuning(cycle_tuning, "stale_interval_factor"))) or {}
                 # Count device<->scanner pairs with a live distance, which is
                 # what the entity count approximated before.
                 num_points = sum(
@@ -2568,6 +2574,7 @@ async def update_tracked_entities(hass):
                 _LOGGER.info("There are no devices present to track, sleep 10 seconds")
                 _update_people(hass)
                 _maintain_dead_issues(hass)
+                bermuda_source.hold(hass, False)   # not through the backoff
                 await asyncio.sleep(10)
                 continue  # Skip and start over
             if num_points < 3:
@@ -2578,6 +2585,7 @@ async def update_tracked_entities(hass):
                     _last_seen[ent] = {**(_last_seen.get(ent) or {}), "updated": time.time()}
                 _update_people(hass)
                 _maintain_dead_issues(hass)
+                bermuda_source.hold(hass, False)   # not through the backoff
                 await asyncio.sleep(10)
                 continue  # Skip and start over
             # A thing added to Bermuda since setup has no sensors yet.
@@ -2616,6 +2624,8 @@ async def update_tracked_entities(hass):
             else:
                 _cycle_error_last, _cycle_error_count = message, 1
                 _LOGGER.exception("Positioning cycle failed: %s", message)
+        finally:
+            bermuda_source.hold(hass, False)
 
         await _wait_for_next_cycle()
 
