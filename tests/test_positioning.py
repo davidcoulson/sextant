@@ -4194,3 +4194,28 @@ def test_a_door_shut_just_before_a_floor_arrival_does_not_keep_the_thing_out(mon
     # A first sighting (or a restart) sets no arrival.
     monkeypatch.delitem(sextant._floor_arrived, "e")
     assert sextant._arrived_through("e", "Up", shut, {"tuning": {}}, 1100.0) == set()
+
+
+def _columns(history, **kw):
+    """The same reading as Bermuda's flat columns (feature rssi_history_columns)."""
+    r = _reading(None, **kw)
+    del r["history"]
+    r["hist_rssi"] = tuple(h[0] for h in history)
+    r["hist_stamp"] = tuple(h[1] for h in history)
+    return r
+
+
+def test_history_columns_read_as_the_pair_list():
+    hist = [[-65, 100.0], [-67, 99.0], [-63, 98.0], [-90, 97.0], [-65, 96.5], [127, 96.0]]
+    assert sextant._median_distance(_columns(hist), 15.0, 3) == sextant._median_distance(_reading(hist), 15.0, 3)
+    every_second = [[-60, 100.0 - i] for i in range(8)]
+    assert sextant._stale_limit(_columns(every_second), 45.0, 5.0) == sextant._stale_limit(_reading(every_second), 45.0, 5.0) == 10.0
+    assert sextant._median_distance(_columns([]), 15.0, 1) is None
+
+
+def test_history_pairs_tolerate_bad_samples_and_mixed_shapes():
+    bad = _reading([[-65, 100.0], [-66], None, ["x", 99.0], [-64, 98.0], [-65, 97.0]])
+    assert sextant._median_distance(bad, 15.0, 3) == sextant._median_distance(_reading([[-65, 100.0], [-64, 98.0], [-65, 97.0]]), 15.0, 3)
+    mixed = _reading([[-60, 100.0 - i] for i in range(8)])
+    mixed["hist_rssi"], mixed["hist_stamp"] = (), ()          # empty columns: the pair list still counts
+    assert sextant._stale_limit(mixed, 45.0, 5.0) == 10.0

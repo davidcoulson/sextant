@@ -874,3 +874,18 @@ def test_invalidation_keeps_the_cycles_hold(monkeypatch):
     bermuda_source.async_get_readings(hass)
     assert len(api.calls) == 1
     bermuda_source.hold(hass, False)
+
+
+def test_history_columns_are_asked_for_and_passed_through(monkeypatch):
+    snap = _snapshot()
+    scanner = snap["devices"]["aa:bb:cc:dd:ee:ff"]["scanners"]["11:22:33:44:55:66"]
+    scanner.update({"ref_power": -55.0, "attenuation": 3.0, "hist_rssi": (-70, -72), "hist_stamp": (999.0, 998.0)})
+    api = _install_featureful_api(monkeypatch, snap)
+    api.SNAPSHOT_FEATURES = frozenset(api.SNAPSHOT_FEATURES | {"rssi_history", "rssi_history_columns"})
+    hass = _hass_with_data()
+
+    got = bermuda_source.async_get_readings(hass, include_history=True)[("phone", "probe")]
+    assert api.calls[-1] == {"tracked_only": True, "include_history": True, "history_columns": True}
+    assert got["hist_rssi"] == (-70, -72) and got["hist_stamp"] == (999.0, 998.0)
+    by_addr = bermuda_source.async_get_readings_by_address(hass, include_history=True)
+    assert next(iter(by_addr.values()))["hist_rssi"] == (-70, -72)

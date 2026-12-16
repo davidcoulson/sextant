@@ -329,6 +329,10 @@ def _snapshot(hass, include_history=False):
         kwargs["tracked_only"] = True
     if include_history and "rssi_history" in features:
         kwargs["include_history"] = True
+        if "rssi_history_columns" in features:
+            # Two flat tuples per advert, not a list per sample: the per-sample
+            # lists were most of the churn behind HA's full garbage collections.
+            kwargs["history_columns"] = True
     snapshot = api.async_get_advert_snapshot(hass, **kwargs)
     if snapshot is None:
         return None
@@ -447,7 +451,9 @@ def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dic
     when the Bermuda build provides them, the path-loss parameters it applied
     (``ref_power``, ``attenuation``, ``rssi_offset``) and - only with
     ``include_history`` - ``history``: the recent raw ``[rssi, stamp]`` samples,
-    newest first. Those let a caller run its own estimator on Bermuda's scale.
+    newest first, or on a Bermuda with ``rssi_history_columns`` the same samples
+    as two aligned tuples, ``hist_rssi`` and ``hist_stamp``. Those let a caller
+    run its own estimator on Bermuda's scale.
 
     ``distance`` is metres always - unlike the entities, which render feet or
     metres per the user's unit settings and which Sextant therefore had to convert.
@@ -488,8 +494,10 @@ def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dic
         for key in ("ref_power", "attenuation", "rssi_offset"):
             if key in scanner:
                 reading[key] = scanner[key]
-        if include_history and "history" in scanner:
-            reading["history"] = scanner["history"]
+        if include_history:
+            for key in ("history", "hist_rssi", "hist_stamp"):
+                if key in scanner:
+                    reading[key] = scanner[key]
         readings[(device_prefix, scanner_slug)] = reading
     if cache is not None:
         cache["readings"] = readings
@@ -782,8 +790,10 @@ def async_get_readings_by_address(hass, include_history=False) -> dict[tuple[str
             for key in ("ref_power", "attenuation", "rssi_offset"):
                 if key in scanner:
                     reading[key] = scanner[key]
-            if include_history and "history" in scanner:
-                reading["history"] = scanner["history"]
+            if include_history:
+                for key in ("history", "hist_rssi", "hist_stamp"):
+                    if key in scanner:
+                        reading[key] = scanner[key]
             readings[(prefix, str(address).lower())] = reading
     if cache is not None:
         cache["readings_addr"] = readings
