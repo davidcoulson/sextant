@@ -820,3 +820,26 @@ def test_an_unheard_device_takes_its_last_live_slug_and_never_another_devices(mo
 
     assert devices["d8:b6:73:57:96:12"]["slug"] == "car_two"
     assert devices["11:22:33:44:55:66"]["slug"] == "bermuda_11_22_33_44_55_66"
+
+
+def test_a_held_cycle_builds_one_snapshot(monkeypatch):
+    """While the positioning cycle holds, a snapshot built in it serves the
+    whole cycle however long it runs; one built before the hold (past its TTL)
+    is not passed off as this cycle's, and releasing restores the TTL."""
+    api = _install_featureful_api(monkeypatch, _snapshot())
+    hass = _hass_with_data()
+    clock = [100.0]
+    monkeypatch.setattr(bermuda_source.time, "monotonic", lambda: clock[0])
+
+    bermuda_source.async_get_readings(hass)                  # last cycle's build
+    clock[0] += 3.0
+    bermuda_source.hold(hass, True)
+    bermuda_source.async_get_readings(hass)                  # stale: rebuilt
+    assert len(api.calls) == 2
+    clock[0] += 2.0                                          # well past the TTL
+    bermuda_source.async_get_readings_by_address(hass)
+    bermuda_source.async_get_snapshot_distance_pairs(hass)
+    assert len(api.calls) == 2
+    bermuda_source.hold(hass, False)
+    bermuda_source.async_get_readings(hass)
+    assert len(api.calls) == 3

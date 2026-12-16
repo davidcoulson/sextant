@@ -2546,6 +2546,8 @@ async def update_tracked_entities(hass):
                 # sweep_untracked_things has run out.
                 await sweep_untracked_things(hass, full_tracked)
                 unique_values = sorted(tracked_prefixes)
+                # One snapshot for the whole cycle (bermuda_source.hold): released below.
+                bermuda_source.hold(hass, True)
                 # With the stamps when the stale rule is on, so presence drops a
                 # reading by the rule the solver uses, from the one snapshot.
                 readings = bermuda_source.async_get_readings(
@@ -2616,6 +2618,8 @@ async def update_tracked_entities(hass):
             else:
                 _cycle_error_last, _cycle_error_count = message, 1
                 _LOGGER.exception("Positioning cycle failed: %s", message)
+        finally:
+            bermuda_source.hold(hass, False)
 
         await _wait_for_next_cycle()
 

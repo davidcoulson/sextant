@@ -64,6 +64,7 @@ _EMPTY_CACHE = {
     "snapshot_at": 0.0, "snapshot": None, "snapshot_history": False,
     "tracked_at": 0.0, "tracked": None,
     "readings_addr_at": 0.0, "readings_addr": None, "readings_addr_history": False,
+    "held": None,   # monotonic time from which a build stays fresh, while the cycle holds
 }
 
 
@@ -84,6 +85,26 @@ def _cache_for(hass) -> dict | None:
     for key, value in _EMPTY_CACHE.items():
         cache.setdefault(key, value)
     return cache
+
+
+def hold(hass, on: bool) -> None:
+    """While on, what was built since the hold began (or within a TTL before) serves every caller whatever its age.
+
+    The positioning cycle holds from its first read to its end, so a cycle
+    builds one snapshot instead of one per half second of cycle (about
+    three). Each build is tens of thousands of objects that live just long
+    enough to reach the collector's oldest generation, and that churn set off
+    Home Assistant's full garbage collections: ~0.35 s stalls of the event
+    loop every ~11 s, 9 of 11 inside this module's builds (measured 2026-12-16).
+    """
+    cache = _cache_for(hass)
+    if cache is not None:
+        cache["held"] = time.monotonic() - _SNAPSHOT_TTL if on else None
+
+
+def _fresh(cache, at, ttl, now) -> bool:
+    held = cache["held"]
+    return now - at <= ttl or (held is not None and at >= held)
 
 
 def async_invalidate_cache(hass) -> None:
@@ -294,7 +315,7 @@ def _snapshot(hass, include_history=False):
     if (
         cache is not None
         and cache["snapshot"] is not None
-        and now - cache["snapshot_at"] <= _SNAPSHOT_TTL
+        and _fresh(cache, cache["snapshot_at"], _SNAPSHOT_TTL, now)
         and (cache.get("snapshot_history") or not include_history)
     ):
         return cache["snapshot"]
@@ -440,7 +461,7 @@ def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dic
     if (
         cache is not None
         and cache["readings"] is not None
-        and now - cache["readings_at"] <= _READINGS_TTL
+        and _fresh(cache, cache["readings_at"], _READINGS_TTL, now)
         and (cache.get("readings_history") or not include_history)
     ):
         return cache["readings"]
@@ -737,7 +758,7 @@ def async_get_readings_by_address(hass, include_history=False) -> dict[tuple[str
     if (
         cache is not None
         and cache.get("readings_addr") is not None
-        and now - cache.get("readings_addr_at", 0.0) <= _READINGS_TTL
+        and _fresh(cache, cache.get("readings_addr_at", 0.0), _READINGS_TTL, now)
         and (cache.get("readings_addr_history") or not include_history)
     ):
         return cache["readings_addr"]
