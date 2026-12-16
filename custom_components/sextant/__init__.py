@@ -1990,7 +1990,7 @@ def _median_distance(reading, window_secs, min_samples):
     once. quality in (0, 1] rises with the sample count, so a distance backed
     by one packet pulls the fit less than one backed by five.
     """
-    history = reading.get("history")
+    history = reading.get("hist_rssi") or reading.get("history")
     ref_power = reading.get("ref_power")
     attenuation = reading.get("attenuation")
     if (
@@ -2004,7 +2004,7 @@ def _median_distance(reading, window_secs, min_samples):
     age = reading.get("age") or 0.0
     newest = None
     samples = []
-    for item in history:
+    for item in _history_pairs(reading):
         try:
             rssi, stamp = float(item[0]), float(item[1])
         except (TypeError, ValueError, IndexError):
@@ -2028,6 +2028,16 @@ def _median_distance(reading, window_secs, min_samples):
     return distance, quality
 
 
+def _history_pairs(reading):
+    """A reading's RSSI samples as (rssi, stamp), newest first: from Bermuda's
+    flat columns (``hist_rssi``/``hist_stamp``, feature rssi_history_columns)
+    or its older list of pairs."""
+    rssi = reading.get("hist_rssi")
+    if rssi is not None:
+        return zip(rssi, reading.get("hist_stamp") or (), strict=False)
+    return reading.get("history") or ()
+
+
 def _stale_limit(reading, max_age, factor):
     """Seconds after which ``reading`` is stale: ``factor`` times the gap at
     which this receiver usually hears the thing (median gap of its RSSI
@@ -2038,7 +2048,7 @@ def _stale_limit(reading, max_age, factor):
     if not max_age or not factor or not isinstance(reading, dict):
         return max_age
     stamps = []
-    for item in reading.get("history") or []:
+    for item in _history_pairs(reading):
         try:
             stamp = float(item[1])
         except (TypeError, ValueError, IndexError):
