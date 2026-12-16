@@ -4219,3 +4219,35 @@ def test_history_pairs_tolerate_bad_samples_and_mixed_shapes():
     mixed = _reading([[-60, 100.0 - i] for i in range(8)])
     mixed["hist_rssi"], mixed["hist_stamp"] = (), ()          # empty columns: the pair list still counts
     assert sextant._stale_limit(mixed, 45.0, 5.0) == 10.0
+
+
+def test_median_distance_matches_numpys_median_and_spread():
+    """The plain-Python median and MAD give numpy's answers to the last bit."""
+    import random
+
+    import numpy as np
+
+    rng = random.Random(7)
+    for n in (1, 2, 3, 6, 7, 20, 21):
+        hist = [[rng.choice([-1, 1]) * 0 - rng.uniform(40, 95), 100.0 - i] for i in range(n)]
+        got = sextant._median_distance(_reading(hist), 60.0, 1)
+        samples = [h[0] for h in hist]
+        med = float(np.median(samples))
+        want = 10.0 ** ((-55.0 - med) / 30.0)
+        quality = min(1.0, n / sextant.MEDIAN_TARGET_SAMPLES)
+        spread = 1.4826 * float(np.median(np.abs(np.asarray(samples) - med)))
+        if spread > sextant.MEDIAN_SPREAD_REF_DB:
+            quality *= sextant.MEDIAN_SPREAD_REF_DB / spread
+        assert got == (want, quality)
+
+
+def test_floor_bounds_use_the_cached_room_box():
+    from shapely.geometry import Polygon
+
+    zones = [("a", Polygon([(0, 0), (100, 0), (100, 50), (0, 50)]), 1.0, False),
+             ("b", Polygon([(120, -10), (200, -10), (200, 40), (120, 40)]), 1.0, True)]
+    weighted = [(50.0, 20.0, 1.0, 1.0, 0.0), (210.0, 60.0, 1.0, 1.0, 0.0)]
+    cached = sextant._FloorZones(zones)
+    assert cached.zone_box == (0.0, -10.0, 200.0, 50.0)
+    assert sextant._floor_bounds(weighted, cached) == sextant._floor_bounds(weighted, zones)
+    assert sextant._floor_bounds(weighted, []) == (34.0, 4.0, 226.0, 76.0)   # proxies only, 10 % margin

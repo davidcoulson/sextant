@@ -1606,14 +1606,24 @@ def _floors_to_solve(candidates, incumbent, fp_floors):
     return to_solve
 
 
+def _zones_box(zone_polys):
+    """(minx, miny, maxx, maxy) around every room, or None without rooms."""
+    boxes = [polygon.bounds for _zone_id, polygon, _buffer_size, _no_go in zone_polys]
+    if not boxes:
+        return None
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
 def _floor_bounds(weighted, zone_polys):
     """The box a floor's solve is held to: its receivers and rooms, with a margin."""
     xs = [p[0] for p in weighted]
     ys = [p[1] for p in weighted]
-    for _zone_id, polygon, _buffer_size, _no_go in zone_polys:
-        minx, miny, maxx, maxy = polygon.bounds
-        xs.extend((minx, maxx))
-        ys.extend((miny, maxy))
+    box = getattr(zone_polys, "zone_box", None)   # _FloorZones: worked out once per layout version
+    if box is None:
+        box = _zones_box(zone_polys)
+    if box is not None:
+        xs.extend((box[0], box[2]))
+        ys.extend((box[1], box[3]))
     margin = 0.1 * max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
     return (min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin)
 
@@ -2017,12 +2027,14 @@ def _median_distance(reading, window_secs, min_samples):
             samples.append(rssi)
     if len(samples) < max(1, int(min_samples)):
         return None
-    rssi_med = float(np.median(samples))
+    # Plain Python: ~20 samples per reading, every reading of every thing each
+    # cycle, on the event loop - numpy's per-call overhead was most of the cost.
+    rssi_med = float(fingerprint._median(samples))
     distance = 10.0 ** ((ref_power - (rssi_med + offset)) / (10.0 * attenuation))
     quality = min(1.0, len(samples) / MEDIAN_TARGET_SAMPLES)
     # Five jumpy samples deserve less trust than five tight ones. The spread is
     # the MAD scaled to a standard deviation, so one glitch does not count.
-    spread = 1.4826 * float(np.median(np.abs(np.asarray(samples) - rssi_med)))
+    spread = 1.4826 * float(fingerprint._median([abs(rssi - rssi_med) for rssi in samples]))
     if spread > MEDIAN_SPREAD_REF_DB:
         quality *= MEDIAN_SPREAD_REF_DB / spread
     return distance, quality
@@ -9530,7 +9542,7 @@ class _FloorZones(list):
     call over the floor instead of one Python call per zone.
     """
 
-    __slots__ = ("allowed_ids", "allowed_geoms", "allowed_rings", "allowed_boundaries", "snap", "snap_own", "snap_nogo_grown", "doors")
+    __slots__ = ("allowed_ids", "allowed_geoms", "allowed_rings", "allowed_boundaries", "snap", "snap_own", "snap_nogo_grown", "doors", "zone_box")
 
     def __init__(self, tuples):
         super().__init__(tuples)
@@ -9548,6 +9560,8 @@ class _FloorZones(list):
         # filled on first use (most floors never need them).
         self.snap_own = {}
         self.snap_nogo_grown = None
+        # Every room's box together, for _floor_bounds (no-go rooms included: they still bound the floor).
+        self.zone_box = _zones_box(self)
 
 
 def _floor_zone_polygons(hass, data, entity, floor_name):
