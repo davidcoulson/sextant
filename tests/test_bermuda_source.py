@@ -843,3 +843,34 @@ def test_a_held_cycle_builds_one_snapshot(monkeypatch):
     bermuda_source.hold(hass, False)
     bermuda_source.async_get_readings(hass)
     assert len(api.calls) == 3
+
+
+def test_derived_readings_expire_with_their_snapshot(monkeypatch):
+    """Readings derived late from a snapshot are as old as it: once a new
+    snapshot is built, neither derived cache serves the old one's data."""
+    api = _install_featureful_api(monkeypatch, _snapshot())
+    hass = _hass_with_data()
+    clock = [100.0]
+    monkeypatch.setattr(bermuda_source.time, "monotonic", lambda: clock[0])
+
+    bermuda_source.async_get_readings(hass)                   # snapshot A
+    clock[0] += 0.4
+    bermuda_source.async_get_readings_by_address(hass)        # derived from A late
+    clock[0] += 0.3                                           # A past its TTL
+    bermuda_source.async_get_readings_by_address(hass)
+    assert len(api.calls) == 2                                # rebuilt, not A's leftovers
+
+
+def test_invalidation_keeps_the_cycles_hold(monkeypatch):
+    api = _install_featureful_api(monkeypatch, _snapshot())
+    hass = _hass_with_data()
+    clock = [100.0]
+    monkeypatch.setattr(bermuda_source.time, "monotonic", lambda: clock[0])
+
+    bermuda_source.hold(hass, True)
+    bermuda_source.async_invalidate_cache(hass)
+    bermuda_source.async_get_readings(hass)
+    clock[0] += 2.0
+    bermuda_source.async_get_readings(hass)
+    assert len(api.calls) == 1
+    bermuda_source.hold(hass, False)

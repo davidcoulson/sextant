@@ -111,7 +111,7 @@ def async_invalidate_cache(hass) -> None:
     """Drop cached lookups (call after entities are added or removed)."""
     cache = _cache_for(hass)
     if cache is not None:
-        cache.update(_EMPTY_CACHE)
+        cache.update({**_EMPTY_CACHE, "held": cache["held"]})   # a cycle's hold outlives its data
 
 _DISTANCE_TO = "_distance_to_"
 
@@ -343,6 +343,8 @@ def _snapshot(hass, include_history=False):
     if cache is not None:
         cache["snapshot"] = snapshot
         cache["snapshot_at"] = now
+        # What was derived from the old snapshot goes with it.
+        cache["readings"] = cache["readings_addr"] = None
         # A build without the history feature has no better snapshot to give:
         # counting its plain one as asked-for saves a rebuild on every request.
         cache["snapshot_history"] = bool(include_history)
@@ -491,7 +493,7 @@ def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dic
         readings[(device_prefix, scanner_slug)] = reading
     if cache is not None:
         cache["readings"] = readings
-        cache["readings_at"] = now
+        cache["readings_at"] = cache["snapshot_at"]   # as old as what it came from
         cache["readings_history"] = bool(include_history)
     return readings
 
@@ -785,7 +787,7 @@ def async_get_readings_by_address(hass, include_history=False) -> dict[tuple[str
             readings[(prefix, str(address).lower())] = reading
     if cache is not None:
         cache["readings_addr"] = readings
-        cache["readings_addr_at"] = now
+        cache["readings_addr_at"] = cache["snapshot_at"]
         cache["readings_addr_history"] = bool(include_history)
     return readings
 
