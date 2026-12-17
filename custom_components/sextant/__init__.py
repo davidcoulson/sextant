@@ -1862,7 +1862,10 @@ def _restore_fp_refs(layout):
     if _fp_refs_state != "pending":
         return
     saved, _pending_fp_refs, _fp_refs_state = _pending_fp_refs, None, "ready"
-    n = _fingerprint_db.restore(saved, fingerprint.receiver_positions(layout))
+    fresh_run = not _fingerprint_db.pairs()
+    n, dropped = _fingerprint_db.restore(saved, fingerprint.receiver_positions(layout))
+    if fresh_run and not dropped:
+        _persist_fp_refs.saved_revision = _fingerprint_db.revision   # the file already says this
     if n:
         _LOGGER.info("Fingerprint references: %d proxy pairs restored from before the restart", n)
 
@@ -1905,7 +1908,8 @@ def _refresh_fingerprint_references(hass, layout, now_ts):
         return
     _refresh_fingerprint_references.last = now_ts
     _persist_fp_gains(hass, now_ts)
-    _fingerprint_db.forget_moved(fingerprint.receiver_positions(layout))
+    positions = fingerprint.receiver_positions(layout)
+    _fingerprint_db.forget_moved(positions, now_ts)
     _restore_fp_refs(layout)
     _persist_fp_refs(hass, now_ts)
     ranging = bermuda_source.async_get_scanner_ranging(hass, max_age=fingerprint.REF_MAX_AGE_SECS)
@@ -1918,7 +1922,7 @@ def _refresh_fingerprint_references(hass, layout, now_ts):
                 _tuning(layout, "position_estimator"),
             )
         return
-    _fingerprint_db.ingest(ranging)
+    _fingerprint_db.ingest(ranging, positions=positions, now=now_ts)
 
 
 def _coerce_tuning(key, value, fallback=None):

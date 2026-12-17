@@ -76,7 +76,8 @@ class ReferenceDB:
         # address -> [floor, x, y] where that receiver stood when its samples were taken
         # (forget_moved), so a proxy moved on the plan invalidates its old ranges, saved or not.
         self.at = {}
-        self._fresh = set()   # addresses ingested since the last forget_moved
+        self._quiet = {}      # address -> when it was seen moved (ingest skips it for max_age)
+        self._held = []       # saved pairs whose receiver is not on the layout yet (restore)
         # Multiplies the configured reference gain (see learn()).
         self.learned_gain = 1.0
         # Per-thing multiplier on top of learned_gain (see learn(entity=...)).
@@ -105,13 +106,22 @@ class ReferenceDB:
             self.thing_gain[entity] = min(LEARNED_GAIN_MAX, max(LEARNED_GAIN_MIN, own))
         return self.learned_gain
 
-    def ingest(self, ranging, max_age=REF_MAX_AGE_SECS):
-        """Fold one ``async_get_scanner_ranging`` payload into the medians."""
+    def ingest(self, ranging, max_age=REF_MAX_AGE_SECS, positions=None, now=None):
+        """Fold one ``async_get_scanner_ranging`` payload into the medians.
+
+        With ``positions`` (``receiver_positions``), only pairs between receivers
+        on the layout are taken, each end is recorded where it stands now (so a
+        later move can be detected, ``forget_moved``), and a receiver moved
+        less than ``max_age`` ago is skipped: Bermuda still holds readings from
+        before the move.
+        """
         if not isinstance(ranging, dict):
             return
         scanners = ranging.get("scanners")
         if not isinstance(scanners, dict):
             return
+        if positions is not None and now is not None:
+            self._quiet = {a: t for a, t in self._quiet.items() if now - t < max_age}
         added = False
         for tx, heard in scanners.items():
             if not isinstance(heard, dict):
@@ -130,11 +140,15 @@ class ReferenceDB:
                 if not isinstance(d, (int, float)) or isinstance(d, bool) or not math.isfinite(d) or d < INVALID_RANGE_M:
                     continue
                 key = (str(tx).lower(), str(rx).lower())
+                if positions is not None:
+                    if any(a not in positions or a in self._quiet for a in key):
+                        continue
+                    for a in key:
+                        self.at.setdefault(a, positions[a])
                 dq = self._samples.get(key)
                 if dq is None:
                     dq = self._samples[key] = deque(maxlen=self._maxlen)
                 dq.append(float(d))
-                self._fresh.update(key)
                 added = True
         self.stamp = ranging.get("stamp")
         if added:
@@ -159,90 +173,123 @@ class ReferenceDB:
     def pairs(self):
         return sum(1 for dq in self._samples.values() if dq)
 
-    def forget_moved(self, positions):
-        """Drop the samples of every receiver that no longer stands where they were taken.
+    def forget_moved(self, positions, now=None):
+        """Drop the samples of every receiver that now stands somewhere other than where they
+        were taken, and settle saved pairs held back by ``restore``. Returns the pairs dropped.
 
-        ``positions`` is ``{address: [floor, x, y]}`` (``receiver_positions``) for
-        the layout now. Receivers ingested since the last call are recorded at
-        their current spot. Returns the pairs dropped.
+        A receiver missing from ``positions`` is left alone: its address may just not be
+        resolved yet, and its pairs are not references while it is missing anyway.
         """
-        for a in self._fresh:
-            if a not in self.at and a in positions:
-                self.at[a] = positions[a]
-        self._fresh = set()
-        gone = {a for a, p in self.at.items() if _moved(p, positions.get(a))}
-        if not gone:
-            return 0
-        drop = [k for k in self._samples if k[0] in gone or k[1] in gone]
-        for k in drop:
-            del self._samples[k]
-        for a in gone:
-            del self.at[a]
-        self.revision += 1
-        self._vectors = None
-        return len(drop)
+        gone = {a for a, p in self.at.items() if a in positions and _moved(p, positions[a])}
+        dropped = 0
+        if gone:
+            drop = [k for k in self._samples if k[0] in gone or k[1] in gone]
+            for k in drop:
+                del self._samples[k]
+            dropped = len(drop)
+            for a in gone:
+                del self.at[a]
+                if now is not None:
+                    self._quiet[a] = now
+        if self._held:
+            dropped += self._settle_held(positions)
+        if gone or dropped:
+            self.revision += 1
+            self._vectors = None
+        return dropped
+
+    def _settle_held(self, positions):
+        """Restore held pairs whose receivers are back where they were; drop those moved."""
+        keep, dropped = [], 0
+        for tx, rx, values, at in self._held:
+            here = [a in positions for a in (tx, rx)]
+            if any(h and _moved(at.get(a), positions[a]) for h, a in zip(here, (tx, rx))):
+                dropped += 1
+            elif all(here):
+                if (tx, rx) not in self._samples:
+                    self._samples[(tx, rx)] = deque(values, maxlen=self._maxlen)
+                    for a in (tx, rx):
+                        self.at.setdefault(a, at[a])
+                    self._vectors = None
+            else:
+                keep.append((tx, rx, values, at))
+        self._held = keep
+        return dropped
 
     def snapshot_rows(self):
-        """A copy of the samples and positions, cheap enough for the event loop;
+        """A copy of the samples (and pairs held back), cheap enough for the event loop;
         ``build_snapshot`` turns it into the stored form (in the executor)."""
-        return [(tx, rx, list(dq)) for (tx, rx), dq in self._samples.items() if dq], dict(self.at)
+        rows = [(tx, rx, list(dq)) for (tx, rx), dq in self._samples.items() if dq]
+        at = dict(self.at)
+        for tx, rx, values, held_at in self._held:
+            rows.append((tx, rx, list(values)))
+            for a in (tx, rx):
+                at.setdefault(a, held_at[a])
+        return rows, at
 
     def restore(self, saved, positions):
-        """Add the pairs of a ``build_snapshot`` this run does not have yet; returns how many.
+        """Merge a ``build_snapshot`` into this run's samples.
 
-        A pair is kept only when both receivers are placed now exactly where
-        they stood when it was saved: a moved proxy's old ranges describe the
-        old spot. Pairs this run has already heard keep this run's samples.
+        Returns ``(restored, dropped)``. A pair comes back when both receivers
+        stand exactly where they stood when it was saved; it is dropped when
+        either now stands somewhere else (its ranges describe the old spot);
+        and it is held back, still saved, while a receiver is missing from the
+        layout (an address not yet resolved). Pairs this run already heard keep
+        this run's samples.
         """
         if not isinstance(saved, dict) or not isinstance(saved.get("pairs"), list):
-            return 0
+            return 0, 0
         at = saved.get("at") if isinstance(saved.get("at"), dict) else {}
-        n = 0
+        restored = dropped = 0
         for row in saved["pairs"]:
             if not (isinstance(row, list) and len(row) == 3 and isinstance(row[0], str) and isinstance(row[1], str)
                     and isinstance(row[2], list)):
                 continue
-            tx, rx, values = row[0].lower(), row[1].lower(), row[2]
-            if (tx, rx) in self._samples or any(a not in positions or _moved(at.get(a), positions[a]) for a in (tx, rx)):
+            tx, rx = row[0].lower(), row[1].lower()
+            values = [float(v) for v in row[2] if _finite(v) and v >= INVALID_RANGE_M][-self._maxlen:]
+            if not values or not all(isinstance(at.get(a), list) for a in (tx, rx)):
                 continue
-            values = [float(v) for v in values if _finite(v) and v >= INVALID_RANGE_M][-self._maxlen:]
-            if values:
+            if (tx, rx) in self._samples:
+                restored += 1
+                continue
+            if any(a in positions and _moved(at[a], positions[a]) for a in (tx, rx)):
+                dropped += 1
+            elif tx in positions and rx in positions:
                 self._samples[(tx, rx)] = deque(values, maxlen=self._maxlen)
                 for a in (tx, rx):
                     self.at.setdefault(a, positions[a])
-                n += 1
-        if n:
-            self.revision += 1
-            self._vectors = None
-        return n
+                restored += 1
+            else:
+                self._held.append((tx, rx, values, {a: at[a] for a in (tx, rx)}))
+        self.revision += 1
+        self._vectors = None
+        return restored, dropped
 
 
 def build_snapshot(rows, at, now):
     """The stored form of ``ReferenceDB.snapshot_rows``: only pairs whose two receivers
-    were placed when sampled (nothing else can ever be a reference), to the millimetre."""
+    were on the layout when sampled (nothing else can ever be a reference), to the millimetre."""
     pairs = [[tx, rx, [round(d, 3) for d in values]] for tx, rx, values in rows if tx in at and rx in at]
     used = {a for tx, rx, _ in pairs for a in (tx, rx)}
     return {"saved_at": now, "at": {a: at[a] for a in used}, "pairs": pairs}
 
 
 def _moved(then, now):
-    """True when a receiver's saved ``[floor, x, y]`` no longer matches the layout."""
-    if then is None and now is None:
-        return False
-    if not (isinstance(then, list) and isinstance(now, list) and len(then) == 3 and len(now) == 3):
-        return True
-    return then[0] != now[0] or any(not _finite(a) or abs(a - b) > 1e-6 for a, b in zip(then[1:], now[1:]))
+    """True when a receiver's recorded ``[floor, x, y]`` is not where the layout has it now."""
+    return list(then or ()) != list(now or ())
 
 
 def receiver_positions(layout):
-    """``{address: [floor, x, y]}`` for every placed receiver with a scanner address."""
+    """``{address: [floor, x, y]}`` for every receiver on the layout with a scanner address
+    (x and y None while it is not placed: its readings still count in a thing's vector)."""
     out = {}
     for floor in (layout or {}).get("floor", []) or []:
         for receiver in floor.get("receivers", []) or []:
             address = receiver.get("address")
-            cords = receiver.get("cords") or {}
-            if isinstance(address, str) and address and _finite(cords.get("x")) and _finite(cords.get("y")):
-                out[address.lower()] = [floor.get("name"), float(cords["x"]), float(cords["y"])]
+            if isinstance(address, str) and address:
+                cords = receiver.get("cords") or {}
+                x, y = cords.get("x"), cords.get("y")
+                out[address.lower()] = [floor.get("name"), float(x) if _finite(x) else None, float(y) if _finite(y) else None]
     return out
 
 
