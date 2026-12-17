@@ -504,3 +504,20 @@ def test_an_unreadable_store_is_never_overwritten(monkeypatch):
         assert hass._store_backing["sextant_fingerprint_refs"]["pairs"] == [["keep", "me", [1.0]]]
 
     asyncio.run(go())
+
+
+def test_the_first_samples_after_an_empty_start_are_saved_at_once(monkeypatch):
+    layout = _layout_with_addresses()
+    hass, asyncio = _refs_lifecycle(monkeypatch)
+
+    async def go():
+        sextant._set_pending_fp_refs(await sextant.load_fp_refs(hass))
+        sextant._restore_fp_refs(layout)
+        assert sextant._persist_fp_refs(hass, 10000.0) is None             # nothing yet: the hour does not start
+        sextant._fingerprint_db.ingest(_ranging(), positions=fp.receiver_positions(layout), now=10020.0)
+        await sextant._persist_fp_refs(hass, 10020.0)
+        assert len(hass._store_backing["sextant_fingerprint_refs"]["pairs"]) == 12
+        sextant._fingerprint_db.ingest(_ranging(noise=0.1), positions=fp.receiver_positions(layout), now=10040.0)
+        assert sextant._persist_fp_refs(hass, 10040.0) is None             # then hourly
+
+    asyncio.run(go())

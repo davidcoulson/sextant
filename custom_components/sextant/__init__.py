@@ -1885,11 +1885,11 @@ def _persist_fp_refs(hass, now_ts, force=False):
     changed since the last successful save; returns the save task, or None."""
     if not force and now_ts - getattr(_persist_fp_refs, "last", 0.0) < FP_REF_PERSIST_SECS:
         return None
-    _persist_fp_refs.last = now_ts
     task = getattr(_persist_fp_refs, "task", None)
     if _fp_refs_state != "ready" or (task is not None and not task.done()) \
             or _fingerprint_db.revision == getattr(_persist_fp_refs, "saved_revision", None):
-        return None
+        return None   # the hour starts at a save, so the first samples are saved at once
+    _persist_fp_refs.last = now_ts
     rows, at = _fingerprint_db.snapshot_rows()
     try:
         task = _persist_fp_refs.task = hass.async_create_task(
