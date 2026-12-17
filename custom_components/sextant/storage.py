@@ -454,18 +454,22 @@ def _fp_ref_store(hass) -> Store:
     bucket = _bucket(hass)
     store = bucket.get("_fp_ref_store")
     if store is None:
-        store = bucket["_fp_ref_store"] = Store(hass, STORAGE_VERSION, STORAGE_KEY_FP_REFS)
+        # ~1 MB of floats: serialised in the executor, not on the event loop.
+        store = bucket["_fp_ref_store"] = Store(hass, STORAGE_VERSION, STORAGE_KEY_FP_REFS, serialize_in_event_loop=False)
     return store
 
 
-async def load_fp_refs(hass) -> dict:
-    """The saved fingerprint reference samples (fingerprint.ReferenceDB.snapshot); empty when none."""
+async def load_fp_refs(hass):
+    """The saved fingerprint reference samples (fingerprint.build_snapshot): ``{}`` when
+    there are none, None when the file could not be read (so nothing may overwrite it)."""
     try:
         data = await _fp_ref_store(hass).async_load()
     except Exception as e:
         _LOGGER.warning("Could not load fingerprint references: %s", e)
+        return None
+    if data is None:
         return {}
-    return data if isinstance(data, dict) else {}
+    return data if isinstance(data, dict) else None
 
 
 async def save_fp_refs(hass, data: dict) -> None:

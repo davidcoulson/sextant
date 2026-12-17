@@ -71,6 +71,12 @@ class ReferenceDB:
         self._vectors = None
         self._maxlen = samples
         self.stamp = None
+        # Bumped whenever the samples change, so a save can tell whether there is anything new.
+        self.revision = 0
+        # address -> [floor, x, y] where that receiver stood when its samples were taken
+        # (forget_moved), so a proxy moved on the plan invalidates its old ranges, saved or not.
+        self.at = {}
+        self._fresh = set()   # addresses ingested since the last forget_moved
         # Multiplies the configured reference gain (see learn()).
         self.learned_gain = 1.0
         # Per-thing multiplier on top of learned_gain (see learn(entity=...)).
@@ -106,6 +112,7 @@ class ReferenceDB:
         scanners = ranging.get("scanners")
         if not isinstance(scanners, dict):
             return
+        added = False
         for tx, heard in scanners.items():
             if not isinstance(heard, dict):
                 continue
@@ -127,8 +134,12 @@ class ReferenceDB:
                 if dq is None:
                     dq = self._samples[key] = deque(maxlen=self._maxlen)
                 dq.append(float(d))
+                self._fresh.update(key)
+                added = True
         self.stamp = ranging.get("stamp")
-        self._vectors = None
+        if added:
+            self.revision += 1
+            self._vectors = None
 
     def vectors(self):
         """{tx_address: {rx_address: median metres}} for every sampled pair.
@@ -148,25 +159,42 @@ class ReferenceDB:
     def pairs(self):
         return sum(1 for dq in self._samples.values() if dq)
 
-    def snapshot(self, positions, now):
-        """The samples as plain JSON, with where each receiver stood when they were taken.
+    def forget_moved(self, positions):
+        """Drop the samples of every receiver that no longer stands where they were taken.
 
-        ``positions`` is ``{address: [floor, x, y]}`` (see ``receiver_positions``);
-        the proxies forward each other's beacons only while Sextant calibrates,
-        so this is what lets a restart start with references instead of none.
+        ``positions`` is ``{address: [floor, x, y]}`` (``receiver_positions``) for
+        the layout now. Receivers ingested since the last call are recorded at
+        their current spot. Returns the pairs dropped.
         """
-        pairs = [[tx, rx, [round(d, 3) for d in dq]] for (tx, rx), dq in self._samples.items() if dq]
-        used = {a for tx, rx, _ in pairs for a in (tx, rx)}
-        return {"saved_at": now, "at": {a: positions[a] for a in used if a in positions}, "pairs": pairs}
+        for a in self._fresh:
+            if a not in self.at and a in positions:
+                self.at[a] = positions[a]
+        self._fresh = set()
+        gone = {a for a, p in self.at.items() if _moved(p, positions.get(a))}
+        if not gone:
+            return 0
+        drop = [k for k in self._samples if k[0] in gone or k[1] in gone]
+        for k in drop:
+            del self._samples[k]
+        for a in gone:
+            del self.at[a]
+        self.revision += 1
+        self._vectors = None
+        return len(drop)
+
+    def snapshot_rows(self):
+        """A copy of the samples and positions, cheap enough for the event loop;
+        ``build_snapshot`` turns it into the stored form (in the executor)."""
+        return [(tx, rx, list(dq)) for (tx, rx), dq in self._samples.items() if dq], dict(self.at)
 
     def restore(self, saved, positions):
-        """Seed an empty database from ``snapshot``; returns the pairs restored.
+        """Add the pairs of a ``build_snapshot`` this run does not have yet; returns how many.
 
-        Never over samples this run already has. A pair is dropped when either
-        receiver now stands somewhere else (or was placed then and is not now):
-        its ranges describe the old spot.
+        A pair is kept only when both receivers are placed now exactly where
+        they stood when it was saved: a moved proxy's old ranges describe the
+        old spot. Pairs this run has already heard keep this run's samples.
         """
-        if self._samples or not isinstance(saved, dict) or not isinstance(saved.get("pairs"), list):
+        if not isinstance(saved, dict) or not isinstance(saved.get("pairs"), list):
             return 0
         at = saved.get("at") if isinstance(saved.get("at"), dict) else {}
         n = 0
@@ -175,14 +203,26 @@ class ReferenceDB:
                     and isinstance(row[2], list)):
                 continue
             tx, rx, values = row[0].lower(), row[1].lower(), row[2]
-            if any(_moved(at.get(a), positions.get(a)) for a in (tx, rx)):
+            if (tx, rx) in self._samples or any(a not in positions or _moved(at.get(a), positions[a]) for a in (tx, rx)):
                 continue
             values = [float(v) for v in values if _finite(v) and v >= INVALID_RANGE_M][-self._maxlen:]
             if values:
                 self._samples[(tx, rx)] = deque(values, maxlen=self._maxlen)
+                for a in (tx, rx):
+                    self.at.setdefault(a, positions[a])
                 n += 1
-        self._vectors = None
+        if n:
+            self.revision += 1
+            self._vectors = None
         return n
+
+
+def build_snapshot(rows, at, now):
+    """The stored form of ``ReferenceDB.snapshot_rows``: only pairs whose two receivers
+    were placed when sampled (nothing else can ever be a reference), to the millimetre."""
+    pairs = [[tx, rx, [round(d, 3) for d in values]] for tx, rx, values in rows if tx in at and rx in at]
+    used = {a for tx, rx, _ in pairs for a in (tx, rx)}
+    return {"saved_at": now, "at": {a: at[a] for a in used}, "pairs": pairs}
 
 
 def _moved(then, now):
