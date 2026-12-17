@@ -71,6 +71,12 @@ class ReferenceDB:
         self._vectors = None
         self._maxlen = samples
         self.stamp = None
+        # Bumped whenever the samples change, so a save can tell whether there is anything new.
+        self.revision = 0
+        # address -> [floor, x, y] where that receiver stood when its samples were taken
+        # (forget_moved), so a proxy moved on the plan invalidates its old ranges, saved or not.
+        self.at = {}
+        self._quiet = {}      # address -> when it was seen moved (ingest skips it for max_age)
         # Multiplies the configured reference gain (see learn()).
         self.learned_gain = 1.0
         # Per-thing multiplier on top of learned_gain (see learn(entity=...)).
@@ -99,13 +105,23 @@ class ReferenceDB:
             self.thing_gain[entity] = min(LEARNED_GAIN_MAX, max(LEARNED_GAIN_MIN, own))
         return self.learned_gain
 
-    def ingest(self, ranging, max_age=REF_MAX_AGE_SECS):
-        """Fold one ``async_get_scanner_ranging`` payload into the medians."""
+    def ingest(self, ranging, max_age=REF_MAX_AGE_SECS, positions=None, now=None):
+        """Fold one ``async_get_scanner_ranging`` payload into the medians.
+
+        With ``positions`` (``receiver_positions``), only pairs between receivers
+        on the layout are taken, each end is recorded where it stands now (so a
+        later move can be detected, ``forget_moved``), and a receiver moved
+        less than ``max_age`` ago is skipped: Bermuda still holds readings from
+        before the move.
+        """
         if not isinstance(ranging, dict):
             return
         scanners = ranging.get("scanners")
         if not isinstance(scanners, dict):
             return
+        if positions is not None and now is not None:
+            self._quiet = {a: t for a, t in self._quiet.items() if now - t < max_age}
+        added = False
         for tx, heard in scanners.items():
             if not isinstance(heard, dict):
                 continue
@@ -123,12 +139,20 @@ class ReferenceDB:
                 if not isinstance(d, (int, float)) or isinstance(d, bool) or not math.isfinite(d) or d < INVALID_RANGE_M:
                     continue
                 key = (str(tx).lower(), str(rx).lower())
+                if positions is not None:
+                    if any(a not in positions or a in self._quiet for a in key):
+                        continue
+                    for a in key:
+                        self.at.setdefault(a, positions[a])
                 dq = self._samples.get(key)
                 if dq is None:
                     dq = self._samples[key] = deque(maxlen=self._maxlen)
                 dq.append(float(d))
+                added = True
         self.stamp = ranging.get("stamp")
-        self._vectors = None
+        if added:
+            self.revision += 1
+            self._vectors = None
 
     def vectors(self):
         """{tx_address: {rx_address: median metres}} for every sampled pair.
@@ -147,6 +171,99 @@ class ReferenceDB:
 
     def pairs(self):
         return sum(1 for dq in self._samples.values() if dq)
+
+    def forget_moved(self, positions, now=None):
+        """Drop the samples of every receiver that is not where they were taken; returns how many.
+
+        A receiver missing from ``positions`` counts as moved: its pairs are no
+        reference while it is off the layout, and the next calibration run
+        (automation.sextant_refresh_proxy_references) samples it again.
+        """
+        gone = {a for a, p in self.at.items() if _moved(p, positions.get(a))}
+        if not gone:
+            return 0
+        drop = [k for k in self._samples if k[0] in gone or k[1] in gone]
+        for k in drop:
+            del self._samples[k]
+        for a in gone:
+            del self.at[a]
+            if now is not None:
+                self._quiet[a] = now
+        self.revision += 1
+        self._vectors = None
+        return len(drop)
+
+    def snapshot_rows(self):
+        """A copy of the samples and positions, cheap enough for the event loop;
+        ``build_snapshot`` turns it into the stored form (in the executor)."""
+        return [(tx, rx, list(dq)) for (tx, rx), dq in self._samples.items() if dq], dict(self.at)
+
+    def restore(self, saved, positions, now=None):
+        """Add the saved pairs this run does not have yet; returns ``(added, dropped)``.
+
+        A pair comes back only when both receivers are on the layout exactly
+        where they stood when it was saved. Any other is dropped, and a receiver
+        seen moved is skipped by ``ingest`` for a while, as in ``forget_moved``.
+        """
+        if not isinstance(saved, dict) or not isinstance(saved.get("pairs"), list):
+            return 0, 0
+        at = saved.get("at") if isinstance(saved.get("at"), dict) else {}
+        added = dropped = 0
+        for row in saved["pairs"]:
+            if not (isinstance(row, list) and len(row) == 3 and isinstance(row[0], str) and isinstance(row[1], str)
+                    and isinstance(row[2], list)):
+                continue
+            key = (row[0].lower(), row[1].lower())
+            if key in self._samples:
+                continue
+            moved = [a for a in key if _moved(at.get(a), positions.get(a))]
+            if moved:
+                dropped += 1
+                if now is not None:
+                    for a in moved:
+                        if a in positions:
+                            self._quiet[a] = now
+                continue
+            values = [float(v) for v in row[2] if _finite(v) and v >= INVALID_RANGE_M][-self._maxlen:]
+            if values:
+                self._samples[key] = deque(values, maxlen=self._maxlen)
+                for a in key:
+                    self.at.setdefault(a, positions[a])
+                added += 1
+        if added:
+            self.revision += 1
+            self._vectors = None
+        return added, dropped
+
+
+def build_snapshot(rows, at, now):
+    """The stored form of ``ReferenceDB.snapshot_rows``: only pairs whose two receivers
+    were on the layout when sampled (nothing else can ever be a reference), to the millimetre."""
+    pairs = [[tx, rx, [round(d, 3) for d in values]] for tx, rx, values in rows if tx in at and rx in at]
+    used = {a for tx, rx, _ in pairs for a in (tx, rx)}
+    return {"saved_at": now, "at": {a: at[a] for a in used}, "pairs": pairs}
+
+
+def _moved(then, now):
+    """True when a receiver's recorded placements are not what the layout has now (or it is gone)."""
+    return now is None or then != now
+
+
+def receiver_positions(layout):
+    """``{address: [[floor, x, y], ...]}``, sorted, for every receiver on the layout with a scanner
+    address: one proxy can be placed on several floors (x and y None while it is not placed)."""
+    out = {}
+    for floor in (layout or {}).get("floor", []) or []:
+        for receiver in floor.get("receivers", []) or []:
+            address = receiver.get("address")
+            if isinstance(address, str) and address:
+                cords = receiver.get("cords") or {}
+                x, y = cords.get("x"), cords.get("y")
+                out.setdefault(address.lower(), []).append(
+                    [str(floor.get("name")), float(x) if _finite(x) else None, float(y) if _finite(y) else None])
+    for spots in out.values():
+        spots.sort(key=lambda p: (p[0], p[1] is None, p[1] or 0.0, p[2] is None, p[2] or 0.0))
+    return out
 
 
 def trust(ratio):

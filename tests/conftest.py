@@ -91,7 +91,7 @@ async def _aiofiles_remove(path):
 # loads what was saved. Records save calls so tests can assert async_save is
 # used (never async_delay_save) and that only complete dicts are persisted.
 class _FakeStore:
-    def __init__(self, hass, version, key):
+    def __init__(self, hass, version, key, **_kw):
         self._hass = hass
         self._key = key
         if not hasattr(hass, "_store_backing"):

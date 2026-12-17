@@ -35,6 +35,7 @@ STORAGE_KEY_CALIB = "sextant_calibration_state"      # -> config/.storage/sextan
 STORAGE_KEY_KPI = "sextant_kpi_baselines"            # -> config/.storage/sextant_kpi_baselines
 STORAGE_KEY_TRUTH = "sextant_truth"                  # -> config/.storage/sextant_truth (marks + their samples)
 STORAGE_KEY_FP_GAINS = "sextant_fingerprint_gains"   # -> the learned reference gains, so a restart starts warm
+STORAGE_KEY_FP_REFS = "sextant_fingerprint_refs"     # -> the proxy-to-proxy reference ranges (probes are forwarded only while calibrating)
 STORAGE_KEY_WIFI_HEAT = "sextant_wifi_heat"          # -> the Wi-Fi signal map's samples (heat.py)
 STORAGE_KEY_HABITS = "sextant_habits"              # -> where each thing usually is by hour (habits.py)
 STORAGE_KEY_RUNTIME = "sextant_runtime"              # -> each thing's elections and filter, to survive a restart
@@ -447,6 +448,32 @@ async def load_fp_gains(hass) -> dict:
 
 async def save_fp_gains(hass, data: dict) -> None:
     await _fp_gain_store(hass).async_save(data)
+
+
+def _fp_ref_store(hass) -> Store:
+    bucket = _bucket(hass)
+    store = bucket.get("_fp_ref_store")
+    if store is None:
+        # ~1 MB of floats: serialised in the executor, not on the event loop.
+        store = bucket["_fp_ref_store"] = Store(hass, STORAGE_VERSION, STORAGE_KEY_FP_REFS, serialize_in_event_loop=False)
+    return store
+
+
+async def load_fp_refs(hass):
+    """The saved fingerprint reference samples (fingerprint.build_snapshot): ``{}`` when
+    there are none, None when the file could not be read (so nothing may overwrite it)."""
+    try:
+        data = await _fp_ref_store(hass).async_load()
+    except Exception as e:
+        _LOGGER.warning("Could not load fingerprint references: %s", e)
+        return None
+    if data is None:
+        return {}
+    return data if isinstance(data, dict) else None
+
+
+async def save_fp_refs(hass, data: dict) -> None:
+    await _fp_ref_store(hass).async_save(data)
 
 
 # --- Wi-Fi signal map (see heat.py) -------------------------------------------
