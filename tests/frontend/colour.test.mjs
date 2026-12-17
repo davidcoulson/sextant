@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 
 globalThis.ResizeObserver = class { observe() {} disconnect() {} };
 globalThis.window = globalThis.window || { devicePixelRatio: 1 };
-const { withAlpha, distanceColour } = await import("../../custom_components/sextant/frontend/sextant-map.js");
+const { withAlpha, distanceColour, thingColor, thingHue } = await import("../../custom_components/sextant/frontend/sextant-map.js");
 
 test("withAlpha makes hex, rgb and hsl see-through", () => {
   assert.equal(withAlpha("#2a9d8f", 0.22), "rgba(42, 157, 143, 0.22)");
@@ -21,4 +21,11 @@ test("signal-line colours go from red far away to green close", () => {
   assert.equal(distanceColour(20), distanceColour(10));     // 10 m and further: the same red
   assert.equal(distanceColour(0.5), distanceColour(1));     // inside a metre: the same green
   assert.notEqual(distanceColour(1), distanceColour(10));
+});
+
+test("a thing with no name yet still gets a colour (issue 310: Track froze the page)", () => {
+  assert.equal(thingHue(null), thingHue(""));
+  assert.equal(thingHue(undefined), thingHue(""));
+  assert.match(thingColor(null), /^hsl\(/);
+  assert.equal(thingColor("tag_1"), thingColor("tag_1"));
 });

@@ -189,6 +189,7 @@ export function thingRgba(ent, custom, alpha, darker = false) {
 }
 
 export function thingHue(name) {
+  name = String(name ?? "");  // a thing not tracked yet has no name (issue 310)
   let h = 0;
   for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
   return HUES[h % HUES.length];
