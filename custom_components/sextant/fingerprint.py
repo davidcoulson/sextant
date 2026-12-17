@@ -77,7 +77,6 @@ class ReferenceDB:
         # (forget_moved), so a proxy moved on the plan invalidates its old ranges, saved or not.
         self.at = {}
         self._quiet = {}      # address -> when it was seen moved (ingest skips it for max_age)
-        self._held = []       # saved pairs whose receiver is not on the layout yet (restore)
         # Multiplies the configured reference gain (see learn()).
         self.learned_gain = 1.0
         # Per-thing multiplier on top of learned_gain (see learn(entity=...)).
@@ -174,96 +173,67 @@ class ReferenceDB:
         return sum(1 for dq in self._samples.values() if dq)
 
     def forget_moved(self, positions, now=None):
-        """Drop the samples of every receiver that now stands somewhere other than where they
-        were taken, and settle saved pairs held back by ``restore``. Returns the pairs dropped.
+        """Drop the samples of every receiver that is not where they were taken; returns how many.
 
-        A receiver missing from ``positions`` is left alone: its address may just not be
-        resolved yet, and its pairs are not references while it is missing anyway.
+        A receiver missing from ``positions`` counts as moved: its pairs are no
+        reference while it is off the layout, and the next calibration run
+        (automation.sextant_refresh_proxy_references) samples it again.
         """
-        gone = {a for a, p in self.at.items() if a in positions and _moved(p, positions[a])}
-        dropped = 0
-        if gone:
-            drop = [k for k in self._samples if k[0] in gone or k[1] in gone]
-            for k in drop:
-                del self._samples[k]
-            dropped = len(drop)
-            for a in gone:
-                del self.at[a]
-                if now is not None:
-                    self._quiet[a] = now
-        if self._held:
-            dropped += self._settle_held(positions)
-        if gone or dropped:
-            self.revision += 1
-            self._vectors = None
-        return dropped
-
-    def _settle_held(self, positions):
-        """Restore held pairs whose receivers are back where they were; drop those moved."""
-        keep, dropped = [], 0
-        for tx, rx, values, at in self._held:
-            here = [a in positions for a in (tx, rx)]
-            if any(h and _moved(at.get(a), positions[a]) for h, a in zip(here, (tx, rx))):
-                dropped += 1
-            elif all(here):
-                if (tx, rx) not in self._samples:
-                    self._samples[(tx, rx)] = deque(values, maxlen=self._maxlen)
-                    for a in (tx, rx):
-                        self.at.setdefault(a, at[a])
-                    self._vectors = None
-            else:
-                keep.append((tx, rx, values, at))
-        self._held = keep
-        return dropped
+        gone = {a for a, p in self.at.items() if _moved(p, positions.get(a))}
+        if not gone:
+            return 0
+        drop = [k for k in self._samples if k[0] in gone or k[1] in gone]
+        for k in drop:
+            del self._samples[k]
+        for a in gone:
+            del self.at[a]
+            if now is not None:
+                self._quiet[a] = now
+        self.revision += 1
+        self._vectors = None
+        return len(drop)
 
     def snapshot_rows(self):
-        """A copy of the samples (and pairs held back), cheap enough for the event loop;
+        """A copy of the samples and positions, cheap enough for the event loop;
         ``build_snapshot`` turns it into the stored form (in the executor)."""
-        rows = [(tx, rx, list(dq)) for (tx, rx), dq in self._samples.items() if dq]
-        at = dict(self.at)
-        for tx, rx, values, held_at in self._held:
-            rows.append((tx, rx, list(values)))
-            for a in (tx, rx):
-                at.setdefault(a, held_at[a])
-        return rows, at
+        return [(tx, rx, list(dq)) for (tx, rx), dq in self._samples.items() if dq], dict(self.at)
 
-    def restore(self, saved, positions):
-        """Merge a ``build_snapshot`` into this run's samples.
+    def restore(self, saved, positions, now=None):
+        """Add the saved pairs this run does not have yet; returns ``(added, dropped)``.
 
-        Returns ``(restored, dropped)``. A pair comes back when both receivers
-        stand exactly where they stood when it was saved; it is dropped when
-        either now stands somewhere else (its ranges describe the old spot);
-        and it is held back, still saved, while a receiver is missing from the
-        layout (an address not yet resolved). Pairs this run already heard keep
-        this run's samples.
+        A pair comes back only when both receivers are on the layout exactly
+        where they stood when it was saved. Any other is dropped, and a receiver
+        seen moved is skipped by ``ingest`` for a while, as in ``forget_moved``.
         """
         if not isinstance(saved, dict) or not isinstance(saved.get("pairs"), list):
             return 0, 0
         at = saved.get("at") if isinstance(saved.get("at"), dict) else {}
-        restored = dropped = 0
+        added = dropped = 0
         for row in saved["pairs"]:
             if not (isinstance(row, list) and len(row) == 3 and isinstance(row[0], str) and isinstance(row[1], str)
                     and isinstance(row[2], list)):
                 continue
-            tx, rx = row[0].lower(), row[1].lower()
-            values = [float(v) for v in row[2] if _finite(v) and v >= INVALID_RANGE_M][-self._maxlen:]
-            if not values or not all(isinstance(at.get(a), list) for a in (tx, rx)):
+            key = (row[0].lower(), row[1].lower())
+            if key in self._samples:
                 continue
-            if (tx, rx) in self._samples:
-                restored += 1
-                continue
-            if any(a in positions and _moved(at[a], positions[a]) for a in (tx, rx)):
+            moved = [a for a in key if _moved(at.get(a), positions.get(a))]
+            if moved:
                 dropped += 1
-            elif tx in positions and rx in positions:
-                self._samples[(tx, rx)] = deque(values, maxlen=self._maxlen)
-                for a in (tx, rx):
+                if now is not None:
+                    for a in moved:
+                        if a in positions:
+                            self._quiet[a] = now
+                continue
+            values = [float(v) for v in row[2] if _finite(v) and v >= INVALID_RANGE_M][-self._maxlen:]
+            if values:
+                self._samples[key] = deque(values, maxlen=self._maxlen)
+                for a in key:
                     self.at.setdefault(a, positions[a])
-                restored += 1
-            else:
-                self._held.append((tx, rx, values, {a: at[a] for a in (tx, rx)}))
-        self.revision += 1
-        self._vectors = None
-        return restored, dropped
+                added += 1
+        if added:
+            self.revision += 1
+            self._vectors = None
+        return added, dropped
 
 
 def build_snapshot(rows, at, now):
@@ -275,13 +245,13 @@ def build_snapshot(rows, at, now):
 
 
 def _moved(then, now):
-    """True when a receiver's recorded ``[floor, x, y]`` is not where the layout has it now."""
-    return list(then or ()) != list(now or ())
+    """True when a receiver's recorded placements are not what the layout has now (or it is gone)."""
+    return now is None or then != now
 
 
 def receiver_positions(layout):
-    """``{address: [floor, x, y]}`` for every receiver on the layout with a scanner address
-    (x and y None while it is not placed: its readings still count in a thing's vector)."""
+    """``{address: [[floor, x, y], ...]}``, sorted, for every receiver on the layout with a scanner
+    address: one proxy can be placed on several floors (x and y None while it is not placed)."""
     out = {}
     for floor in (layout or {}).get("floor", []) or []:
         for receiver in floor.get("receivers", []) or []:
@@ -289,7 +259,10 @@ def receiver_positions(layout):
             if isinstance(address, str) and address:
                 cords = receiver.get("cords") or {}
                 x, y = cords.get("x"), cords.get("y")
-                out[address.lower()] = [floor.get("name"), float(x) if _finite(x) else None, float(y) if _finite(y) else None]
+                out.setdefault(address.lower(), []).append(
+                    [str(floor.get("name")), float(x) if _finite(x) else None, float(y) if _finite(y) else None])
+    for spots in out.values():
+        spots.sort(key=lambda p: (p[0], p[1] is None, p[1] or 0.0, p[2] is None, p[2] or 0.0))
     return out
 
 

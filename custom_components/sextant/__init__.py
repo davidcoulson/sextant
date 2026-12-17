@@ -1863,7 +1863,7 @@ def _restore_fp_refs(layout):
         return
     saved, _pending_fp_refs, _fp_refs_state = _pending_fp_refs, None, "ready"
     fresh_run = not _fingerprint_db.pairs()
-    n, dropped = _fingerprint_db.restore(saved, fingerprint.receiver_positions(layout))
+    n, dropped = _fingerprint_db.restore(saved, fingerprint.receiver_positions(layout), time.time())
     if fresh_run and not dropped:
         _persist_fp_refs.saved_revision = _fingerprint_db.revision   # the file already says this
     if n:

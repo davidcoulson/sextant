@@ -376,8 +376,10 @@ def test_references_survive_a_restart_but_not_a_moved_proxy():
 
     moved = fp.receiver_positions(_moved_layout(layout))
     fresh = fp.ReferenceDB(samples=3)
-    assert fresh.restore(snap, moved) == (6, 6)                   # every pair with a in it dropped
+    assert fresh.restore(snap, moved, now=500.0) == (6, 6)        # every pair with a in it dropped
     assert ADDR["a"] not in fresh.vectors() and all(ADDR["a"] not in v for v in fresh.vectors().values())
+    fresh.ingest(_ranging(), positions=moved, now=520.0)          # Bermuda's cached pre-move readings
+    assert fresh.pairs() == 6
 
     # Moved while running: dropped, and Bermuda's readings from before the move are not taken back.
     rev = db.revision
@@ -390,10 +392,12 @@ def test_references_survive_a_restart_but_not_a_moved_proxy():
     # A run that already heard a pair keeps its own samples and gets the rest.
     live = fp.ReferenceDB(samples=3)
     live.ingest({"stamp": 1.0, "scanners": {ADDR["a"]: {ADDR["b"]: {"distance_raw": 3.0, "age": 1.0}}}}, positions=pos, now=0.0)
-    assert live.restore(snap, pos) == (12, 0)
+    assert live.restore(snap, pos) == (11, 0)
     assert live.vectors()[ADDR["a"]][ADDR["b"]] == 3.0
+    rev = live.revision
+    assert live.restore(snap, pos) == (0, 0) and live.revision == rev   # an options reload: nothing new, no write
     junk = {"pairs": [["x", "y"], [1, 2, [3]], [ADDR["a"], ADDR["b"], ["nan", -1, None]]], "at": {}}
-    assert fp.ReferenceDB().restore(junk, pos) == (0, 0)
+    assert fp.ReferenceDB().restore(junk, pos) == (0, 1)           # no recorded spot: dropped
     assert fp.ReferenceDB().restore(None, pos) == (0, 0)
 
 
@@ -408,22 +412,22 @@ def test_only_receivers_on_the_layout_are_sampled():
     assert all(len(db._samples[k]) == 1 for k in db._samples if ADDR["d"] in k)
 
 
-def test_saved_pairs_wait_for_an_unresolved_receiver():
+def test_a_proxy_on_two_floors_is_one_placement_set():
     layout = _layout_with_addresses()
+    upper = copy.deepcopy(layout["floor"][0])
+    upper["name"] = "Upper"
+    upper["receivers"] = [copy.deepcopy(layout["floor"][0]["receivers"][0])]   # a on both floors
+    layout["floor"].append(upper)
     pos = fp.receiver_positions(layout)
-    src = fp.ReferenceDB()
-    src.ingest(_ranging(), positions=pos, now=0.0)
-    snap = _saved(src)
-    unresolved = {a: p for a, p in pos.items() if a != ADDR["a"]}  # a's address not resolved yet
+    assert len(pos[ADDR["a"]]) == 2
     db = fp.ReferenceDB()
-    assert db.restore(snap, unresolved) == (6, 0)
-    assert len(_saved(db)["pairs"]) == 12                         # still saved meanwhile
-    db.forget_moved(pos, now=50.0)                                # resolved, same spot
-    assert db.pairs() == 12 and not db._held
-    held = fp.ReferenceDB()
-    held.restore(snap, unresolved)
-    assert held.forget_moved(fp.receiver_positions(_moved_layout(layout)), now=50.0) == 6   # resolved elsewhere
-    assert held.pairs() == 6 and not held._held
+    db.ingest(_ranging(), positions=pos, now=0.0)
+    flipped = copy.deepcopy(layout)
+    flipped["floor"].reverse()                                    # order alone is no move
+    assert db.forget_moved(fp.receiver_positions(flipped), now=10.0) == 0
+    upper_moved = copy.deepcopy(layout)
+    upper_moved["floor"][1]["receivers"][0]["cords"]["x"] += 50   # moved on one floor only
+    assert db.forget_moved(fp.receiver_positions(upper_moved), now=20.0) == 6
 
 
 def test_an_empty_poll_is_not_a_change():
