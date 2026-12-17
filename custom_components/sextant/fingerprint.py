@@ -148,6 +148,63 @@ class ReferenceDB:
     def pairs(self):
         return sum(1 for dq in self._samples.values() if dq)
 
+    def snapshot(self, positions, now):
+        """The samples as plain JSON, with where each receiver stood when they were taken.
+
+        ``positions`` is ``{address: [floor, x, y]}`` (see ``receiver_positions``);
+        the proxies forward each other's beacons only while Sextant calibrates,
+        so this is what lets a restart start with references instead of none.
+        """
+        pairs = [[tx, rx, [round(d, 3) for d in dq]] for (tx, rx), dq in self._samples.items() if dq]
+        used = {a for tx, rx, _ in pairs for a in (tx, rx)}
+        return {"saved_at": now, "at": {a: positions[a] for a in used if a in positions}, "pairs": pairs}
+
+    def restore(self, saved, positions):
+        """Seed an empty database from ``snapshot``; returns the pairs restored.
+
+        Never over samples this run already has. A pair is dropped when either
+        receiver now stands somewhere else (or was placed then and is not now):
+        its ranges describe the old spot.
+        """
+        if self._samples or not isinstance(saved, dict) or not isinstance(saved.get("pairs"), list):
+            return 0
+        at = saved.get("at") if isinstance(saved.get("at"), dict) else {}
+        n = 0
+        for row in saved["pairs"]:
+            if not (isinstance(row, list) and len(row) == 3 and isinstance(row[0], str) and isinstance(row[1], str)
+                    and isinstance(row[2], list)):
+                continue
+            tx, rx, values = row[0].lower(), row[1].lower(), row[2]
+            if any(_moved(at.get(a), positions.get(a)) for a in (tx, rx)):
+                continue
+            values = [float(v) for v in values if _finite(v) and v >= INVALID_RANGE_M][-self._maxlen:]
+            if values:
+                self._samples[(tx, rx)] = deque(values, maxlen=self._maxlen)
+                n += 1
+        self._vectors = None
+        return n
+
+
+def _moved(then, now):
+    """True when a receiver's saved ``[floor, x, y]`` no longer matches the layout."""
+    if then is None and now is None:
+        return False
+    if not (isinstance(then, list) and isinstance(now, list) and len(then) == 3 and len(now) == 3):
+        return True
+    return then[0] != now[0] or any(not _finite(a) or abs(a - b) > 1e-6 for a, b in zip(then[1:], now[1:]))
+
+
+def receiver_positions(layout):
+    """``{address: [floor, x, y]}`` for every placed receiver with a scanner address."""
+    out = {}
+    for floor in (layout or {}).get("floor", []) or []:
+        for receiver in floor.get("receivers", []) or []:
+            address = receiver.get("address")
+            cords = receiver.get("cords") or {}
+            if isinstance(address, str) and address and _finite(cords.get("x")) and _finite(cords.get("y")):
+                out[address.lower()] = [floor.get("name"), float(cords["x"]), float(cords["y"])]
+    return out
+
 
 def trust(ratio):
     """How much a match with this thing/reference range ratio should weigh: 1 at a ratio of 1,

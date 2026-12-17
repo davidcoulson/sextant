@@ -348,3 +348,67 @@ def test_the_receiver_references_are_built_once_and_follow_the_layout_and_the_ve
     for _ in range(fp.REF_SAMPLES):
         db.ingest(r)
     assert fp.build_references(other, db.vectors())[name][0]["vector"][ADDR["b"]] == 8.0   # the new ranging is seen
+
+
+def test_references_survive_a_restart_but_not_a_moved_proxy():
+    layout = _layout_with_addresses()
+    db = fp.ReferenceDB(samples=3)
+    db.ingest(_ranging())
+    db.ingest(_ranging(noise=0.1))
+    snap = db.snapshot(fp.receiver_positions(layout), 1000.0)
+    import json
+    snap = json.loads(json.dumps(snap))                          # what the Store writes and reads back
+
+    fresh = fp.ReferenceDB(samples=3)
+    assert fresh.restore(snap, fp.receiver_positions(layout)) == 12
+    assert {tx: {rx: round(d, 3) for rx, d in v.items()} for tx, v in db.vectors().items()} == fresh.vectors()   # saved to the mm
+
+    moved = copy.deepcopy(layout)
+    moved["floor"][0]["receivers"][0]["cords"]["x"] += 50         # proxy a moved
+    fresh = fp.ReferenceDB(samples=3)
+    assert fresh.restore(snap, fp.receiver_positions(moved)) == 6   # every pair with a in it dropped
+    assert ADDR["a"] not in fresh.vectors() and all(ADDR["a"] not in v for v in fresh.vectors().values())
+
+    live = fp.ReferenceDB(samples=3)
+    live.ingest(_ranging())
+    before = copy.deepcopy(live.vectors())
+    assert live.restore(snap, fp.receiver_positions(layout)) == 0   # never over this run's samples
+    assert live.vectors() == before
+    junk = {"pairs": [["x", "y"], [1, 2, [3]], [ADDR["a"], ADDR["b"], ["nan", -1, None]]], "at": {}}
+    assert fp.ReferenceDB().restore(junk, {}) == 0
+    assert fp.ReferenceDB().restore(None, {}) == 0
+
+
+def test_restart_restores_saved_references_and_never_saves_over_them_first(monkeypatch):
+    layout = _layout_with_addresses()
+    src = fp.ReferenceDB(samples=3)
+    src.ingest(_ranging())
+    saved_snap = src.snapshot(fp.receiver_positions(layout), 1000.0)
+    db = fp.ReferenceDB()
+    writes = []
+
+    async def fake_save(_hass, data):
+        writes.append(data)
+
+    class _Hass:
+        def async_create_task(self, coro):
+            coro.close()
+            writes.append("task")
+            return None
+
+    monkeypatch.setattr(sextant, "_fingerprint_db", db)
+    monkeypatch.setattr(sextant, "save_fp_refs", fake_save)
+    monkeypatch.setattr(sextant._persist_fp_refs, "last", 0.0, raising=False)
+    sextant._set_pending_fp_refs(saved_snap)
+    db.ingest({"stamp": 5.0, "scanners": {ADDR["a"]: {ADDR["b"]: {"distance_raw": 3.0, "age": 1.0}}}})
+    sextant._persist_fp_refs(_Hass(), layout, 9999.0, force=True)
+    assert writes == []                                          # pending restore: the saved set is not overwritten
+    sextant._restore_fp_refs(layout)
+    assert db.pairs() == 1                                       # this run already had samples: kept, not replaced
+    sextant._set_pending_fp_refs(saved_snap)
+    monkeypatch.setattr(sextant, "_fingerprint_db", fp.ReferenceDB())
+    sextant._restore_fp_refs(layout)
+    assert sextant._fingerprint_db.pairs() == 12 and sextant._pending_fp_refs is None
+    sextant._fingerprint_db.stamp = 7.0
+    sextant._persist_fp_refs(_Hass(), layout, 9999.0, force=True)
+    assert writes == ["task"]

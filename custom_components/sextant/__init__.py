@@ -78,6 +78,7 @@ from .storage import (
     get_layout_for_edit,
     get_layout_version,
     load_fp_gains,
+    load_fp_refs,
     load_habits,
     load_wifi_heat,
     load_layout,
@@ -85,6 +86,7 @@ from .storage import (
     load_truth,
     save_truth,
     save_fp_gains,
+    save_fp_refs,
     save_habits,
     save_wifi_heat,
     save_runtime,
@@ -1406,7 +1408,13 @@ FINGERPRINT_REFRESH_SECS = 20.0
 # The learned gains are written out this often (when they moved), so a restart starts warm
 # instead of walking the shared gain back from 1.0 and every thing's from scratch.
 FP_GAIN_PERSIST_SECS = 300.0
+# The reference samples are written out this often (when new ones came in). The proxies
+# forward each other's beacons only while Sextant calibrates, so without this a restart
+# would leave the fingerprint with almost no references until the next calibration run.
+FP_REF_PERSIST_SECS = 3600.0
 _fingerprint_db = fingerprint.ReferenceDB()
+# What load_fp_refs returned at setup, restored on the first refresh (it needs the layout).
+_pending_fp_refs = None
 # The last cycles' solver inputs per thing, for truth marks (truth.py).
 _truth_buffer = truth_mod.Buffer()
 
@@ -1835,6 +1843,39 @@ def _restore_fp_gains(saved):
     _persist_fp_gains.saved = _fp_gain_snapshot()
 
 
+def _set_pending_fp_refs(saved):
+    global _pending_fp_refs
+    _pending_fp_refs = saved or None
+
+
+def _restore_fp_refs(layout):
+    """Seed the reference DB from the samples saved before a restart, once."""
+    global _pending_fp_refs
+    if _pending_fp_refs is None:
+        return
+    saved, _pending_fp_refs = _pending_fp_refs, None
+    n = _fingerprint_db.restore(saved, fingerprint.receiver_positions(layout))
+    if n:
+        _LOGGER.info("Fingerprint references: %d proxy pairs restored from before the restart", n)
+
+
+def _persist_fp_refs(hass, layout, now_ts, force=False):
+    """Every FP_REF_PERSIST_SECS (or when forced), save the reference samples if new ones came in."""
+    if not force and now_ts - getattr(_persist_fp_refs, "last", 0.0) < FP_REF_PERSIST_SECS:
+        return None
+    _persist_fp_refs.last = now_ts
+    # Before the saved set is restored, the DB holds only what this run heard: never write that over it.
+    if _pending_fp_refs is not None or not _fingerprint_db.pairs() or _fingerprint_db.stamp == getattr(_persist_fp_refs, "saved_stamp", None):
+        return None
+    _persist_fp_refs.saved_stamp = _fingerprint_db.stamp
+    snap = _fingerprint_db.snapshot(fingerprint.receiver_positions(layout), now_ts)
+    try:
+        return hass.async_create_task(save_fp_refs(hass, snap))
+    except Exception as e:  # noqa: BLE001
+        _LOGGER.debug("Fingerprint references not saved: %s", e)
+        return None
+
+
 def _refresh_fingerprint_references(hass, layout, now_ts):
     """Sample Bermuda's scanner ranging into the reference DB when due."""
     if not _fingerprint_wanted(layout):
@@ -1843,6 +1884,8 @@ def _refresh_fingerprint_references(hass, layout, now_ts):
         return
     _refresh_fingerprint_references.last = now_ts
     _persist_fp_gains(hass, now_ts)
+    _restore_fp_refs(layout)
+    _persist_fp_refs(hass, layout, now_ts)
     ranging = bermuda_source.async_get_scanner_ranging(hass, max_age=fingerprint.REF_MAX_AGE_SECS)
     if ranging is None:
         if not getattr(_refresh_fingerprint_references, "warned", False):
@@ -6419,6 +6462,11 @@ async def _save_runtime(hass, final=False):
     next to the rest and changes slowly."""
     global _wifi_heat_saved_at
     now = time.time()
+    if final and (task := _persist_fp_refs(hass, get_layout(hass), now, force=True)) is not None:
+        try:
+            await task
+        except Exception as e:  # noqa: BLE001
+            _LOGGER.warning("Could not save the fingerprint references: %s", e)
     if final or now - _wifi_heat_saved_at >= WIFI_HEAT_SAVE_EVERY_S:
         try:
             await save_habits(hass, _habits)
@@ -11198,6 +11246,7 @@ async def async_setup_entry(hass, entry):
         store = await load_truth(hass)
         _set_truth_marks(store.get("marks", []))
         _restore_fp_gains(await load_fp_gains(hass))
+        _set_pending_fp_refs(await load_fp_refs(hass))
     except Exception as e:  # noqa: BLE001
         _LOGGER.warning("Truth marks or learned gains not loaded: %s", e)
     global _wifi_heat
