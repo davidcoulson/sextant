@@ -65,9 +65,12 @@ def test_fit_point_results_are_pinned_to_the_bit():
         bounds = ([0.0, 0.0], [1200.0, 800.0]) if case % 2 else ([-math.inf] * 2, [math.inf] * 2)
         starts = [(sum(px) / n, sum(py) / n), (px[0], py[0]), (tx + 40.0, ty - 40.0)][: 1 + case % 3]
         xtol = 1e-5 if case % 4 else 1e-8
-        r = solver_numpy.fit_point(px, py, pr, sw, starts[0], bounds, 60.0, extra_starts=starts[1:], xtol=xtol)
+        budget = (200, 200, 200, 0, 1, 2, 5)[case % 7]        # a few run out of iterations
+        r = solver_numpy.fit_point(
+            px, py, pr, sw, starts[0], bounds, 60.0, extra_starts=starts[1:], max_iter=budget, xtol=xtol
+        )
         out.append(f"{r.x[0].hex()} {r.x[1].hex()} {float(r.cost).hex()} {r.success} {r.nfev}")
     assert hashlib.sha1("\n".join(out).encode()).hexdigest() == PINNED_FITS
 
 
-PINNED_FITS = "54fccd29b4904da6a901b0d7f60dfd8aad12ed26"
+PINNED_FITS = "81b9dd76dc6886c979ae87ee4417c0e6e39ae9fc"

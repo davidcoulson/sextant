@@ -2098,7 +2098,7 @@ def _median_distance(reading, window_secs, min_samples):
             newest = stamp
         if age + (newest - stamp) <= window_secs:
             samples.append(rssi)
-        elif columns:
+        elif columns and age + (newest - stamp) > window_secs:   # really outside, not a NaN stamp
             break
     if len(samples) < max(1, int(min_samples)):
         return None
@@ -11738,12 +11738,14 @@ def _solver_weight(pt, scale) -> float:
 
 
 def _clip_point(point, lo, hi):
-    """np.clip for one (x, y) in plain floats, NaN handling included: a NaN
-    coordinate stays NaN and a NaN bound makes its coordinate NaN."""
-    return [
-        min(max(float(v), low), high) if low == low and high == high else math.nan
-        for v, low, high in zip(point, lo, hi)
-    ]
+    """np.clip for one (x, y) in plain floats, to the letter: a NaN coordinate
+    or bound gives NaN, and a value equal to a bound gives the bound (which
+    decides the sign of a zero)."""
+    out = []
+    for v, low, high in zip(point, lo, hi):
+        v = float(v)
+        out.append(min(high, max(low, v)) if v == v and low == low and high == high else math.nan)
+    return out
 
 
 def trilaterate(known_points, bounds=None, min_weight_radius=1e-3, stable_hint=None):

@@ -4280,6 +4280,9 @@ def test_trilaterate_keeps_its_answers_on_degenerate_input():
         (base, {"stable_hint": (inf, 4.0)}, plain),
         (base, {"stable_hint": (inf, -inf), "bounds": (0.0, 0.0, 10.0, 10.0)}, ("0x1.01c43f63abb12p+2", "0x1.853e011d931cbp+1")),
         (base, {"stable_hint": [4, 4]}, ("0x1.01c42b25dab3bp+2", "0x1.853e27336c722p+1")),
+        # Clipped onto a bound, a start is the bound, its zero's sign included (a hint rounds to -0.0).
+        ([(1.0, 5.0, 1.0), (6.0, 5.0, 6.0), (11.0, 5.0, 11.0)], {"stable_hint": (-0.0, 5.0), "bounds": (0.0, 0.0, 12.0, 10.0)},
+         ("0x0.0p+0", "0x1.4000000000000p+2")),
         ([(3.0, 3.0, 2.0)] * 4, {}, ("0x1.8000000000000p+1", "0x1.8000000000000p+1")),
         ([(0, 0, 5), (10, 0, 6), (5, 8, 5.5), (2, 7, 4)], {"bounds": (0, 0, 10, 10)}, plain),
         (base[:2], {}, None),
@@ -4294,17 +4297,20 @@ def test_trilaterate_keeps_its_answers_on_degenerate_input():
 
 
 def _random_history(rng, n):
-    """Newest first with stamps that never rise, as Bermuda keeps it, and a few bad samples."""
+    """Newest first with stamps that never rise, as Bermuda keeps it, and a few bad
+    samples: an rssi that is no reading, a stamp that is no number."""
     stamp, hist = 1000.0, []
     for _ in range(n):
-        hist.append([rng.choice([-rng.uniform(40, 95)] * 8 + [127, 0, None, "x", float("nan")]), stamp])
+        rssi = rng.choice([-rng.uniform(40, 95)] * 8 + [127, 0, None, "x", float("nan")])
+        hist.append([rssi, rng.choice([stamp] * 30 + [None, "x", float("nan")])])
         stamp -= rng.choice([0.0, 0.25, 0.5, 1.0, 3.0, 12.0])
     return hist
 
 
-def test_history_columns_match_the_pair_list_on_any_history():
+def test_history_columns_match_the_pair_list_on_ordered_histories():
     """The column shortcuts (stop at the window, gaps without a Python loop) change
-    no answer. The pair list takes neither shortcut, so it is the yardstick."""
+    no answer on a history in Bermuda's order (newest first, stamps never rise). The
+    pair list takes neither shortcut, so it is the yardstick."""
     import random
 
     rng = random.Random(11)
@@ -4337,15 +4343,29 @@ def test_median_distance_stops_at_the_window_on_columns():
     assert len(read) == 16      # age 1 s: the 15 samples inside the window, and the first one outside it
 
 
+def test_median_distance_columns_read_past_a_stamp_that_is_no_number():
+    """Only a sample really outside the window ends the walk: a NaN stamp is skipped, as before."""
+    for bad in (float("nan"), None, "x"):
+        hist = [[-60, 100.0], [-61, bad], [-62, 99.0], [-63, 98.0]]
+        assert sextant._median_distance(_columns(hist), 15.0, 3) == sextant._median_distance(_reading(hist), 15.0, 3) is not None
+
+
 def test_stale_limit_columns_fall_back_on_odd_stamps():
-    base = [[-60, 100.0 - 2 * i] for i in range(8)]
+    # Uneven gaps over the floor (5 x 2..5 s), so leaving a stamp out moves the median gap.
+    base = [[-60, stamp] for stamp in (100.0, 98.0, 95.0, 91.0, 86.0, 84.0, 81.0, 77.0)]
+    assert sextant._stale_limit(_columns(base), 45.0, 5.0) == 15.0
+    answers = set()
     for bad in (None, "x", "97.0", float("nan"), float("inf"), True):
-        hist = [list(h) for h in base]
-        hist[3][1] = bad
-        assert sextant._stale_limit(_columns(hist), 45.0, 5.0) == sextant._stale_limit(_reading(hist), 45.0, 5.0)
+        for at in (0, 3, 7):
+            hist = [list(h) for h in base]
+            hist[at][1] = bad
+            want = sextant._stale_limit(_reading(hist), 45.0, 5.0)
+            assert sextant._stale_limit(_columns(hist), 45.0, 5.0) == want
+            answers.add(want)
+    assert len(answers) > 2     # the bad stamps did move the answer
     as_lists = _columns(base)
     as_lists["hist_rssi"], as_lists["hist_stamp"] = list(as_lists["hist_rssi"]), list(as_lists["hist_stamp"])
-    assert sextant._stale_limit(as_lists, 45.0, 5.0) == sextant._stale_limit(_reading(base), 45.0, 5.0) == 10.0
+    assert sextant._stale_limit(as_lists, 45.0, 5.0) == sextant._stale_limit(_reading(base), 45.0, 5.0) == 15.0
     for rssi_n, stamp_n in ((8, 5), (5, 8), (2, 8), (8, 2), (3, 3), (8, 0)):   # uneven columns: the shorter one counts
         uneven = _columns(base)
         uneven["hist_rssi"], uneven["hist_stamp"] = uneven["hist_rssi"][:rssi_n], uneven["hist_stamp"][:stamp_n]
