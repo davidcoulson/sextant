@@ -4221,6 +4221,173 @@ def test_history_pairs_tolerate_bad_samples_and_mixed_shapes():
     assert sextant._stale_limit(mixed, 45.0, 5.0) == 10.0
 
 
+def test_trilaterate_results_are_pinned_to_the_bit():
+    """trilaterate's set-up (weights, starts, the hint) feeds the fit the same
+    numbers whatever it is written in: 300 seeded solves, to the last bit. If a
+    change is meant to move the answers, measure it in a replay and re-pin."""
+    import hashlib
+    import random
+
+    rng = random.Random(9)
+    out = []
+    for case in range(300):
+        n = rng.randint(3, 18)
+        tx, ty = rng.uniform(0, 1200), rng.uniform(0, 800)
+        points = []
+        for _ in range(n):
+            x, y = rng.uniform(0, 1200), rng.uniform(0, 800)
+            r = math.hypot(x - tx, y - ty) * rng.lognormvariate(0, 0.3) * (3 if rng.random() < 0.15 else 1)
+            if rng.random() < 0.05:
+                r = 0.0                                     # a slant used up by the mount height
+            point = (x, y, r, rng.choice([0.2, 0.6, 1.0]), r + rng.uniform(0, 80))
+            points.append(point[: 3 + case % 3])            # (x, y, r), with a weight, with a weight radius
+        bounds = (0.0, 0.0, 1200.0, 800.0) if case % 2 else None
+        hint = [None, (tx + 15.0, ty - 15.0), (5000.0, -5000.0)][case % 5 % 3]
+        fix = sextant.trilaterate(points, bounds=bounds, min_weight_radius=30.0 if case % 4 else 1e-3, stable_hint=hint)
+        out.append("None" if fix is None else f"{float(fix[0]).hex()} {float(fix[1]).hex()}")
+    assert hashlib.sha1("\n".join(out).encode()).hexdigest() == PINNED_SOLVES
+
+
+PINNED_SOLVES = "4f6cb520778be80df4ca07e4ee216d55fa5fa7f7"
+
+
+def test_trilaterate_keeps_its_answers_on_degenerate_input():
+    """Input no caller should send still gets the answer numpy's set-up gave it:
+    a division by zero, a negative root, NaN and infinity anywhere."""
+    nan, inf = math.nan, math.inf
+    base = [(0.0, 0.0, 5.0), (10.0, 0.0, 6.0), (5.0, 8.0, 5.5), (2.0, 7.0, 4.0)]
+
+    def swap(i, point):
+        return base[:i] + [point] + base[i + 1:]
+
+    plain = ("0x1.01c432f6f3c0bp+2", "0x1.853e184939be6p+1")
+    cases = [
+        (base, {}, plain),
+        (swap(0, (0.0, 0.0, 0.0)), {"min_weight_radius": 0.0}, None),                # x / 0
+        (swap(0, (0.0, 0.0, 5.0, 1.0, 0.0)), {"min_weight_radius": 0.0}, None),
+        (swap(0, (0.0, 0.0, 5.0, 0.0, 0.0)), {"min_weight_radius": 0.0}, None),      # 0 / 0
+        (swap(1, (10.0, 0.0, 6.0, -1.0)), {}, None),                                 # root of a negative weight
+        (swap(1, (10.0, 0.0, 6.0, nan)), {}, None),
+        (swap(2, (nan, 8.0, 5.5)), {}, None),
+        (swap(2, (5.0, 8.0, nan)), {}, None),
+        (swap(2, (5.0, 8.0, 5.5, 1.0, nan)), {}, None),
+        (swap(2, (inf, 8.0, 5.5)), {}, None),
+        (swap(2, (5.0, 8.0, inf)), {}, None),
+        (base, {"min_weight_radius": nan}, None),
+        (base, {"bounds": (nan, 0.0, 10.0, 10.0)}, None),
+        (base, {"bounds": (0.0, 0.0, nan, 10.0), "stable_hint": (4.0, 4.0)}, None),
+        (base, {"stable_hint": (nan, 4.0)}, plain),                                  # falls back to the usual starts
+        (base, {"stable_hint": (inf, 4.0)}, plain),
+        (base, {"stable_hint": (inf, -inf), "bounds": (0.0, 0.0, 10.0, 10.0)}, ("0x1.01c43f63abb12p+2", "0x1.853e011d931cbp+1")),
+        (base, {"stable_hint": [4, 4]}, ("0x1.01c42b25dab3bp+2", "0x1.853e27336c722p+1")),
+        # Clipped onto a bound, a start is the bound, its zero's sign included (a hint rounds to -0.0).
+        ([(1.0, 5.0, 1.0), (6.0, 5.0, 6.0), (11.0, 5.0, 11.0)], {"stable_hint": (-0.0, 5.0), "bounds": (0.0, 0.0, 12.0, 10.0)},
+         ("0x0.0p+0", "0x1.4000000000000p+2")),
+        ([(3.0, 3.0, 2.0)] * 4, {}, ("0x1.8000000000000p+1", "0x1.8000000000000p+1")),
+        ([(0, 0, 5), (10, 0, 6), (5, 8, 5.5), (2, 7, 4)], {"bounds": (0, 0, 10, 10)}, plain),
+        (base[:2], {}, None),
+    ]
+    import warnings
+
+    for points, kwargs, want in cases:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fix = sextant.trilaterate(points, **kwargs)
+        assert (None if fix is None else tuple(float(v).hex() for v in fix)) == want, (points, kwargs)
+
+
+def _random_history(rng, n):
+    """Newest first with stamps that never rise, as Bermuda keeps it, and a few bad
+    samples: an rssi that is no reading, a stamp that is no number."""
+    stamp, hist = 1000.0, []
+    for _ in range(n):
+        rssi = rng.choice([-rng.uniform(40, 95)] * 8 + [127, 0, None, "x", float("nan")])
+        hist.append([rssi, rng.choice([stamp] * 30 + [None, "x", float("nan")])])
+        stamp -= rng.choice([0.0, 0.25, 0.5, 1.0, 3.0, 12.0])
+    return hist
+
+
+def test_history_columns_match_the_pair_list_on_ordered_histories():
+    """The column shortcuts (stop at the window, gaps without a Python loop) change
+    no answer on a history in Bermuda's order (newest first, stamps never rise). The
+    pair list takes neither shortcut, so it is the yardstick."""
+    import random
+
+    rng = random.Random(11)
+    for n in (0, 1, 2, 3, 4, 16, 96) * 30:
+        hist = _random_history(rng, n)
+        age = rng.choice([0.0, 0.3, 4.0, 14.9, 20.0])
+        cols, pairs = _columns(hist, age=age), _reading(hist, age=age)
+        for window in (0.0, 1.0, 15.0, 60.0):
+            for least in (1, 3):
+                assert sextant._median_distance(cols, window, least) == sextant._median_distance(pairs, window, least)
+        for max_age, factor in ((45.0, 5.0), (45.0, 0.5), (8.0, 5.0), (0, 5.0), (45.0, 0)):
+            assert sextant._stale_limit(cols, max_age, factor) == sextant._stale_limit(pairs, max_age, factor)
+
+
+def test_median_distance_stops_at_the_window_on_columns():
+    """Bermuda keeps 96 samples a pair and a 15 s window holds a handful: the
+    rest are not read."""
+    read = []
+
+    class Counted(tuple):
+        def __iter__(self):
+            for value in tuple.__iter__(self):
+                read.append(value)
+                yield value
+
+    hist = [[-60 - i % 5, 100.0 - i] for i in range(96)]
+    cols = _columns(hist)
+    cols["hist_stamp"] = Counted(cols["hist_stamp"])
+    assert sextant._median_distance(cols, 15.0, 3) == sextant._median_distance(_reading(hist), 15.0, 3)
+    assert len(read) == 16      # age 1 s: the 15 samples inside the window, and the first one outside it
+
+
+def test_median_distance_columns_read_past_a_stamp_that_is_no_number():
+    """Only a sample really outside the window ends the walk: a NaN stamp is skipped, as before."""
+    for bad in (float("nan"), None, "x"):
+        hist = [[-60, 100.0], [-61, bad], [-62, 99.0], [-63, 98.0]]
+        assert sextant._median_distance(_columns(hist), 15.0, 3) == sextant._median_distance(_reading(hist), 15.0, 3) is not None
+
+
+def test_stale_limit_columns_fall_back_on_odd_stamps():
+    # Uneven gaps over the floor (5 x 2..5 s), so leaving a stamp out moves the median gap.
+    base = [[-60, stamp] for stamp in (100.0, 98.0, 95.0, 91.0, 86.0, 84.0, 81.0, 77.0)]
+    assert sextant._stale_limit(_columns(base), 45.0, 5.0) == 15.0
+    answers = set()
+    for bad in (None, "x", "97.0", float("nan"), float("inf"), True):
+        for at in (0, 3, 7):
+            hist = [list(h) for h in base]
+            hist[at][1] = bad
+            want = sextant._stale_limit(_reading(hist), 45.0, 5.0)
+            assert sextant._stale_limit(_columns(hist), 45.0, 5.0) == want
+            answers.add(want)
+    assert len(answers) > 2     # the bad stamps did move the answer
+    as_lists = _columns(base)
+    as_lists["hist_rssi"], as_lists["hist_stamp"] = list(as_lists["hist_rssi"]), list(as_lists["hist_stamp"])
+    assert sextant._stale_limit(as_lists, 45.0, 5.0) == sextant._stale_limit(_reading(base), 45.0, 5.0) == 15.0
+    for rssi_n, stamp_n in ((8, 5), (5, 8), (2, 8), (8, 2), (3, 3), (8, 0)):   # uneven columns: the shorter one counts
+        uneven = _columns(base)
+        uneven["hist_rssi"], uneven["hist_stamp"] = uneven["hist_rssi"][:rssi_n], uneven["hist_stamp"][:stamp_n]
+        want = sextant._stale_limit(_reading(base[: min(rssi_n, stamp_n)]), 45.0, 5.0)
+        assert sextant._stale_limit(uneven, 45.0, 5.0) == want
+    assert sextant._stale_limit(_columns([[-60, 100 - 3 * i] for i in range(6)]), 45.0, 5.0) == 15.0   # whole-number stamps
+
+
+def test_stale_limit_is_never_under_the_floor():
+    """update_receiver_radii does not ask for the limit of a reading younger than
+    min(max age, floor), because no limit is lower than that."""
+    import random
+
+    rng = random.Random(5)
+    for n in (0, 1, 2, 3, 5, 16, 96) * 20:
+        hist = _random_history(rng, n)
+        for max_age in (3.0, 10.0, 45.0):
+            for factor in (0.1, 1.0, 5.0, 50.0):
+                for reading in (_columns(hist), _reading(hist), None):
+                    assert sextant._stale_limit(reading, max_age, factor) >= min(max_age, sextant.STALE_FLOOR_SECS)
+
+
 def test_median_distance_matches_numpys_median_and_spread():
     """The plain-Python median and MAD give numpy's answers to the last bit."""
     import random

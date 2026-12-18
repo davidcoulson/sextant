@@ -133,6 +133,40 @@ def test_stale_rule_runs_with_the_default_estimator(monkeypatch):
     assert "distance" not in radii({}, fresh=2)                      # ... but never past reading_max_age
 
 
+def test_stale_rule_at_its_limits(monkeypatch):
+    """Just under, at and just over each limit: the 10 s floor, a slower proxy's
+    own limit, and a max age below the floor. A reading at or under the lowest
+    possible limit is kept without its gaps being worked out."""
+    import types
+    age = [0.0]
+    history = [[-60, 100.0]]
+
+    def by_address(h, include_history=False):
+        return {("e", f"aa:bb:cc:01:02:0{i}"): dict({"distance": 3.0, "age": age[0] if i == 0 else 1.0},
+                                                    **({"hist_rssi": tuple(r for r, _ in history),
+                                                        "hist_stamp": tuple(t for _, t in history)} if include_history else {}))
+                for i in range(4)}
+
+    hass = make_hass()
+    hass.states = types.SimpleNamespace(get=lambda eid: None)
+    monkeypatch.setattr(bermuda_source, "async_get_readings", lambda h, include_history=False: {})
+    monkeypatch.setattr(bermuda_source, "async_get_readings_by_address", by_address)
+
+    def kept(at, gap, max_age=45.0, **tuning):
+        age[0] = at
+        history[:] = [[-60, 100.0 - gap * i] for i in range(8)]
+        data = {"tuning": tuning, "reading_max_age": max_age, "floor": [{"name": "F", "scale": 100.0, "receivers": [
+            {"entity_id": f"p{i}", "address": f"aa:bb:cc:01:02:0{i}", "cords": {"x": i, "y": 0}} for i in range(4)]}]}
+        run(sextant.update_receiver_radii(hass, {"entity": "e", "data": data}))
+        return "distance" in data["floor"][0]["receivers"][0]
+
+    assert [kept(at, 1.0) for at in (9.9, 10.0, 10.1)] == [True, True, False]                 # 5 x 1 s, floored to 10 s
+    assert [kept(at, 3.0) for at in (10.1, 14.9, 15.0, 15.1)] == [True, True, True, False]    # 5 x 3 s
+    assert [kept(at, 1.0, max_age=8.0) for at in (7.9, 8.0, 8.1)] == [True, True, False]
+    assert [kept(at, 1.0, stale_interval_factor=0) for at in (10.1, 44.9, 45.1)] == [True, True, False]
+
+
+
 def test_diagnostics_do_not_flag_a_placement_identified_by_address(monkeypatch):
     import json
     hass = make_hass()

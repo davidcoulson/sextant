@@ -36,6 +36,7 @@ import logging
 import asyncio
 from datetime import datetime, timedelta, timezone
 import math
+import operator
 import os
 import json
 import re
@@ -2083,6 +2084,9 @@ def _median_distance(reading, window_secs, min_samples):
     age = reading.get("age") or 0.0
     newest = None
     samples = []
+    # Bermuda's columns are newest first and its stamps never rise, so the first
+    # sample outside the window ends it: a pair keeps 96 and the window holds a few.
+    columns = bool(reading.get("hist_rssi"))
     for rssi, stamp in _history_pairs(reading):
         try:
             rssi, stamp = float(rssi), float(stamp)
@@ -2094,6 +2098,8 @@ def _median_distance(reading, window_secs, min_samples):
             newest = stamp
         if age + (newest - stamp) <= window_secs:
             samples.append(rssi)
+        elif columns and age + (newest - stamp) > window_secs:   # really outside, not a NaN stamp
+            break
     if len(samples) < max(1, int(min_samples)):
         return None
     # Plain Python: ~20 samples per reading, every reading of every thing each
@@ -2128,6 +2134,23 @@ def _stale_limit(reading, max_age, factor):
     factor 0, it is ``max_age``."""
     if not max_age or not factor or not isinstance(reading, dict):
         return max_age
+    rssi = reading.get("hist_rssi")
+    stamps = reading.get("hist_stamp") if rssi else None
+    if type(stamps) is tuple:
+        # Bermuda's columns: the gaps and their sort without a Python loop. A stamp
+        # that is not a finite number sends it to the sample-by-sample walk below.
+        stamps = stamps[:len(rssi)]
+        if len(stamps) < 3:
+            return max_age
+        try:
+            gaps = sorted(map(abs, map(operator.sub, stamps, stamps[1:])))
+            usable = math.isfinite(sum(gaps))
+        except TypeError:
+            usable = False
+        if usable:
+            mid = len(gaps) // 2
+            gap = gaps[mid] if len(gaps) % 2 else (gaps[mid - 1] + gaps[mid]) / 2
+            return min(float(max_age), max(STALE_FLOOR_SECS, factor * gap))
     stamps = []
     for _rssi, stamp in _history_pairs(reading):
         try:
@@ -3452,6 +3475,7 @@ async def update_receiver_radii(hass, eids, gap_rule=True):
     median_window = _median_window(eids["data"], eids["entity"])
     median_min = _tuning(eids["data"], "median_min_samples")
     stale_factor = _tuning(eids["data"], "stale_interval_factor") if gap_rule else 0
+    stale_below = min(max_age, STALE_FLOOR_SECS) if max_age and stale_factor else 0
     # The stale rule needs the stamps whichever estimator is in use: without
     # them every reading lived the full reading_max_age, and a proxy that had
     # stopped hearing a thing held the fix at the old spot for that long.
@@ -3543,7 +3567,9 @@ async def update_receiver_radii(hass, eids, gap_rule=True):
             # fix to a receiver that can no longer see the device. Removing
             # "distance" takes this receiver out of the cycle's candidate
             # solve (see extract_candidate_floors).
-            limit = _stale_limit(reading, max_age, stale_factor)
+            # No limit is under min(max_age, STALE_FLOOR_SECS), so a reading younger
+            # than that is not stale and its gaps need no working out.
+            limit = max_age if age is not None and age <= stale_below else _stale_limit(reading, max_age, stale_factor)
             if limit and age is not None and age > limit:
                 gap_dropped += age <= max_age and _solves(receiver)
                 receiver.pop("distance", None)
@@ -11711,6 +11737,17 @@ def _solver_weight(pt, scale) -> float:
     return round(w * (scale or 1.0) ** 2, 4)
 
 
+def _clip_point(point, lo, hi):
+    """np.clip for one (x, y) in plain floats, to the letter: a NaN coordinate
+    or bound gives NaN, and a value equal to a bound gives the bound (which
+    decides the sign of a zero)."""
+    out = []
+    for v, low, high in zip(point, lo, hi):
+        v = float(v)
+        out.append(min(high, max(low, v)) if v == v and low == low and high == high else math.nan)
+    return out
+
+
 def trilaterate(known_points, bounds=None, min_weight_radius=1e-3, stable_hint=None):
     """Weighted least-squares position fit.
 
@@ -11747,28 +11784,32 @@ def trilaterate(known_points, bounds=None, min_weight_radius=1e-3, stable_hint=N
         _LOGGER.error("At least three known points are required for trilateration.")
         return None
 
-    # The per-point arrays are built ONCE here, not rebuilt inside the
-    # objective: least_squares calls the objective (and the Jacobian) many
-    # times per solve, and at this problem size the Python loop that used to
-    # live in there cost far more than the arithmetic it performed.
-    px = np.fromiter((p[0] for p in known_points), dtype=float, count=num_points)
-    py = np.fromiter((p[1] for p in known_points), dtype=float, count=num_points)
-    pr = np.fromiter((p[2] for p in known_points), dtype=float, count=num_points)
-    rel = np.fromiter((p[3] if len(p) > 3 else 1.0 for p in known_points),
-                      dtype=float, count=num_points)
+    # The per-point lists are built ONCE here, not rebuilt inside the
+    # objective. Plain floats, not arrays: with a dozen points every numpy call
+    # in this set-up cost more than its arithmetic, a quarter of a solve in all.
+    px = [float(p[0]) for p in known_points]
+    py = [float(p[1]) for p in known_points]
+    pr = [float(p[2]) for p in known_points]
     # Weight radius: the MEASURED slant when supplied (5th element), else the
     # fit radius. Height correction can legitimately collapse the projected
     # radius to the minimum while the measured slant is ~dz (metres) —
     # weighting by the projection handed such a receiver ~100x influence and
     # the fit snapped onto it (1.7.0 regression).
-    wrad = np.fromiter((p[4] if len(p) > 4 else p[2] for p in known_points),
-                       dtype=float, count=num_points)
     # reliability x geometric (1/r^2) weight, pre-rooted: the residual is
     # sqrt(w) * (distance - r), so sqrt() belongs here rather than per call.
-    sqrt_w = np.sqrt(rel / np.maximum(wrad, min_weight_radius) ** 2)
+    sqrt_w = []
+    for p in known_points:
+        rel = float(p[3]) if len(p) > 3 else 1.0
+        wrad = float(p[4]) if len(p) > 4 else float(p[2])
+        if not wrad >= min_weight_radius:       # the larger of the two; a NaN on either side stays NaN
+            wrad = min_weight_radius if wrad == wrad else wrad
+        try:
+            sqrt_w.append(math.sqrt(rel / (wrad * wrad)))
+        except (ZeroDivisionError, ValueError):  # numpy's answers: x/0 is infinite, 0/0 and a negative root are NaN
+            with np.errstate(all="ignore"):
+                sqrt_w.append(float(np.sqrt(np.float64(rel) / np.float64(wrad) ** 2)))
 
-    # Plain lists for the fit: at a dozen receivers floats beat arrays.
-    fit_args = (px.tolist(), py.tolist(), pr.tolist(), sqrt_w.tolist())
+    fit_args = (px, py, pr, sqrt_w)
 
     # MULTI-START. The soft_l1 objective is multi-modal once gross outliers are
     # present, and a single descent from the centroid can settle in a basin
@@ -11799,7 +11840,7 @@ def trilaterate(known_points, bounds=None, min_weight_radius=1e-3, stable_hint=N
     # calibration solver still does, until it is reworked.
     result = None
     if stable_hint is not None:
-        hint = np.clip(np.asarray(stable_hint, dtype=float), lo, hi)
+        hint = _clip_point(stable_hint, lo, hi)
         r = fit_point(*fit_args, hint, (lo, hi), SOLVER_ROBUST_F_SCALE, xtol=SOLVER_XTOL)
         if r.success:
             result = r
@@ -11810,19 +11851,21 @@ def trilaterate(known_points, bounds=None, min_weight_radius=1e-3, stable_hint=N
 
     i_near = int(np.argmin(pr))
     wcen = 1.0 / np.maximum(pr, 1e-9) ** 2
+    # numpy for the means and sums: its summing order is part of the answer.
+    apx, apy = np.array(px), np.array(py)
     starts = [
-        np.array([float(px.mean()), float(py.mean())]),
-        np.array([float(px[i_near]), float(py[i_near])]),
-        np.array([float((px * wcen).sum() / wcen.sum()),
-                  float((py * wcen).sum() / wcen.sum())]),
+        (float(apx.mean()), float(apy.mean())),
+        (px[i_near], py[i_near]),
+        (float((apx * wcen).sum() / wcen.sum()),
+         float((apy * wcen).sum() / wcen.sum())),
     ]
-    starts = [np.clip(s, lo, hi) for s in starts]
+    starts = [_clip_point(s, lo, hi) for s in starts]
 
     # Skip a start that is effectively one already tried: with few receivers
     # the three candidates often coincide, and a duplicate solve buys nothing.
     unique_starts = []
     for s in starts:
-        if not any(np.allclose(s, u, rtol=0, atol=1e-6) for u in unique_starts):
+        if not any(all(a == b or abs(a - b) <= 1e-6 for a, b in zip(s, u)) for u in unique_starts):
             unique_starts.append(s)
 
     # One call solves every start and keeps the lowest robust cost (the cost
