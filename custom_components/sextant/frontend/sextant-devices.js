@@ -289,12 +289,12 @@ class SextantDevices extends LitElement {
   async _uploadIcon(entity, file) {
     if (!file) return null;
     const form = new FormData();
-    form.append("icon", file, file.name || `${entity}-icon.png`);
+    form.append("icon", file, `${entity}-icon.png`);  // named at upload: a new thing has no slug when its photo is cropped
     try {
       const resp = await this.hass.fetchWithAuth("/api/sextant/upload_thing_icon", { method: "POST", body: form });
       if (!resp.ok) throw new Error(await resp.text());
       const body = await resp.json().catch(() => ({}));
-      return body.icon_url || body.value || body.path || `/local/sextant_icons/${file.name}`;
+      return body.icon_url || body.value || body.path || `/local/sextant_icons/${entity}-icon.png`;
     } catch (e) {
       toast(this, `icon upload failed: ${e.message || e}`, 6000);
       return null;
@@ -521,7 +521,7 @@ class SextantDevices extends LitElement {
           <span class="small muted">Their things are grouped on Live, and the one they carry tells Sextant where they are.</span>
         </div>
         <div class="row colour">
-          <span class="avatar-preview" style="background: ${thingColor(w.slug, w.color || null)}" title="how this thing will look">${w.preview || w.icon ? html`<img src=${w.preview || w.icon} alt="">` : classIcon(w.thing_class) ? html`<ha-icon icon=${classIcon(w.thing_class)}></ha-icon>` : html`<span class="initials">${(w.name || w.placeholder || "?").slice(0, 2).toUpperCase()}</span>`}</span>
+          <span class="avatar-preview" style="background: ${w.slug || w.color ? thingColor(w.slug, w.color || null) : "var(--secondary-text-color, #888)"}" title="how this thing will look">${w.preview || w.icon ? html`<img src=${w.preview || w.icon} alt="">` : classIcon(w.thing_class) ? html`<ha-icon icon=${classIcon(w.thing_class)}></ha-icon>` : html`<span class="initials">${(w.name || w.placeholder || "?").slice(0, 2).toUpperCase()}</span>`}</span>
           <span class="small">Colour</span>
           ${PALETTE.map((c) => html`<button class="swatch ${w.color === c ? "on" : ""}" style="background: ${c}" title=${c} @click=${() => { w.color = c; this.requestUpdate(); }}></button>`)}
           <input type="color" title="Any colour" .value=${w.color || "#1e88e5"} @input=${(e) => { w.color = e.target.value; this.requestUpdate(); }}>
