@@ -1,5 +1,9 @@
 """fit_point is the plain-float twin of the array solver; they must agree."""
 
+import hashlib
+import math
+import random
+
 import numpy as np
 
 from sextant import solver_numpy
@@ -41,3 +45,29 @@ def test_fit_point_survives_nan_and_overflow():
     bad = solver_numpy.fit_point([0.0, 1.0, float("nan")], [0.0, 1.0, 2.0], [1.0] * 3, [1.0] * 3, (0.5, 0.5), ([0, 0], [5, 5]), 0.3)
     assert not bad.success
     solver_numpy.fit_point([0.0, 1e200, 3.0], [0.0, 1.0, 1e200], [1.0] * 3, [1e150] * 3, (0.5, 0.5), ([-1e300] * 2, [1e300] * 2), 0.3)
+
+
+def test_fit_point_results_are_pinned_to_the_bit():
+    """A faster fit_point must be the same arithmetic in the same order: 300
+    seeded fits, every position, cost and evaluation count, down to the last bit.
+    If a change is meant to move the answers, measure it in a replay and re-pin."""
+    rng = random.Random(3)
+    out = []
+    for case in range(300):
+        n = rng.randint(3, 20)
+        px = [rng.uniform(0, 1200) for _ in range(n)]
+        py = [rng.uniform(0, 800) for _ in range(n)]
+        tx, ty = rng.uniform(0, 1200), rng.uniform(0, 800)
+        pr = [math.hypot(x - tx, y - ty) * rng.lognormvariate(0, 0.3) * (3 if rng.random() < 0.15 else 1) for x, y in zip(px, py)]
+        if case % 7 == 0:
+            pr[0] = 0.0                                    # a thing at the proxy
+        sw = [math.sqrt(rng.choice([0.3, 1.0]) / max(r, 30.0) ** 2) for r in pr]
+        bounds = ([0.0, 0.0], [1200.0, 800.0]) if case % 2 else ([-math.inf] * 2, [math.inf] * 2)
+        starts = [(sum(px) / n, sum(py) / n), (px[0], py[0]), (tx + 40.0, ty - 40.0)][: 1 + case % 3]
+        xtol = 1e-5 if case % 4 else 1e-8
+        r = solver_numpy.fit_point(px, py, pr, sw, starts[0], bounds, 60.0, extra_starts=starts[1:], xtol=xtol)
+        out.append(f"{r.x[0].hex()} {r.x[1].hex()} {float(r.cost).hex()} {r.success} {r.nfev}")
+    assert hashlib.sha1("\n".join(out).encode()).hexdigest() == PINNED_FITS
+
+
+PINNED_FITS = "54fccd29b4904da6a901b0d7f60dfd8aad12ed26"
