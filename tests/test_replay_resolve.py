@@ -186,3 +186,18 @@ def test_settings_lines_survive_a_mid_hour_start_and_a_clear(tmp_path):
     log.add({"ent": "e", "floor": "F", "floor_cands": {"F": {}}}, hour + 1900)
     run(log.flush(24.0, now=hour + 1900, settings=lambda: settings))
     assert "settings" in next(election_log.iter_rows(str(tmp_path)))
+
+
+def test_a_still_collar_holds_the_floor_like_a_shut_door_and_replays(tmp_path, monkeypatch):
+    # The call site: a collar that holds (_collar_holds_floor) reaches _elect_floor as shut_in and the log.
+    asked = []
+    elect = sextant._elect_floor
+    monkeypatch.setattr(sextant, "_collar_holds_floor", lambda layout, ent, now: True)
+    monkeypatch.setattr(sextant, "_elect_floor", lambda *a, **kw: asked.append(kw["shut_in"]) or elect(*a, **kw))
+    _layout_, rows = _logged(tmp_path, monkeypatch)
+    things = [r for r in rows if r.get("ent")]
+    assert asked and all(asked)
+    assert all(r["rp"]["el"]["collar"] for r in things if r["rp"]["el"]["inc"] is not None)
+    assert things[-1]["floor"] == "U"   # the walk upstairs is a lead over the margin: it still wins after the dwell
+    for row, out in replay.resolve_rows(sextant, rows):
+        assert out["floor"] == row["floor"]
