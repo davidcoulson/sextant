@@ -336,7 +336,7 @@ def resolve(core, layout, row, tuning=None, refs=None):
     margin, switch_secs = core._floor_margin(lay, ent, max(0.0, now - (now if since is None else since)), el.get("door"))
     pick, _challenge = core._elect_floor(probs, el.get("inc"), solved, el.get("ch"), now=now, switch_secs=switch_secs,
                                          margin=margin, scores=scores, held=bool(el.get("held")),
-                                         shut_in=bool(el.get("door") or el.get("comp")), parked=bool(el.get("park")))
+                                         shut_in=bool(el.get("door") or el.get("comp") or el.get("collar")), parked=bool(el.get("park")))
     out.update(probs=probs, pick=pick, floor=el["xo"] if el.get("xo") in solved else pick)
     return out
 

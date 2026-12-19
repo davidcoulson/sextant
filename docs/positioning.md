@@ -77,6 +77,14 @@ grows with the incumbent's tenure, or by any amount without a break for four tim
 spots) and the hold timers are per second of wall clock, tuned at the 15 s
 cycle, so a faster refresh gives more fixes rather than jumpier ones.
 
+A pet whose motion collar has said still for `floor_collar_still_secs` (two
+minutes) keeps its floor against a lead under the margin, however long that
+lead lasts: a cat does not change floor without its collar moving. Meg on the
+Catwalk bed was put in the Foyer below twice in an hour by a lead of 0.03,
+his collar still throughout. A lead over the margin still wins after the
+dwell, and one shake lets the election run as before until the collar has
+been still that long again.
+
 A proxy mounted between storeys - a basement ceiling light a foot and a half
 under the floor above - hears the room overhead about as well as its own. Turn
 off *Use for floor choice* in its panel on the Edit page and it still helps

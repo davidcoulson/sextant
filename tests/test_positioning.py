@@ -4201,6 +4201,41 @@ def test_a_still_watch_keeps_the_floor_its_owners_phone_is_on(monkeypatch):
     assert not holds()
 
 
+def test_a_pet_whose_collar_says_still_keeps_its_floor(monkeypatch):
+    # Meg on the Gingerbread House bed (Catwalk, Second Floor), 2026-12-19 03:14: his collar said still
+    # throughout, and a Ground Floor lead of 0.03 held five minutes put him in the Foyer for 14 minutes.
+    monkeypatch.setattr(sextant, "_collar_run", {})
+    layout = {"tuning": {}}
+    holds = lambda now: sextant._collar_holds_floor(layout, "meg", now)  # noqa: E731
+    assert not holds(0.0)   # a collar never heard says nothing
+    for t in range(0, 124, 4):
+        sextant._collar_seen("meg", "still", float(t))
+    assert not holds(116.0)   # still, but not yet long enough: a walk down the stairs is followed first
+    assert holds(120.0)
+    sextant._collar_seen("meg", None, 124.0)   # a cycle with no frame changes nothing
+    assert holds(124.0)
+    sextant._collar_seen("meg", "shake", 128.0)   # it moved: the floor is elected as before
+    assert not holds(132.0)
+    for t in range(132, 256, 4):
+        sextant._collar_seen("meg", "still", float(t))
+    assert not holds(250.0)
+    assert holds(252.0)
+    assert not holds(252.0 + 61.0)   # a collar not heard for a minute says nothing
+    sextant._collar_seen("meg", "still", 400.0)   # heard again: the still run starts over
+    assert not holds(400.0)
+    sextant._collar_seen("meg", "still", 440.0)
+    sextant._collar_seen("meg", "still", 480.0)
+    sextant._collar_seen("meg", "still", 520.0)
+    assert holds(520.0)
+    layout["tuning"]["floor_collar_still_secs"] = 0.0
+    assert not holds(520.0)
+    # Held, a lead under the margin never wins, however long; one over it wins after the dwell.
+    assert sextant._elect_floor({"Ground": 0.53, "Second": 0.47}, "Second", {"Ground", "Second"}, {"floor": "Ground", "led": 0.0},
+                                now=900.0, margin=0.1, shut_in=True)[0] == "Second"
+    assert sextant._elect_floor({"Ground": 0.7, "Second": 0.3}, "Second", {"Ground", "Second"}, {"floor": "Ground", "led": 0.0, "since": 0.0},
+                                now=900.0, switch_secs=60.0, margin=0.1, shut_in=True)[0] == "Ground"
+
+
 def test_a_door_shut_just_before_a_floor_arrival_does_not_keep_the_thing_out(monkeypatch):
     monkeypatch.setitem(sextant._floor_arrived, "e", 1000.0)
     shut = {"Bed": 1000.0 - 242, "Long ago": 1000.0 - 400, "After": 1010.0, "Unseen": False}
