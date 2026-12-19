@@ -79,11 +79,12 @@ cycle, so a faster refresh gives more fixes rather than jumpier ones.
 
 A pet whose motion collar has said still for `floor_collar_still_secs` (two
 minutes) keeps its floor against a lead under the margin, however long that
-lead lasts: a cat does not change floor without its collar moving. Meg on the
+lead lasts: a cat seldom changes floor without its collar moving. Meg on the
 Catwalk bed was put in the Foyer below twice in an hour by a lead of 0.03,
 his collar still throughout. A lead over the margin still wins after the
 dwell, and one shake lets the election run as before until the collar has
-been still that long again.
+been still that long again. The cost: a pet put on the wrong floor while it
+moved is held there against a small lead too, until the collar moves again.
 
 A proxy mounted between storeys - a basement ceiling light a foot and a half
 under the floor above - hears the room overhead about as well as its own. Turn

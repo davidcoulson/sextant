@@ -4220,6 +4220,8 @@ def test_a_pet_whose_collar_says_still_keeps_its_floor(monkeypatch):
         sextant._collar_seen("meg", "still", float(t))
     assert not holds(250.0)
     assert holds(252.0)
+    sextant._collar_seen("meg", "still", 300.0, age=48.0)   # the cached frame of a packet 48 s old is not a new hearing
+    assert holds(312.0)
     assert not holds(252.0 + 61.0)   # a collar not heard for a minute says nothing
     sextant._collar_seen("meg", "still", 400.0)   # heard again: the still run starts over
     assert not holds(400.0)

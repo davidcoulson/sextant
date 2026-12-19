@@ -101,7 +101,7 @@ const TUNING_LABELS = {
   floor_switch_secs: ["Floor switch dwell (s)", "a challenger floor must lead this long"],
   floor_switch_margin: ["Floor switch margin", "the lead a challenger floor needs before that dwell starts; 0.10 holds a still thing between two near-tied floors"],
   floor_tenure_bonus: ["Tenure bonus", "extra margin an incumbent floor earns at full tenure"],
-  floor_collar_still_secs: ["Still collar keeps its floor (s)", "a pet whose collar has said still this long keeps its floor against a small lead from the proxies of another floor; a clear lead still wins after the dwell; 0 = off"],
+  floor_collar_still_secs: ["Still collar keeps its floor (s)", "a pet whose collar has said still this long keeps its floor against a small lead from the proxies of another floor; a clear lead still wins after the dwell; a collar unheard for a minute does not hold; 0 = off"],
   floor_companion_secs: ["Still beside the other device", "a phone or watch still this long keeps its floor against a small lead while its owner's other phone or watch stays there; 0 = off"],
   floor_tenure_full_secs: ["Full tenure after (s)", "tenure is counted up to this"],
   floor_proximity_weight: ["Proximity weight", "how much nearest-proxy proximity scales a floor's score; 0 judges the fit alone"],
