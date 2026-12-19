@@ -4000,6 +4000,35 @@ def test_the_proxies_name_the_room_once_the_distances_show_a_walk():
     assert sextant._cross_over("e", walk, K, 4.0, 90.0) == (K, False)        # unheard for 27 s: the challenge starts again
 
 
+def test_a_claim_against_the_dot_of_a_still_thing_waits_for_the_longer_hold():
+    """Michelle's phone, 2026-12-18: on the Kitchen counter, claimed for the Great Room 45 times in three hours."""
+    K, D = ("F", "Kitchen"), ("F", "Den")
+    walk = [(4.0, K), (0.6, D)]
+
+    def run(t_end, still_secs=20.0, locked=True, speed=0.0, dot="Kitchen", gap_at=None):
+        """When the first claim is let through, for a walk-like fade from t=60 on (a 3 s cycle)."""
+        lay = {"tuning": {"zone_cross_still_secs": still_secs}}
+        sextant._cross_state.clear()
+        for t in range(0, 60, 3):   # settled in the Kitchen: its proxy at 1 m, the Den's at 4 m
+            sextant._cross_over("e", [(1.0, K), (4.0, D)], K, 4.0, float(t))
+        for t in range(60, t_end, 3):
+            if gap_at and gap_at[0] <= t < gap_at[1]:
+                continue
+            got, fired = sextant._cross_over("e", walk, K, 4.0, float(t))
+            if fired and not sextant._cross_still_hold("e", got, dot, locked, speed, lay, float(t)):
+                return t
+        return None
+
+    assert run(90) == 81                                            # locked: held from 60, claimed at 20 s, not 4 s
+    assert run(90, locked=False, speed=0.05) == 81                  # unlocked but still: the same
+    assert run(90, locked=False, speed=None) == 81                  # on an anchor (no filter speed): still
+    assert run(90, locked=False, speed=0.8) == 66                   # walking: the usual 4 s (two 3 s cycles)
+    assert run(90, dot="Den") == 66                                 # the dot is already in that room: no longer hold
+    assert run(90, still_secs=0.0) == 66                            # 0: off, every claim keeps zone_cross_secs
+    # Unheard past CROSS_GAP_S mid-hold: the lead, and with it the hold, starts again.
+    assert run(120, gap_at=(69, 87)) == 108                         # lead from 87, claimed 21 s on
+
+
 def test_a_claimed_room_moves_at_once_and_the_fix_does_not_take_it_back():
     rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False),
              ("Den", Polygon([(400, 0), (800, 0), (800, 400), (400, 400)]), 5.0, False)]

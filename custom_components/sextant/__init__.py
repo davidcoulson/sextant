@@ -1238,6 +1238,10 @@ TUNING_SPEC = {
     # While the cross-over elector acts, a proxy in the room holds it against the fix; this
     # long (s) of the fix leading another room ends that hold. 0 = the proxies hold for good.
     "zone_cross_stay_secs": (120.0, float, 0.0, 3600.0),
+    # A claim against the dot (the published point is in another room) while the room is locked
+    # or the filter says still (under stationary_speed) needs this long (s) of held lead, not
+    # zone_cross_secs (see _cross_still_hold). 0 = off: every claim keeps zone_cross_secs.
+    "zone_cross_still_secs": (20.0, float, 0.0, 600.0),
     # Phones and watches: the dot this far (m) clear of its room's walls for this long (s)
     # takes the dot's room, past the proxies' hold. 0 s = off.
     "zone_circle_exit_m": (1.0, float, 0.0, 10.0),
@@ -4000,7 +4004,8 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
     # moves a phone or watch at once, and takes the floor with it. The floor
     # election above waits out a two-minute lead on a walk downstairs; the proxies
     # at the bottom of the stairs say so in seconds.
-    cross = claim = None
+    cross = claim = held_room = None
+    claim_here = False
     proxied = ()
     if (layout.get("thing_classes") or {}).get(entity) in ("phone", "watch"):
         cross_secs = _tuning(layout, "zone_cross_secs")
@@ -4025,13 +4030,15 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             heard_rooms += _anchor_carry(_anchor_heard, entity, anchor.get("slug") if anchor.get("floor") == incumbent else None,
                                          solved[incumbent].get("heard") or (), incumbent, solved[incumbent]["zone_polys"], zs.get("zone"), layout, now,
                                          seed=(anchor.get("since"), anchor.get("m")))
-        cross, fired = _cross_over(entity, heard_rooms, (incumbent, zs.get("zone")) if acts else None, cross_secs or CROSS_SHADOW_S, now)
+        held_room = (incumbent, zs.get("zone")) if acts else None
+        cross, fired = _cross_over(entity, heard_rooms, held_room, cross_secs or CROSS_SHADOW_S, now)
         if acts:
             proxied = {room for _m, (f, room) in heard_rooms if f == lowest_floor_name}
         # With the pull off it never names the floor: not even the one the floor election just left.
         # Shut in, only a claim on this floor: _elect_zone lets it out only as the door has just shut.
         if fired and acts and cross[0] in solved and (not shut_in or cross[0] == lowest_floor_name) and (pulls or cross[0] == lowest_floor_name):
             claim = cross[1]
+            claim_here = cross[0] == lowest_floor_name   # a claim on another floor (the stairs) is never held back
             if cross[0] != lowest_floor_name:
                 lowest_floor_name = cross[0]
                 if replay_in is not None:
@@ -4163,6 +4170,13 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         if share is not None:   # this cycle heard a framed advert: credit the time since the last one
             runs = _slot_runs[entity]
             activity_mod.add(_cat_activity, entity, runs[-2][0] if len(runs) > 1 else None, now, runs[-1][1], runs[-1][2])
+        if claim is not None and claim_here and isinstance(scale, (int, float)) and scale > 0:
+            # A claim against the dot of a thing that is still waits longer (_cross_still_hold).
+            # The filter speed _elect_zone reads below; the lock as the last cycle left it.
+            kf_speed = (math.hypot(float(kf_for_election["x"][2]), float(kf_for_election["x"][3])) / scale
+                        if kf_for_election is not None and kf_for_election.get("floor") == lowest_floor_name else None)
+            if _cross_still_hold(entity, cross, instant_zone, bool((_zone_state.get(entity) or {}).get("locked")), kf_speed, layout, now):
+                claim, cross = None, held_room
         zone, zone_locked, zone_speed = _elect_zone(
             entity, lowest_floor_name, instant_zone, test_point,
             kf_for_election, zone_polys, scale, layout, now=now,
@@ -8594,7 +8608,7 @@ def _cross_over(entity, heard, cur, secs, now):
     a lead of CROSS_SLOW_RATIO held CROSS_SLOW_S. Replayed over 14 h of phones and
     watches: median 8.5 s behind Bermuda against 17.3 s for the agree rule alone.
     """
-    st = _cross_state.setdefault(entity, {"avg": {}, "at": None, "fast": None, "slow": None, "room": None})
+    st = _cross_state.setdefault(entity, {"avg": {}, "at": None, "fast": None, "slow": None, "room": None, "fired": None})
     heard = sorted(heard, key=lambda h: h[0])
     near, score = {}, {}
     for metres, key in heard:
@@ -8613,13 +8627,44 @@ def _cross_over(entity, heard, cur, secs, now):
     strong = lead and cur in near and score[top] >= CROSS_SLOW_RATIO * score.get(cur, 0.0)   # a room no proxy speaks for is not outvoted
     for name, on in (("fast", moved), ("slow", strong)):
         st[name] = None if not on else st[name] if st[name] and st[name][0] == top else (top, now)
-    if (st["fast"] and now - st["fast"][1] >= secs) or (st["slow"] and now - st["slow"][1] >= CROSS_SLOW_S):
+    slow_won = bool(st["slow"] and now - st["slow"][1] >= CROSS_SLOW_S)
+    st["fired"] = None
+    if (st["fast"] and now - st["fast"][1] >= secs) or slow_won:
+        # What _cross_still_hold needs to hold a fast claim back and put the running lead back.
+        st["fired"] = (top, now, slow_won, st["fast"], st["slow"], cur)
         cur, fired, st["fast"], st["slow"] = top, True, None, None
     step = 1.0 - math.exp(-(min(CROSS_AVG_S, now - st["at"]) if st["at"] else 3.0) / CROSS_AVG_S)
     for key, metres in near.items():
         avg[key] = avg.get(key, metres) + step * (metres - avg.get(key, metres))
     st["at"], st["room"] = now, cur
     return cur, fired
+
+
+def _cross_still_hold(entity, cross, dot_room, locked, speed, layout, now):
+    """True: hold back the cross-over's claim for ``cross`` fired this cycle, and keep its lead running.
+
+    A claim against the dot (``dot_room``, the room of the published point) while the room is
+    locked or the filter says still (``speed`` under stationary_speed; None, a thing on an
+    anchor, counts as still) needs zone_cross_still_secs of held lead, not zone_cross_secs.
+    Michelle's phone, 2026-12-18 20-23Z, on the Kitchen counter: the Great Room's proxies
+    claimed it 45 times in three hours and 34 claims were undone, 33 of them within a minute
+    (mean 22 s); one fade of a Great Room proxy passed the 4 s hold. Replayed over 17 and 18 Dec
+    20-23Z at 20 s: undone claims 186 -> 22, A-B-A bounces inside 60 s 229 -> 43, 2 of 40 walks
+    the dot confirmed a little later (4 and 12 s). A longer zone_cross_secs for every claim
+    took out as many undone claims but held 12 of those walks back, up to 66 s.
+    The slow path (a lead of CROSS_SLOW_RATIO held CROSS_SLOW_S) is not held back.
+    """
+    secs = _tuning(layout, "zone_cross_still_secs")
+    st = _cross_state.get(entity) or {}
+    got = st.get("fired")
+    if secs <= 0 or not got or got[0] != tuple(cross) or got[1] != now or got[2] or cross[1] == dot_room:
+        return False
+    if not (locked or speed is None or speed < _tuning(layout, "stationary_speed")):
+        return False
+    if got[3] is None or now - got[3][1] >= secs:
+        return False
+    st["fast"], st["slow"], st["room"], st["fired"] = got[3], got[4], got[5], None   # as if it never fired
+    return True
 
 
 def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, scale, layout, now=None, hold=False, anchor_point=None, closed=(), new_floor=False, doors_shut=None, still=False, unattended=False, parks=False, near_point=None, claim=None, proxied=()):
