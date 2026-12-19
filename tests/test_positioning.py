@@ -3228,6 +3228,51 @@ def test_a_thing_shut_in_leaves_when_the_room_outside_keeps_changing(monkeypatch
     assert _shut_room_walk(monkeypatch, plan) == ["Hall"] * 5   # a cycle back in the room restarts it
 
 
+def _cat_shut_in_walking(monkeypatch, activity, tuning=None):
+    """A cat shut in the Hall at t=10 whose fix is in the Office, back in the Hall one cycle in
+    every 25 (so door_leave_secs never runs out); its collar says ``activity`` throughout."""
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._away_since.clear(), sextant._let_out.clear()
+    sextant._door_out.clear()
+    monkeypatch.setitem(sextant._tag_activity, "socks", activity)
+    layout = {"thing_classes": {"socks": "cat"},
+              "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0, **(tuning or {})}}
+    out = []
+    for i in range(100):
+        t = 10.0 * i
+        here = "Hall" if i < 2 or i % 25 == 0 else "Office"
+        monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples, z=here: {z: 1.0})
+        out.append((t, sextant._elect_zone("socks", "F", here, Point(250, 50), None, _three_rooms(), 100.0, layout,
+                                           now=t, closed={"Hall"} if i else set())[0]))
+    sextant._tag_activity.pop("socks", None)
+    return out
+
+
+def test_a_cat_shut_in_that_walks_about_outside_its_room_is_let_out(monkeypatch):
+    """Socks, 2026-12-19 10:40: placed in Eilee's Room on a 0.03 floor lead three minutes before its
+    door shut, though he was in the Sewing Room below. For 58 minutes his collar shook on and off,
+    the fix read the Catwalk, Master Bedroom, Gillian's and Jack's Rooms by turns and now and then
+    Eilee's Room again, and the Ground Floor outvoted the shut room's floor; each return restarted
+    door_leave_secs. A cat walking about is not shut in a room the evidence keeps leaving."""
+    got = _cat_shut_in_walking(monkeypatch, "shake")
+    assert all(z == "Hall" for t, z in got if t < 600.0)              # not before door_pet_out_secs
+    assert "socks" not in sextant._shut_in
+    assert all(z == "Office" for t, z in got if t >= 700.0 and t % 250.0)   # let out: the Office, except its Hall cycles
+    # A still collar is a cat on Eilee's bed read through the floor: it stays shut in.
+    assert all(z == "Hall" for _t, z in _cat_shut_in_walking(monkeypatch, "still"))
+    assert all(z == "Hall" for _t, z in _cat_shut_in_walking(monkeypatch, None))    # no collar: no evidence
+    assert all(z == "Hall" for _t, z in _cat_shut_in_walking(monkeypatch, "shake", {"door_pet_out_secs": 0.0}))   # 0 is off
+    # Or read inside the room while another floor outvotes the room's floor by the floor margin.
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear(), sextant._door_out.clear()
+    monkeypatch.setitem(sextant._floor_probability, "socks", {"F": 0.35, "G": 0.5})
+    monkeypatch.setitem(sextant._tag_activity, "socks", "shake")
+    monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: {"Hall": 1.0})
+    layout = {"thing_classes": {"socks": "cat"}, "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0}}
+    for i in range(70):
+        sextant._elect_zone("socks", "F", "Hall", Point(250, 50), None, _three_rooms(), 100.0, layout, now=10.0 * i, closed={"Hall"} if i else set())
+        assert ("socks" in sextant._shut_in) == (0 < i < 62)   # first counted on the cycle after the shutting
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear(), sextant._door_out.clear()
+
+
 def test_a_thing_shut_in_leaves_when_the_room_outside_alternates_with_a_far_one(monkeypatch):
     """Socks, 2026-12-09 18:50: out of the shut Office, read the Foyer (next door) and the Kitchen
     (far) by turns; each change restarted the clock and she was held in."""

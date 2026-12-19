@@ -673,6 +673,9 @@ DOOR_LET_IN_GAP_S = 60.0
 # longest such run for a thing that stayed inside was 23 s (Michelle's phone, Willow).
 DOOR_OUT_START_S = 60.0
 DOOR_OUT_LEAD_S = 40.0
+# The share of a shut-in pet's cycles over door_pet_out_secs that must put it outside (see _pet_door_out).
+# shortcut: fixed, not a tuning value; make it one if a house needs another share.
+DOOR_PET_OUT_SHARE = 0.8
 # shortcut: fixed, not a tuning value; make it one if a house needs another ratio.
 FLOOR_NEAR_RATIO = 0.5
 FLOOR_DARK_GRACE_S = 45.0    # how long a dark incumbent holds everything frozen (was 3 cycles at 15 s)
@@ -756,6 +759,7 @@ _cross_state = {}   # entity -> the cross-over elector's timers and distance ave
 _shut_in = {}   # entity -> (floor, room, door's last_changed or None) it was in when that room's door shut
 _away_since = {}   # entity -> when a thing shut in a room was first placed out of it (see DOOR_BACK_S)
 _let_out = {}   # entity -> the _shut_in entry _door_let_out ended: that shutting does not shut it in again
+_door_out = {}   # pet -> (its _shut_in entry, when first seen shut in, [(t, outside, collar moving)] over door_pet_out_secs)
 _held_out = {}   # entity -> [floor, room, since, last]: read inside that shut room while kept out of it (DOOR_HELD_MIN_S)
 _behind_since = {}   # entity -> (floor, since): another floor's raw score has led this one every cycle since
 _habits = habits_mod.new_store()   # where each thing usually is, by day type and hour (habits.py)
@@ -1396,6 +1400,14 @@ TUNING_SPEC = {
     # door, the door shut, and the fix sat in his room 2 h while he was published on the Catwalk. Over
     # that day's log no other phone or watch read inside a shut room 10 min. Not pets. 0 is off.
     "door_let_in_secs": (600.0, float, 0.0, 7200.0),
+    # A pet shut in a room is let out once, over this long, its dot was out of the room or its floor
+    # outvoted by the floor margin on most cycles (DOOR_PET_OUT_SHARE) and its collar moved: a cat
+    # walking about is not shut in a room the evidence keeps leaving. Socks, 2026-12-19 10:40: put
+    # in Eilee's Room on a 0.03 floor lead three minutes before its door shut, he walked about the
+    # Sewing Room below for 58 minutes, held there by every brief read back inside. Over two nights
+    # of shut-ins (9) only his two ended sooner (39 and 2 min); a still collar (a cat asleep on the
+    # bed, read through the floor) or none never lets one out. 0 is off.
+    "door_pet_out_secs": (600.0, float, 0.0, 7200.0),
     # A thing in a room when its door shut is only placed outside it once other rooms have led
     # clearly and without a break this long; until then a blip through the wall changes nothing.
     # 300: Fry, really shut in the Office, read outside it for 3.4 minutes at most (2026-12-01).
@@ -4543,7 +4555,7 @@ def _forget_thing_state(ent, keep_sighting=False):
     stale-position prune can still say "away since". For a thing forgotten on
     purpose (ws_thing_forget) that memory is the point, and its radar pin,
     robot and error bookkeeping go too."""
-    tables = [_kf_position_state, _zone_state, _cross_state, _shut_in, _let_out, _held_out, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state, _anchor_heard, _floor_probability,
+    tables = [_kf_position_state, _zone_state, _cross_state, _shut_in, _let_out, _door_out, _held_out, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state, _anchor_heard, _floor_probability,
               _floor_probability_at, _floor_challenge, _floor_dark_cycles, _floor_since, _floor_arrived, _arrivals]
     if not keep_sighting:
         tables += [_last_seen, _presence_published, _radar_still, _radar_last_pin, _robot_state, _thing_error_counts]
@@ -8275,6 +8287,24 @@ def _door_let_out(entity, floor, scores, now):
         _let_out[entity] = _shut_in.pop(entity)
 
 
+def _pet_door_out(entity, shutting, now, outside, moving, secs):
+    """Whether a pet shut in by ``shutting`` (its _shut_in entry) has been outside it, by its dot or
+    its floor, on DOOR_PET_OUT_SHARE of its cycles over the last ``secs``, its collar moving on at
+    least one, and shut in that long. Records this cycle. See door_pet_out_secs."""
+    if secs <= 0:
+        _door_out.pop(entity, None)
+        return False
+    was = _door_out.get(entity)
+    if was is None or was[0] != shutting:
+        was = _door_out[entity] = (shutting, now, [])
+    seen = was[2]
+    seen.append((now, bool(outside), bool(moving)))
+    while seen[0][0] < now - secs:
+        seen.pop(0)
+    return (now - was[1] >= secs and sum(o for _t, o, _m in seen) >= DOOR_PET_OUT_SHARE * len(seen)
+            and any(m for _t, _o, m in seen))
+
+
 def _companion_holds_floor(hass, layout, entity, floor, now):
     """Whether a still phone or watch keeps this floor because its owner's other phone or
     watch is on it and no floor leads that one's own election. Michelle's watch, under a
@@ -8829,6 +8859,17 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
         _shut_in.pop(entity, None)
         _away_since.pop(entity, None)
         home = None
+    # A pet walking about outside the room it is shut in is let out (see door_pet_out_secs).
+    if (home is not None and home[0] == floor_name and incumbent == home[1]
+            and thing_class(layout, entity) in rooms_mod.PET_CLASSES):
+        shares = _floor_probability.get(entity) or {}
+        margin = _class_tuning(layout, entity, "floor_switch_class_margin", _tuning(layout, "floor_switch_margin"))
+        outvoted = max((v for f, v in shares.items() if f != floor_name), default=0.0) - shares.get(floor_name, 0.0) >= margin
+        if _pet_door_out(entity, home, now, instant_zone != home[1] or outvoted,
+                         _tag_activity.get(entity) not in (None, "still"), _tuning(layout, "door_pet_out_secs")):
+            _let_out[entity] = _shut_in.pop(entity)   # this shutting does not hold it again
+            _door_out.pop(entity, None)
+            home = None
     if incumbent is not None and incumbent in doors_shut and not st.get("entering"):
         # The door's last_changed: an opening and shutting between two cycles is a new shutting.
         at = doors_shut.get(incumbent) if isinstance(doors_shut, dict) else None
