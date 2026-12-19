@@ -1239,8 +1239,8 @@ TUNING_SPEC = {
     # long (s) of the fix leading another room ends that hold. 0 = the proxies hold for good.
     "zone_cross_stay_secs": (120.0, float, 0.0, 3600.0),
     # A claim against the dot (the published point is in another room) while the room is locked
-    # or the filter says still (under stationary_speed) needs this long (s) of held lead, not
-    # zone_cross_secs (see _cross_still_hold). 0 = off: every claim keeps zone_cross_secs.
+    # or the filter says still (under stationary_speed) needs this long (s) of held lead, and never
+    # less than zone_cross_secs (see _cross_still_hold). 0 = off: every claim keeps zone_cross_secs.
     "zone_cross_still_secs": (20.0, float, 0.0, 600.0),
     # Phones and watches: the dot this far (m) clear of its room's walls for this long (s)
     # takes the dot's room, past the proxies' hold. 0 s = off.
@@ -4170,7 +4170,9 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         if share is not None:   # this cycle heard a framed advert: credit the time since the last one
             runs = _slot_runs[entity]
             activity_mod.add(_cat_activity, entity, runs[-2][0] if len(runs) > 1 else None, now, runs[-1][1], runs[-1][2])
-        if claim is not None and claim_here and isinstance(scale, (int, float)) and scale > 0:
+        # Not on a cycle that changed floor (a stair claim, or the floor election moving it): the filter
+        # and room state just started over on this floor, and the lead was built on the one left.
+        if claim is not None and claim_here and came_from == lowest_floor_name and isinstance(scale, (int, float)) and scale > 0:
             # A claim against the dot of a thing that is still waits longer (_cross_still_hold).
             # The filter speed _elect_zone reads below; the lock as the last cycle left it.
             kf_speed = (math.hypot(float(kf_for_election["x"][2]), float(kf_for_election["x"][3])) / scale
@@ -8652,7 +8654,9 @@ def _cross_still_hold(entity, cross, dot_room, locked, speed, layout, now):
     20-23Z at 20 s: undone claims 186 -> 22, A-B-A bounces inside 60 s 229 -> 43, 2 of 40 walks
     the dot confirmed a little later (4 and 12 s). A longer zone_cross_secs for every claim
     took out as many undone claims but held 12 of those walks back, up to 66 s.
-    The slow path (a lead of CROSS_SLOW_RATIO held CROSS_SLOW_S) is not held back.
+    The slow path (a lead of CROSS_SLOW_RATIO held CROSS_SLOW_S) is not held back, and this only
+    ever delays a claim: the hold is never shorter than zone_cross_secs. Nor is a claim held on a
+    cycle that changes floor (the caller's check).
     """
     secs = _tuning(layout, "zone_cross_still_secs")
     st = _cross_state.get(entity) or {}
