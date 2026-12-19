@@ -33,7 +33,7 @@ ROOM_KEYS = (
     "zone_lock_warmup_secs", "zone_unlock_margin", "zone_unlock_secs", "far_move_margin", "far_move_secs",
     "zone_anchor_inset_m", "habit_margin_gain", "motion_settle_secs", "motion_hold_secs",
     "motion_hold_release_m", "motion_hold_release_secs",
-    "zone_clear_secs", "zone_clear_inset_m", "zone_agree_secs", "zone_cross_secs", "zone_cross_floor", "zone_cross_stay_secs", "zone_circle_exit_m", "zone_circle_exit_secs",
+    "zone_clear_secs", "zone_clear_inset_m", "zone_agree_secs", "zone_cross_secs", "zone_cross_floor", "zone_cross_stay_secs", "zone_cross_still_secs", "zone_circle_exit_m", "zone_circle_exit_secs",
 )
 
 
@@ -82,6 +82,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
     out = {}
     moved = {}   # the replay's own _last_moving
     cross = types.FunctionType(core._cross_over.__code__, {**vars(core), "_cross_state": {}}, "_cross_over")
+    still_hold_claim = types.FunctionType(core._cross_still_hold.__code__, cross.__globals__, "_cross_still_hold")
     last, carried = {}, {}
     mute = {(f.get("name"), str(rx.get("entity_id"))) for f in lay.get("floor") or [] for rx in f.get("receivers") or [] if rx.get("floor_vote") is False}
 
@@ -116,6 +117,10 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
             rooms += core._anchor_carry(carried, r["ent"], r.get("anchor"), heard, r["floor"], polys, last.get(r["ent"]), lay, r["t"])
             got, fired = cross(r["ent"], rooms, (r["floor"], last.get(r["ent"])), secs, r["t"])
             claim, proxied = (got[1] if fired else None), {key[1] for _m, key in rooms}
+            # The speed the elector reads below (from the logged one; none on an anchor) and the lock it left.
+            if claim is not None and still_hold_claim(r["ent"], got, r["zone_raw"], bool((elect.__globals__["_zone_state"].get(r["ent"]) or {}).get("locked")),
+                                                      None if kf is None else float(r.get("speed") or 0.0), lay, r["t"]):
+                claim = None
         zone, _locked, _speed = elect(r["ent"], r["floor"], r["zone_raw"], Point(x, y), kf, polys, scale, lay, now=r["t"], anchor_point=anchor,
                                      closed=set(r.get("closed") or ()),
                                      still=still_hold(r["ent"], r.get("activity"), r["t"], lay, Point(x, y), scale, r["floor"]),
