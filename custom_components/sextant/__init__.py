@@ -8295,7 +8295,8 @@ def _pet_door_out(entity, shutting, now, outside, moving, secs):
         _door_out.pop(entity, None)
         return False
     was = _door_out.get(entity)
-    if was is None or was[0] != shutting:
+    # A gap in the readings starts it again: the window must be covered, not just old enough.
+    if was is None or was[0] != shutting or (was[2] and now - was[2][-1][0] > DOOR_LET_IN_GAP_S):
         was = _door_out[entity] = (shutting, now, [])
     seen = was[2]
     seen.append((now, bool(outside), bool(moving)))
@@ -8860,12 +8861,16 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
         _away_since.pop(entity, None)
         home = None
     # A pet walking about outside the room it is shut in is let out (see door_pet_out_secs).
+    if entity in _door_out and _door_out[entity][0] != home:
+        _door_out.pop(entity, None)   # that shutting ended: an unseen one later has the same key, not its evidence
     if (home is not None and home[0] == floor_name and incumbent == home[1]
             and thing_class(layout, entity) in rooms_mod.PET_CLASSES):
-        shares = _floor_probability.get(entity) or {}
+        floor_shares = _floor_probability.get(entity) or {}
         margin = _class_tuning(layout, entity, "floor_switch_class_margin", _tuning(layout, "floor_switch_margin"))
-        outvoted = max((v for f, v in shares.items() if f != floor_name), default=0.0) - shares.get(floor_name, 0.0) >= margin
-        if _pet_door_out(entity, home, now, instant_zone != home[1] or outvoted,
+        lead = max((v for f, v in floor_shares.items() if f != floor_name), default=0.0) - floor_shares.get(floor_name, 0.0)
+        # A dot in another room, not one in no room: a cat by an outside wall reads "unknown".
+        elsewhere = instant_zone not in (None, "unknown", home[1]) and instant_zone in valid
+        if _pet_door_out(entity, home, now, elsewhere or (lead > 0 and lead >= margin),
                          _tag_activity.get(entity) not in (None, "still"), _tuning(layout, "door_pet_out_secs")):
             _let_out[entity] = _shut_in.pop(entity)   # this shutting does not hold it again
             _door_out.pop(entity, None)

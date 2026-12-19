@@ -3273,6 +3273,49 @@ def test_a_cat_shut_in_that_walks_about_outside_its_room_is_let_out(monkeypatch)
     sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear(), sextant._door_out.clear()
 
 
+def test_the_walking_pet_window_must_be_covered_and_belongs_to_one_shutting():
+    """Codex review of PR 427: a window old enough is not a window covered, and a later unseen
+    shutting has the same key as an earlier one."""
+    sextant._door_out.clear()
+    shut = ("F", "Hall", None)
+    out = lambda t, o=True, m=True, secs=600.0, key=shut: sextant._pet_door_out("socks", key, t, o, m, secs)
+    assert not out(0.0, False, False) and not out(10.0, False, False)
+    assert not out(620.0)          # the readings stopped for ten minutes: one outside reading is not ten
+    for t in range(630, 1220, 10):
+        assert not out(float(t))   # covered again only from 620
+    assert out(1220.0)
+    sextant._door_out.clear()
+    for t in range(0, 600, 10):    # 79% outside: not enough
+        out(float(t), o=(t % 50 != 0))
+    assert not out(600.0, o=False)
+    sextant._door_out.clear()
+    for t in range(0, 600, 10):    # outside throughout, but the collar moved only before the window
+        out(float(t), m=(t == 0))
+    assert out(600.0, m=False)     # the move at 0 is still in the window [0, 600]
+    assert not out(610.0, m=False)  # and gone from it now
+    assert not out(620.0, secs=0.0) and "socks" not in sextant._door_out   # 0 is off
+    sextant._door_out.clear()
+
+
+def test_a_pet_in_no_room_or_tied_floors_is_not_outside(monkeypatch):
+    """Codex review of PR 427: a dot in no room ("unknown", a cat by an outside wall) and floors tied
+    under a zero margin are no evidence the pet left; nor is a window kept from a shutting that ended."""
+    for here, probs, tuning in (("unknown", {}, {}), ("Hall", {"F": 0.5, "G": 0.5}, {"floor_switch_margin": 0.0})):
+        sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear(), sextant._door_out.clear()
+        monkeypatch.setitem(sextant._floor_probability, "socks", probs)
+        monkeypatch.setitem(sextant._tag_activity, "socks", "shake")
+        monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: {"Hall": 1.0})
+        layout = {"thing_classes": {"socks": "cat"}, "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, **tuning}}
+        for i in range(80):
+            sextant._elect_zone("socks", "F", here, Point(250, 50), None, _three_rooms(), 100.0, layout, now=10.0 * i,
+                                closed={"Hall"} if i else set())
+        assert "socks" in sextant._shut_in
+    sextant._shut_in.clear()   # the door opened: its window goes with it
+    sextant._elect_zone("socks", "F", "Hall", Point(250, 50), None, _three_rooms(), 100.0, layout, now=900.0, closed=set())
+    assert "socks" not in sextant._door_out
+    sextant._zone_state.clear(), sextant._door_out.clear()
+
+
 def test_a_thing_shut_in_leaves_when_the_room_outside_alternates_with_a_far_one(monkeypatch):
     """Socks, 2026-12-09 18:50: out of the shut Office, read the Foyer (next door) and the Kitchen
     (far) by turns; each change restarted the clock and she was held in."""

@@ -43,7 +43,7 @@ def load_rows(dirpath: str, hours: float, now: float | None = None) -> list:
     rows = []
     for r in election_log.iter_rows(dirpath, since):
         if r.get("cords") and r.get("floor") and r.get("zone_raw"):
-            rows.append({k: r.get(k) for k in ("t", "ent", "floor", "cords", "zone_raw", "zone", "anchor", "rms_m", "speed", "activity", "closed", "floor_cands")})
+            rows.append({k: r.get(k) for k in ("t", "ent", "floor", "cords", "zone_raw", "zone", "anchor", "rms_m", "speed", "activity", "closed", "floor_cands", "floors")})
     rows.sort(key=lambda r: r["t"])
     return rows
 
@@ -70,7 +70,10 @@ def _elector(core, habits_now):
     """``_elect_zone`` on its own state: fresh zone state, the habits as given, nothing learned."""
     habits = types.SimpleNamespace(**{k: getattr(core.habits_mod, k) for k in dir(core.habits_mod) if not k.startswith("__")})
     habits.learn = lambda *a, **k: None
-    scope = {**vars(core), "_zone_state": {}, "_shut_in": {}, "_let_out": {}, "_habits": copy.deepcopy(habits_now), "_habits_last": {}, "habits_mod": habits}
+    scope = {**vars(core), "_zone_state": {}, "_shut_in": {}, "_let_out": {}, "_away_since": {}, "_door_out": {},
+             "_tag_activity": {}, "_floor_probability": {},   # filled from each row in run(), never the live ones
+             "_habits": copy.deepcopy(habits_now), "_habits_last": {}, "habits_mod": habits}
+    scope["_pet_door_out"] = types.FunctionType(core._pet_door_out.__code__, scope, "_pet_door_out", core._pet_door_out.__defaults__)
     return types.FunctionType(core._elect_zone.__code__, scope, "_elect_zone", core._elect_zone.__defaults__)
 
 
@@ -121,6 +124,8 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
             if claim is not None and still_hold_claim(r["ent"], got, r["zone_raw"], bool((elect.__globals__["_zone_state"].get(r["ent"]) or {}).get("locked")),
                                                       None if kf is None else float(r.get("speed") or 0.0), lay, r["t"]):
                 claim = None
+        elect.__globals__["_tag_activity"][r["ent"]] = r.get("activity")   # the row's collar and floor odds, not today's
+        elect.__globals__["_floor_probability"][r["ent"]] = dict(r.get("floors") or {})
         zone, _locked, _speed = elect(r["ent"], r["floor"], r["zone_raw"], Point(x, y), kf, polys, scale, lay, now=r["t"], anchor_point=anchor,
                                      closed=set(r.get("closed") or ()),
                                      still=still_hold(r["ent"], r.get("activity"), r["t"], lay, Point(x, y), scale, r["floor"]),
