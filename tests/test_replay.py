@@ -124,3 +124,15 @@ def test_a_proxy_with_no_floor_vote_names_no_room_for_the_cross_over_elector():
                  "rms_m": 0.2, "speed": 0.0, "floor_cands": {"F": {"heard": [["a", 2.0], ["light", 3.0 if i < 10 else 0.5]]}}} for i in range(20)]
         return {room for _t, _f, room in replay.run(sextant, lay, rows)["phone"]}
     assert rooms(vote=True) == {"A", "B"} and rooms(vote=False) == {"A"}
+
+
+def test_the_replayed_room_election_keeps_its_own_door_and_collar_tables():
+    """Codex review of PR 427: the walking-pet rule read and wrote the live collar activity, floor
+    odds and window from inside a replay; each replay has its own, filled from the rows."""
+    elect = replay._elector(sextant, {})
+    g = elect.__globals__
+    for name in ("_door_out", "_tag_activity", "_floor_probability", "_away_since", "_shut_in", "_let_out"):
+        assert g[name] is not getattr(sextant, name)
+    assert g["_pet_door_out"].__globals__ is g
+    g["_pet_door_out"]("socks", ("F", "Hall", None), 0.0, True, True, 600.0)
+    assert "socks" in g["_door_out"] and "socks" not in sextant._door_out
