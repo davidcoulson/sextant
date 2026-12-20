@@ -769,6 +769,7 @@ _behind_since = {}   # entity -> (floor, since): another floor's raw score has l
 _habits = habits_mod.new_store()   # where each thing usually is, by day type and hour (habits.py)
 _habits_last = {}                   # entity -> when it was last counted into _habits
 _habits_step = {}                   # entity -> (when, since, room key): the step just counted into its room
+_worn_read = {}     # watch -> (worn: True, False or None, when the person stage last read it), for _phone_with_watch_out
 _local_tz = None                    # the house's time zone, for the hour of the day
 HABIT_CONFIDENT_SHARE = 0.8         # an election counts toward the habits only when this sure
 _subzone_state = {}
@@ -4560,7 +4561,7 @@ def _forget_thing_state(ent, keep_sighting=False):
     stale-position prune can still say "away since". For a thing forgotten on
     purpose (ws_thing_forget) that memory is the point, and its radar pin,
     robot and error bookkeeping go too."""
-    tables = [_kf_position_state, _zone_state, _cross_state, _shut_in, _let_out, _door_out, _held_out, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state, _anchor_heard, _floor_probability,
+    tables = [_kf_position_state, _zone_state, _cross_state, _shut_in, _let_out, _door_out, _held_out, _worn_read, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state, _anchor_heard, _floor_probability,
               _floor_probability_at, _floor_challenge, _floor_dark_cycles, _floor_since, _floor_arrived, _arrivals]
     if not keep_sighting:
         tables += [_last_seen, _presence_published, _radar_still, _radar_last_pin, _robot_state, _thing_error_counts]
@@ -7300,6 +7301,8 @@ def _update_person_sensors(hass):
             if isinstance(seen, dict) and isinstance(seen.get("updated"), (int, float)):
                 heard[ent] = seen["updated"]
             worn = watch_adverts.worn_now(hass, ent, stale) if classes.get(ent) == "watch" else None
+            if classes.get(ent) == "watch":
+                _worn_read[ent] = (worn, now)   # this reading, not _watch_worn's last known one
             if worn is False:
                 locked.add(ent)
             row = rows.get(ent)
@@ -8292,23 +8295,31 @@ def _door_let_out(entity, floor, scores, now):
         _let_out[entity] = _shut_in.pop(entity)
 
 
-def _phone_with_watch_out(layout, entity, shutting, at, now):
-    """Whether a phone shut in by ``shutting`` (its _shut_in entry), its dot ``at`` ((x, y) in
-    metres) outside that room, is beside its owner's worn watch, which is placed outside that room
-    on the same floor and not shut in it: together_m apart at most, as persons.pick reads them.
-    The watch's dot is its own zone state's (``dot``), from this cycle or the last."""
+def _phone_with_watch_out(layout, entity, shutting, at, room_poly, scale, now, gap):
+    """The owner's watch a phone shut in by ``shutting`` (its _shut_in entry), its dot ``at`` ((x, y)
+    in metres) outside that room, is beside; or None. The watch: read worn and unlocked by the last
+    person stage (_worn_read, within ``gap``), placed outside that room on the same floor, not shut
+    in it and not Outside, and its own dot (its zone state's ``dot``, within ``gap``) out of the
+    room's polygon (``room_poly``, in pixels at ``scale``) and together_m from the phone's at most."""
     radius = _tuning(layout, "together_m")
     owners = layout.get("thing_owners") or {}
     person = owners.get(entity)
-    return at is not None and radius > 0 and isinstance(person, str) and any(
-        owner == person and thing_class(layout, w) == "watch"
-        and (_watch_worn.get(w) or [None])[0] is True   # worn and unlocked: on its owner's wrist
-        and (ws := _zone_state.get(w)) is not None and ws.get("floor") == shutting[0]
-        and ws.get("zone") not in (None, "unknown", shutting[1])
-        and tuple(_shut_in.get(w) or ())[:2] != tuple(shutting[:2])
-        and (dot := ws.get("dot")) is not None and 0 <= now - dot[2] <= CROSS_GAP_S
-        and math.dist(at, dot[:2]) <= radius
-        for w, owner in owners.items() if w != entity)
+    if at is None or radius <= 0 or not isinstance(person, str):
+        return None
+    for w, owner in owners.items():
+        read = _worn_read.get(w)
+        ws = _zone_state.get(w)
+        dot = (ws or {}).get("dot")
+        if (w != entity and owner == person and thing_class(layout, w) == "watch"
+                and read is not None and read[0] is True and 0 <= now - read[1] <= gap   # on its owner's wrist now
+                and ws.get("floor") == shutting[0] and ws.get("zone") not in (None, "unknown", shutting[1])
+                and tuple(_shut_in.get(w) or ())[:2] != tuple(shutting[:2])
+                and not (_outside_state.get(w) or {}).get("outside")
+                and dot is not None and 0 <= now - dot[2] <= gap
+                and not room_poly.covers(Point(dot[0] * scale, dot[1] * scale))
+                and math.dist(at, dot[:2]) <= radius):
+            return w
+    return None
 
 
 def _pet_door_out(entity, shutting, now, outside, moving, secs):
@@ -8902,16 +8913,26 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             _door_out.pop(entity, None)
             home = None
     # A phone shut in a room, outside it beside its owner's worn watch (outside too) for
-    # DOOR_WITH_WATCH_S, was carried out; one left on the desk does not go with the watch.
-    with_watch = st.get("with_watch")
+    # DOOR_WITH_WATCH_S and moving at least once meanwhile, was carried out: it takes the room
+    # its dot is in, as the walk-out does. One left on the desk does not go with the watch.
+    # A gap of two cycles (or CROSS_GAP_S) is no break: the watch is placed before or after it.
+    with_watch, watch = st.get("with_watch"), None
+    gap = max(CROSS_GAP_S, 2.0 * float(secToUpdate))
+    room_poly = next((p for zid, p, _b, _n in zone_polys if home is not None and zid == home[1]), None)
     if (home is not None and home[0] == floor_name and incumbent == home[1] and thing_class(layout, entity) == "phone"
-            and instant_zone in valid and instant_zone != home[1] and _phone_with_watch_out(layout, entity, home, metres, now)):
-        since = with_watch[1] if with_watch and with_watch[0] == home and now - with_watch[2] <= CROSS_GAP_S else now
-        st["with_watch"] = (home, since, now)
-        if now - since >= DOOR_WITH_WATCH_S:
+            and room_poly is not None and instant_zone in valid and instant_zone != home[1] and instant_zone not in closed):
+        watch = _phone_with_watch_out(layout, entity, home, metres, room_poly, scale, now, gap)
+    if watch is not None:
+        kept_on = with_watch and with_watch[0] == (home, watch) and now - with_watch[2] <= gap
+        moved = bool(kept_on and with_watch[3]) or st.get("moving_since") is not None
+        st["with_watch"] = ((home, watch), with_watch[1] if kept_on else now, now, moved)
+        if moved and now - st["with_watch"][1] >= DOOR_WITH_WATCH_S:
             _let_out[entity] = _shut_in.pop(entity)   # this shutting does not hold it again
-            st.pop("with_watch", None)
-            home = None
+            st["probs"] = {instant_zone: 1.0}
+            st.update(zone=instant_zone, since=now, challenge=None, locked=False, clear=None, agree=None, left_at=None,
+                      entering=False, still_since=None, away_since=None, outvoted_since=None, with_watch=None)
+            _habits_last[entity] = now
+            return instant_zone, False, speed
     else:
         st.pop("with_watch", None)
     if incumbent is not None and incumbent in doors_shut and not st.get("entering"):
@@ -10748,6 +10769,9 @@ def _register_calibration_services(hass) -> None:
             for store in (_anchor_state, _kf_position_state, _still_spot):
                 for entity in [e for e, v in store.items() if isinstance(v, dict) and v.get("floor") == name]:
                     store.pop(entity, None)
+            for st in _zone_state.values():
+                if isinstance(st, dict) and st.get("floor") == name:
+                    st.pop("dot", None), st.pop("with_watch", None)   # metres in the old frame
             on = lambda v, name=name: (v.get("floor") if isinstance(v, dict) else getattr(v, "floor", None)) == name  # noqa: E731
             _radar_frame["claims"] = {e: v for e, v in (_radar_frame.get("claims") or {}).items() if not on(v)}
             _radar_frame["targets"] = [v for v in _radar_frame.get("targets") or [] if not on(v)]

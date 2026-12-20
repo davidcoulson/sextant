@@ -72,7 +72,8 @@ def _elector(core, habits_now):
     habits.learn = lambda *a, **k: None
     scope = {**vars(core), "_zone_state": {}, "_shut_in": {}, "_let_out": {}, "_away_since": {}, "_door_out": {},
              "_tag_activity": {}, "_floor_probability": {},   # filled from each row in run(), never the live ones
-             "_watch_worn": {},   # not in the log: the phone-beside-watch let-out does not act in a replay
+             "_worn_read": {},   # not in the log: the phone-beside-watch let-out does not act in a replay
+             "_held_out": {}, "_habits_step": {},
              "_habits": copy.deepcopy(habits_now), "_habits_last": {}, "habits_mod": habits}
     for name in ("_pet_door_out", "_phone_with_watch_out"):   # helpers that read the tables above
         fn = getattr(core, name)

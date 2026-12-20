@@ -3316,24 +3316,37 @@ def test_a_pet_in_no_room_or_tied_floors_is_not_outside(monkeypatch):
     sextant._zone_state.clear(), sextant._door_out.clear()
 
 
-def _phone_shut_in_watch_out(monkeypatch, worn=True, phone_x=200.0, watch_x=220.0, tuning=None, cycles=25):
-    """David's phone shut in the Office (from t=10), its dot at ``phone_x``, his watch's at ``watch_x``; scale 100 px/m. The door's shutting is
-    unseen, so the walk-out rule never acts. Returns the phone's rooms [(t, room)]."""
+def _phone_shut_in_watch_out(monkeypatch, worn=True, read_age=0.0, phone_x=200.0, watch_x=220.0, speed=50.0,
+                             tuning=None, cycles=25, step=10.0, phone_first=False):
+    """David's phone shut in the Office (from the second cycle), its dot at ``phone_x``, his watch's at
+    ``watch_x``, scale 100 px/m; the phone's filter says ``speed`` px/s. The person stage read the watch
+    ``worn`` ``read_age`` s before each cycle. The door's shutting is unseen, so the walk-out rule never
+    acts. Returns the phone's rooms [(t, room)]."""
+    import numpy as np
     sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._away_since.clear(), sextant._let_out.clear()
-    monkeypatch.setattr(sextant, "_watch_worn", {} if worn is None else {"dwatch": [worn, 0.0, False, False]})
+    worn_read = {}
+    monkeypatch.setattr(sextant, "_worn_read", worn_read)
     layout = {"thing_classes": {"dphone": "phone", "dwatch": "watch"},
               "thing_owners": {"dphone": "person.d", "dwatch": "person.d"},
               "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0,
                          "zone_circle_exit_secs": 0.0, **(tuning or {})}}
     room = lambda x: "Kitchen" if x < 100 else "Hall" if x < 400 else "Office"
+    kf = lambda x, v: {"floor": "F", "P": np.diag([1.0, 1.0, 1.0, 1.0]), "x": np.array([x, 50.0, v, 0.0])}
     out = []
     for i in range(cycles):
-        t = 10.0 * i
+        t = step * i
+        if worn is not None:
+            worn_read["dwatch"] = (worn, t - read_age)
         closed = {"Office"} if i else set()
         x = 450.0 if i == 0 else phone_x
-        sextant._elect_zone("dwatch", "F", room(watch_x), Point(watch_x, 50), None, _three_rooms(), 100.0, layout, now=t, closed=closed)
-        out.append((t, sextant._elect_zone("dphone", "F", room(x), Point(x, 50), None, _three_rooms(), 100.0, layout,
+        watch = lambda: sextant._elect_zone("dwatch", "F", room(watch_x), Point(watch_x, 50), kf(watch_x, 50.0), _three_rooms(), 100.0,
+                                            layout, now=t, closed=closed)
+        if not phone_first:
+            watch()
+        out.append((t, sextant._elect_zone("dphone", "F", room(x), Point(x, 50), kf(x, speed), _three_rooms(), 100.0, layout,
                                            now=t, closed=closed)[0]))
+        if phone_first:
+            watch()
     return out
 
 
@@ -3345,16 +3358,23 @@ def test_a_phone_shut_in_a_room_its_worn_watch_walked_out_of_beside_it_is_let_ou
     and speaking for the worn watch beside it, showed David there (Shut in) from the Butler Pantry.
     Beside the worn watch, outside, for DOOR_WITH_WATCH_S: it was carried out."""
     got = _phone_shut_in_watch_out(monkeypatch)
-    assert all(z == "Office" for t, z in got if t < 10.0 + sextant.DOOR_WITH_WATCH_S)
+    # Shut in from the second cycle (10 s), beside the watch from the third: let out 30 s later, into the Hall at once.
+    assert [z for _t, z in got[:5]] == ["Office"] * 5 and all(z == "Hall" for t, z in got if t >= 50.0)
     assert "dphone" not in sextant._shut_in and ("F", "Office", None) == sextant._let_out.get("dphone")
-    assert all(z == "Hall" for t, z in got if t >= 90.0)
+    # At the default 15 s cycle, with its overhead, whichever of the two is placed first.
+    for first in (False, True):
+        got = _phone_shut_in_watch_out(monkeypatch, step=15.1, phone_first=first)
+        assert got[-1][1] == "Hall" and all(z == "Office" for t, z in got if t < 15.1 * 4), first
     # Left on the desk behind the shut door: its dot does not go with the watch.
     assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, phone_x=450.0))
-    # A watch not worn, or unknown, says nothing of where its owner is.
+    # Nor does a still phone whose fix has drifted through the wall next to the watch.
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, speed=0.0))
+    # A watch read locked, unknown, or worn only long ago says nothing of where its owner is now.
     assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, worn=False))
     assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, worn=None))
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, read_age=600.0))
     # The watch in the shut room too: both inside.
-    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, phone_x=200.0, watch_x=460.0))
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, phone_x=390.0, watch_x=410.0))
     # Apart by more than together_m: not beside it. together_m 0 is off.
     assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, watch_x=20.0, tuning={"together_m": 1.0}))
     assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, tuning={"together_m": 0.0}))
