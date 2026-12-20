@@ -419,6 +419,37 @@ test("holiday pictures: New Year beats everything, Christmas by the sensor or a 
   assert.notEqual(whereRows(stale, entry, T)[0].picture, "/local/p-xmas.jpg");
 });
 
+test("away pictures: shown while away, over Christmas and resting, under New Year; not while unavailable", async () => {
+  const { catBoard, holidayPicture } = await import("../../custom_components/sextant/frontend/sextant-where.js");
+  assert.equal(holidayPicture("christmas", "Couch", "/ny", "/xm", "/aw"), "/aw");
+  assert.equal(holidayPicture("new_year", null, "/ny", "/xm", "/aw"), "/ny");
+  assert.equal(holidayPicture("new_year", null, null, "/xm", "/aw"), "/aw");
+  assert.equal(holidayPicture("none", "Couch", "/ny", "/xm", null), null);
+
+  const T = 1_000_000, loc = "sensor.p_sextant_pet_location";
+  const pet = (state, attrs, holiday = "none") => ({ "sensor.sextant_holiday": { state: holiday }, [loc]: { state, attributes: attrs } });
+  const entry = [{ entity: loc, away_picture: "/local/p-away.jpg", christmas_picture: "/local/p-xmas.jpg", new_year_picture: "/local/p-ny.jpg", resting_picture: "/local/p-sleepy.jpg" }];
+  const gone = { kind: "zone", presence: "away", source: "none" };   // a collar nobody hears
+  assert.equal(whereRows(pet("away", gone), entry, T)[0].picture, "/local/p-away.jpg");
+  assert.equal(whereRows(pet("away", gone, "christmas"), entry, T)[0].picture, "/local/p-away.jpg");
+  assert.equal(whereRows(pet("away", gone, "new_year"), entry, T)[0].picture, "/local/p-ny.jpg");
+  assert.equal(whereRows(pet("Couch", { kind: "spot", spot: "Couch", activity: "still" }), entry, T)[0].picture, "/local/p-sleepy.jpg");   // home: never
+  assert.equal(whereRows(pet("Outside", { kind: "outside" }), entry, T)[0].picture, null);   // in the garden is not away
+  assert.notEqual(whereRows(pet("unavailable", gone), entry, T)[0].picture, "/local/p-away.jpg");   // a restart is not away
+  assert.equal(whereRows(pet("away", gone), [{ entity: loc }], T)[0].picture, null);   // no away picture: as before
+
+  const board = (state, attrs, holiday = "none", pictures = { away: { p: "/pa.jpg" }, christmas: { p: "/px.jpg" }, new_year: { p: "/pn.jpg" } }) => catBoard({
+    "sensor.sextant_holiday": { state: holiday }, "person.p": { attributes: { entity_picture: "/p.jpg" } }, [loc]: { state, attributes: attrs },
+    "sensor.sextant_cat_activity": { attributes: { day: [{ entity: "p", points: 1 }] } },
+  }, "sensor.sextant_cat_activity", "day", pictures)[0].picture;
+  assert.equal(board("away", gone), "/pa.jpg");
+  assert.equal(board("away", gone, "christmas"), "/pa.jpg");
+  assert.equal(board("away", gone, "new_year"), "/pn.jpg");
+  assert.equal(board("Couch", { kind: "spot", spot: "Couch" }), "/p.jpg");
+  assert.equal(board("unavailable", gone), "/p.jpg");
+  assert.equal(board("away", gone, "none", { away: {} }), "/p.jpg");   // no picture for this cat
+});
+
 test("daySpans: a dog's day by place, a dash indoors between trips out is one trip", async () => {
   const { daySpans, dayTrips, tripLine } = await import("../../custom_components/sextant/frontend/sextant-where.js");
   const T = 1_000_000, m = (x) => T + x * 60;

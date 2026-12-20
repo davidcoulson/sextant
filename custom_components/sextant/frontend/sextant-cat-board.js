@@ -9,6 +9,8 @@
  *     leela: /local/leela-christmas-1.jpg
  *   new_year_pictures:   # optional, the same way: its photo on 31 December and 1 January, beating all the others
  *     leela: /local/leela-newyear-1.jpg
+ *   away_pictures:       # optional, the same way: its photo while it is away (not heard at home); beats all but the New Year one
+ *     leela: /local/leela-away.jpg
  *
  * Resource: /sextant/v/<version>/sextant-cat-board.js (module); see docs/recipes.md.
  * A cat's photo is its person.<slug>'s picture; a cat with no points sleeps.
@@ -40,7 +42,7 @@ class SextantCatBoard extends LitElement {
     if (!changed.has("hass") || changed.size > 1) return true;
     const was = changed.get("hass")?.states, now = this.hass?.states, e = this._config?.entity;
     return was?.[e] !== now?.[e] || was?.[HOLIDAY] !== now?.[HOLIDAY] || this._rows(now).some((r) => was?.[r.person] !== now?.[r.person]
-      || (this._config.christmas_pictures && was?.[r.location] !== now?.[r.location]));
+      || ((this._config.christmas_pictures || this._config.away_pictures) && was?.[r.location] !== now?.[r.location]));
   }
 
   // Strimmer forwards only what dashboards name: ask for the sensor too, since the card's config may leave it out.
@@ -57,7 +59,7 @@ class SextantCatBoard extends LitElement {
   }
 
   _rows(states) {
-    return catBoard(states, this._config.entity, this._config.span, { christmas: this._config.christmas_pictures, new_year: this._config.new_year_pictures });
+    return catBoard(states, this._config.entity, this._config.span, { christmas: this._config.christmas_pictures, new_year: this._config.new_year_pictures, away: this._config.away_pictures });
   }
 
   _more() { this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: this._config.entity }, bubbles: true, composed: true })); }

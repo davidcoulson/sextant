@@ -377,6 +377,7 @@ entities:
     resting_picture: /local/socks-sleepy.jpg   # optional: her photo while her motion collar says she is resting (the moon)
     christmas_picture: /local/socks-christmas.jpg   # optional: her photo on 24-26 December, or whenever she is in a spot whose name has "christmas" in it; beats the two above
     new_year_picture: /local/socks-newyear.jpg      # optional: her photo on 31 December and 1 January; beats all the others
+    away_picture: /local/socks-away.jpg             # optional: her photo while she is away (a collar that is not heard counts); beats all but the New Year one
 rooms:                 # optional, rooms, rings and glance layouts: shows each room's mode
   - binary_sensor.great_room_sextant_occupancy
 mode_in_pill: true     # optional, rings: the mode icon in the time pill, not a badge
@@ -692,7 +693,9 @@ name has "christmas" in it, any case, such as a "Morning Room Christmas
 Tree" spot. A held last-known spot counts; an unavailable sensor does not.
 A `new_year_pictures` photo shows on 31 December and 1 January, over the
 Christmas one too. The days come from `sensor.sextant_holiday`, by the
-house's clock. Put the photos in `www/` beside its others. Add the
+house's clock. An `away_pictures` photo shows while that cat is away, which
+for a cat mostly means its collar is not heard (a flat battery); it beats
+the Christmas one, not the New Year one. Put the photos in `www/` beside its others. Add the
 resource `/sextant/v/<version>/sextant-cat-board.js` (JavaScript module) and
 change the version after each update, as for the where card. A tap opens the
 sensor.
@@ -707,6 +710,8 @@ christmas_pictures:   # optional: by the cat's person slug (person.leela is leel
   fry: /local/fry-christmas.jpg
 new_year_pictures:    # optional: the same way
   leela: /local/leela-newyear.jpg
+away_pictures:        # optional: the same way
+  leela: /local/leela-away.jpg
 ```
 
 Or as a markdown table:

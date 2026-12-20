@@ -20,6 +20,7 @@
  *       pronouns: she                                     # optional (glance, faces): he | she | they; "Eilee's Room" is "Her Room" on her own tile
  *       christmas_picture: /local/leela-christmas-1.jpg   # optional: the photo on 24-26 December, or in a spot named "...Christmas..."
  *       new_year_picture: /local/leela-newyear-1.jpg      # optional: the photo on 31 December and 1 January; beats all the others
+ *       away_picture: /local/leela-away.jpg               # optional: the photo while away (not heard at home); beats all but the New Year one
  *       moving_picture: /local/leela-fast.jpg             # optional: the photo while a motion collar says fast
  *       resting_picture: /local/leela-sleepy.jpg          # optional: the photo while a motion collar says resting
  *       # either key may instead name a Life360 tracker (device_tracker.*): its driving flag, its place or address
