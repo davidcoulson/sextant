@@ -3316,6 +3316,51 @@ def test_a_pet_in_no_room_or_tied_floors_is_not_outside(monkeypatch):
     sextant._zone_state.clear(), sextant._door_out.clear()
 
 
+def _phone_shut_in_watch_out(monkeypatch, worn=True, phone_x=200.0, watch_x=220.0, tuning=None, cycles=25):
+    """David's phone shut in the Office (from t=10), its dot at ``phone_x``, his watch's at ``watch_x``; scale 100 px/m. The door's shutting is
+    unseen, so the walk-out rule never acts. Returns the phone's rooms [(t, room)]."""
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._away_since.clear(), sextant._let_out.clear()
+    monkeypatch.setattr(sextant, "_watch_worn", {} if worn is None else {"dwatch": [worn, 0.0, False, False]})
+    layout = {"thing_classes": {"dphone": "phone", "dwatch": "watch"},
+              "thing_owners": {"dphone": "person.d", "dwatch": "person.d"},
+              "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0,
+                         "zone_circle_exit_secs": 0.0, **(tuning or {})}}
+    room = lambda x: "Kitchen" if x < 100 else "Hall" if x < 400 else "Office"
+    out = []
+    for i in range(cycles):
+        t = 10.0 * i
+        closed = {"Office"} if i else set()
+        x = 450.0 if i == 0 else phone_x
+        sextant._elect_zone("dwatch", "F", room(watch_x), Point(watch_x, 50), None, _three_rooms(), 100.0, layout, now=t, closed=closed)
+        out.append((t, sextant._elect_zone("dphone", "F", room(x), Point(x, 50), None, _three_rooms(), 100.0, layout,
+                                           now=t, closed=closed)[0]))
+    return out
+
+
+def test_a_phone_shut_in_a_room_its_worn_watch_walked_out_of_beside_it_is_let_out(monkeypatch):
+    """David, 2026-12-19 23:42: he took his phone and watch out of the Office and shut its door
+    behind him. The watch was let out as it walked (the walk-out rule); the phone, read by Office
+    proxies a few times, was not, and with its fix wandering over the Foyer, Butler Pantry, Dining
+    Room and Kitchen no one room led for door_leave_secs. It was held in the Office for 12 minutes,
+    and speaking for the worn watch beside it, showed David there (Shut in) from the Butler Pantry.
+    Beside the worn watch, outside, for DOOR_WITH_WATCH_S: it was carried out."""
+    got = _phone_shut_in_watch_out(monkeypatch)
+    assert all(z == "Office" for t, z in got if t < 10.0 + sextant.DOOR_WITH_WATCH_S)
+    assert "dphone" not in sextant._shut_in and ("F", "Office", None) == sextant._let_out.get("dphone")
+    assert all(z == "Hall" for t, z in got if t >= 90.0)
+    # Left on the desk behind the shut door: its dot does not go with the watch.
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, phone_x=450.0))
+    # A watch not worn, or unknown, says nothing of where its owner is.
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, worn=False))
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, worn=None))
+    # The watch in the shut room too: both inside.
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, phone_x=200.0, watch_x=460.0))
+    # Apart by more than together_m: not beside it. together_m 0 is off.
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, watch_x=20.0, tuning={"together_m": 1.0}))
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, tuning={"together_m": 0.0}))
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear()
+
+
 def test_a_thing_shut_in_leaves_when_the_room_outside_alternates_with_a_far_one(monkeypatch):
     """Socks, 2026-12-09 18:50: out of the shut Office, read the Foyer (next door) and the Kitchen
     (far) by turns; each change restarted the clock and she was held in."""

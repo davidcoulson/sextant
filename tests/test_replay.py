@@ -131,8 +131,8 @@ def test_the_replayed_room_election_keeps_its_own_door_and_collar_tables():
     odds and window from inside a replay; each replay has its own, filled from the rows."""
     elect = replay._elector(sextant, {})
     g = elect.__globals__
-    for name in ("_door_out", "_tag_activity", "_floor_probability", "_away_since", "_shut_in", "_let_out"):
+    for name in ("_door_out", "_tag_activity", "_floor_probability", "_away_since", "_shut_in", "_let_out", "_watch_worn"):
         assert g[name] is not getattr(sextant, name)
-    assert g["_pet_door_out"].__globals__ is g
+    assert g["_pet_door_out"].__globals__ is g and g["_phone_with_watch_out"].__globals__ is g
     g["_pet_door_out"]("socks", ("F", "Hall", None), 0.0, True, True, 600.0)
     assert "socks" in g["_door_out"] and "socks" not in sextant._door_out

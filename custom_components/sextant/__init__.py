@@ -676,6 +676,10 @@ DOOR_OUT_LEAD_S = 40.0
 # The share of a shut-in pet's cycles over door_pet_out_secs that must put it outside (see _pet_door_out).
 # shortcut: fixed, not a tuning value; make it one if a house needs another share.
 DOOR_PET_OUT_SHARE = 0.8
+# A phone shut in a room this long outside it, within together_m of its owner's worn watch (also
+# outside), was carried out (_phone_with_watch_out). David's phone, 2026-12-19 23:43: 20-60 s all
+# let it out within a minute of the watch, and no other phone or watch shut-in that day.
+DOOR_WITH_WATCH_S = 30.0
 # shortcut: fixed, not a tuning value; make it one if a house needs another ratio.
 FLOOR_NEAR_RATIO = 0.5
 FLOOR_DARK_GRACE_S = 45.0    # how long a dark incumbent holds everything frozen (was 3 cycles at 15 s)
@@ -1338,7 +1342,8 @@ TUNING_SPEC = {
     "watch_still_secs": (14400.0, float, 0.0, 86400.0),
     # A phone within this many metres of its owner's worn watch speaks for them
     # in the watch's place: more proxies hear it, so its room holds steadier
-    # (persons.pick). 0 = off, the worn watch always speaks.
+    # (persons.pick). Also how close a phone shut in a room must keep to the worn
+    # watch outside it to be let out (_phone_with_watch_out). 0 = off, the worn watch always speaks.
     "together_m": (5.0, float, 0.0, 30.0),
     # ...until the two have been further apart for this long: the phone was
     # left behind, and the watch speaks.
@@ -8287,6 +8292,25 @@ def _door_let_out(entity, floor, scores, now):
         _let_out[entity] = _shut_in.pop(entity)
 
 
+def _phone_with_watch_out(layout, entity, shutting, at, now):
+    """Whether a phone shut in by ``shutting`` (its _shut_in entry), its dot ``at`` ((x, y) in
+    metres) outside that room, is beside its owner's worn watch, which is placed outside that room
+    on the same floor and not shut in it: together_m apart at most, as persons.pick reads them.
+    The watch's dot is its own zone state's (``dot``), from this cycle or the last."""
+    radius = _tuning(layout, "together_m")
+    owners = layout.get("thing_owners") or {}
+    person = owners.get(entity)
+    return at is not None and radius > 0 and isinstance(person, str) and any(
+        owner == person and thing_class(layout, w) == "watch"
+        and (_watch_worn.get(w) or [None])[0] is True   # worn and unlocked: on its owner's wrist
+        and (ws := _zone_state.get(w)) is not None and ws.get("floor") == shutting[0]
+        and ws.get("zone") not in (None, "unknown", shutting[1])
+        and tuple(_shut_in.get(w) or ())[:2] != tuple(shutting[:2])
+        and (dot := ws.get("dot")) is not None and 0 <= now - dot[2] <= CROSS_GAP_S
+        and math.dist(at, dot[:2]) <= radius
+        for w, owner in owners.items() if w != entity)
+
+
 def _pet_door_out(entity, shutting, now, outside, moving, secs):
     """Whether a pet shut in by ``shutting`` (its _shut_in entry) has been outside it, by its dot or
     its floor, on DOOR_PET_OUT_SHARE of its cycles over the last ``secs``, its collar moving on at
@@ -8804,6 +8828,8 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
 
     # 1. Membership, smoothed.
     center = (point.x, point.y) if isinstance(point, Point) else (point[0], point[1])
+    metres = (center[0] / scale, center[1] / scale) if isinstance(scale, (int, float)) and scale > 0 else None
+    st["dot"] = metres and (*metres, now)   # for its owner's phone (_phone_with_watch_out)
     speed = None
     if kf_state is not None and kf_state.get("floor") == floor_name:
         samples = _covariance_samples(center, kf_state["P"][:2, :2])
@@ -8875,6 +8901,19 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             _let_out[entity] = _shut_in.pop(entity)   # this shutting does not hold it again
             _door_out.pop(entity, None)
             home = None
+    # A phone shut in a room, outside it beside its owner's worn watch (outside too) for
+    # DOOR_WITH_WATCH_S, was carried out; one left on the desk does not go with the watch.
+    with_watch = st.get("with_watch")
+    if (home is not None and home[0] == floor_name and incumbent == home[1] and thing_class(layout, entity) == "phone"
+            and instant_zone in valid and instant_zone != home[1] and _phone_with_watch_out(layout, entity, home, metres, now)):
+        since = with_watch[1] if with_watch and with_watch[0] == home and now - with_watch[2] <= CROSS_GAP_S else now
+        st["with_watch"] = (home, since, now)
+        if now - since >= DOOR_WITH_WATCH_S:
+            _let_out[entity] = _shut_in.pop(entity)   # this shutting does not hold it again
+            st.pop("with_watch", None)
+            home = None
+    else:
+        st.pop("with_watch", None)
     if incumbent is not None and incumbent in doors_shut and not st.get("entering"):
         # The door's last_changed: an opening and shutting between two cycles is a new shutting.
         at = doors_shut.get(incumbent) if isinstance(doors_shut, dict) else None

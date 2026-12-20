@@ -118,7 +118,7 @@ const TUNING_LABELS = {
   gps_stale_secs: ["GPS source stale after (s)", "a person's GPS tracker that has not reported for this long is passed over for the next one"],
   exit_door_secs: ["Outside door opened within (s)", "where a room's outside door has a contact sensor (Edit page), someone quiet there has gone out only if an outside door was open within this long of when they were last heard; 0 = doors not asked"],
   watch_still_secs: ["Watch left behind after (s)", "a watch that had been still this long when its owner's phone went to another room was left behind, and the phone places them; 0 = off"],
-  together_m: ["Phone with watch within (m)", "a phone this close to its owner's worn watch places them instead of the watch, because more proxies hear it; 0 = the worn watch always places them"],
+  together_m: ["Phone with watch within (m)", "a phone this close to its owner's worn watch places them instead of the watch, because more proxies hear it; a phone shut in a room and this close to the worn watch outside it for 30 s is let out; 0 = the worn watch always places them"],
   together_wait_secs: ["Phone left behind after (s)", "a phone further than that from the worn watch for this long was left behind, and the watch places them"],
   together_hold: ["Watch holds the room", "while the phone and the worn watch name neighbouring rooms, the watch's room stands if they were already in it; they move once the two agree"],
   exit_quiet_secs: ["Gone out after (s)", "a person last heard in a room with an outside door reads Outside once quiet this long; 0 = off"],
