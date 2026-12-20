@@ -72,8 +72,12 @@ def _elector(core, habits_now):
     habits.learn = lambda *a, **k: None
     scope = {**vars(core), "_zone_state": {}, "_shut_in": {}, "_let_out": {}, "_away_since": {}, "_door_out": {},
              "_tag_activity": {}, "_floor_probability": {},   # filled from each row in run(), never the live ones
+             "_worn_read": {},   # not in the log: the phone-beside-watch let-out does not act in a replay
+             "_held_out": {}, "_habits_step": {},
              "_habits": copy.deepcopy(habits_now), "_habits_last": {}, "habits_mod": habits}
-    scope["_pet_door_out"] = types.FunctionType(core._pet_door_out.__code__, scope, "_pet_door_out", core._pet_door_out.__defaults__)
+    for name in ("_pet_door_out", "_phone_with_watch_out"):   # helpers that read the tables above
+        fn = getattr(core, name)
+        scope[name] = types.FunctionType(fn.__code__, scope, name, fn.__defaults__)
     return types.FunctionType(core._elect_zone.__code__, scope, "_elect_zone", core._elect_zone.__defaults__)
 
 
