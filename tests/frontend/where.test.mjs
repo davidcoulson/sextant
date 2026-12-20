@@ -436,6 +436,14 @@ test("away pictures: shown while away, over Christmas and resting, under New Yea
   assert.equal(whereRows(pet("Couch", { kind: "spot", spot: "Couch", activity: "still" }), entry, T)[0].picture, "/local/p-sleepy.jpg");   // home: never
   assert.equal(whereRows(pet("Outside", { kind: "outside" }), entry, T)[0].picture, null);   // in the garden is not away
   assert.notEqual(whereRows(pet("unavailable", gone), entry, T)[0].picture, "/local/p-away.jpg");   // a restart is not away
+  assert.notEqual(whereRows(pet("unknown", gone), entry, T)[0].picture, "/local/p-away.jpg");       // nor a sensor that kept its last attributes
+  assert.equal(whereRows(pet("away", { ...gone, activity: "still" }), entry, T)[0].picture, "/local/p-away.jpg");   // over the resting picture
+  assert.equal(whereRows(pet("away", { presence: "away" }), entry, T)[0].picture, "/local/p-away.jpg");   // either attribute alone
+  assert.equal(whereRows(pet("Work", { kind: "zone", zone: "work" }), entry, T)[0].picture, "/local/p-away.jpg");
+  // A person's entry works the same way, over the person's photo.
+  const human = { "person.q": { attributes: { entity_picture: "/q.jpg" } }, "sensor.q_sextant_person_location": { state: "away", attributes: gone } };
+  assert.equal(whereRows(human, [{ entity: "sensor.q_sextant_person_location", person: "person.q", away_picture: "/q-away.jpg" }], T)[0].picture, "/q-away.jpg");
+  assert.equal(whereRows(human, [{ entity: "sensor.q_sextant_person_location", person: "person.q" }], T)[0].picture, "/q.jpg");
   assert.equal(whereRows(pet("away", gone), [{ entity: loc }], T)[0].picture, null);   // no away picture: as before
 
   const board = (state, attrs, holiday = "none", pictures = { away: { p: "/pa.jpg" }, christmas: { p: "/px.jpg" }, new_year: { p: "/pn.jpg" } }) => catBoard({
@@ -447,6 +455,11 @@ test("away pictures: shown while away, over Christmas and resting, under New Yea
   assert.equal(board("away", gone, "new_year"), "/pn.jpg");
   assert.equal(board("Couch", { kind: "spot", spot: "Couch" }), "/p.jpg");
   assert.equal(board("unavailable", gone), "/p.jpg");
+  assert.equal(board("unknown", gone), "/p.jpg");
+  assert.equal(board("Outside", { kind: "outside", presence: "away" }), "/p.jpg");   // outside is home, as on the where card
+  assert.equal(whereRows(pet("Outside", { kind: "outside", presence: "away" }), entry, T)[0].picture, null);
+  assert.equal(board("away", { presence: "away" }), "/pa.jpg");
+  assert.equal(board("Vet", { kind: "zone", zone: "vet" }), "/pa.jpg");
   assert.equal(board("away", gone, "none", { away: {} }), "/p.jpg");   // no picture for this cat
 });
 

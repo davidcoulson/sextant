@@ -124,7 +124,7 @@ export function whereRows(states, entries, now) {
       // collar that cannot tell fast), else the person's photo: a pet walking about keeps her own face (David, 2026-12-01).
       // Its holiday pictures (new_year_picture, christmas_picture) beat them all; away, its away_picture beats all
       // but the New Year one.
-      picture: holidayPicture(states?.[HOLIDAY]?.state, away ? null : heardSpot(st), e.new_year_picture, e.christmas_picture, away ? e.away_picture : null)
+      picture: holidayPicture(states?.[HOLIDAY]?.state, away ? null : heardSpot(st), e.new_year_picture, e.christmas_picture, away && isAway(st) ? e.away_picture : null)
         || (activity &&(activity.key === "still" ? e.resting_picture : activity.key === "shake" ? null : e.moving_picture))
         || person?.attributes?.entity_picture || null,
       where, room: away || !st || st.state === "unavailable" ? null : outside ? "Outside" : room, spot: away || !st || st.state === "unavailable" ? null : (a.spot || null),
@@ -304,8 +304,10 @@ export function holidayPicture(holiday, spot, newYear, christmas, away = null) {
 // A location sensor's spot while it places the pet at home: none while unknown, unavailable or away (it may keep the last one).
 const heardSpot = (st) => (st && !UNSURE.has(st.state) && st.state !== "away" && st.attributes?.presence !== "away" ? st.attributes?.spot : null);
 
-// A location sensor that places its thing away, as whereRows reads it: not while unknown or unavailable.
-const isAway = (st) => !!st && !UNSURE.has(st.state) && (st.attributes?.kind === "zone" || st.attributes?.presence === "away");
+// A location sensor that places its thing away, as whereRows reads it (outside is home): not while unknown or
+// unavailable, which may keep the last attributes.
+const isAway = (st) => !!st && !UNSURE.has(st.state) && st.attributes?.kind !== "outside"
+  && (st.attributes?.kind === "zone" || st.attributes?.presence === "away");
 
 // What a location sensor reads while Sextant does not know (a restart, a reload).
 const UNSURE = new Set(["unknown", "unavailable", ""]);
