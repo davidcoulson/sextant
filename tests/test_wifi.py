@@ -259,6 +259,13 @@ def test_wifi_cycle_candidates_match_a_second_pass_with_the_access_points_ruled_
     assert view["candidates"] == wifi.candidates(states, infra, {})
     assert "device_tracker.e7_switch" not in view["candidates"] and "device_tracker.iphone" in view["candidates"]
 
+    # Issue 429: a tracker matched by its name, then removed on the People card, is nobody's.
+    st.append(types.SimpleNamespace(entity_id="person.alex", state="home", attributes={"friendly_name": "Alex Smith"}))
+    Hass.states.get = staticmethod(lambda e: next((x for x in st if x.entity_id == e), None))
+    states[0][2]["friendly_name"] = "Alex's iPhone"
+    assert core._wifi_cycle(Hass(), _ap_layout(), {"person.alex": []})["assigned"]["person.alex"][0]["how"] == "name"
+    assert core._wifi_cycle(Hass(), {**_ap_layout(), "wifi_ignored": ["device_tracker.iphone"]}, {"person.alex": []})["assigned"] == {}
+
 
 def test_wifi_access_points_are_remembered_until_the_layout_version_moves(monkeypatch):
     import sextant as core
