@@ -68,4 +68,6 @@ test("Wi-Fi pills: hand picks come from the plan, and a removed or re-picked mat
   assert.deepEqual(wifiPills(layout, wifi, "person.a").map((w) => [w.entity, w.how]), [["device_tracker.phone", "manual"]]);
   assert.deepEqual(wifiPills({}, wifi, "person.a").map((w) => w.entity), ["device_tracker.mac", "device_tracker.watch"]);
   assert.deepEqual(wifiPills(undefined, undefined, "person.a"), []);
+  // An old plan's single tracker as a string is still shown as the pick.
+  assert.deepEqual(wifiPills({ person_wifi: { "person.a": "device_tracker.old" } }, wifi, "person.a").map((w) => [w.entity, w.how])[0], ["device_tracker.old", "manual"]);
 });

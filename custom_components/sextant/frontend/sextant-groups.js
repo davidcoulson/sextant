@@ -55,7 +55,8 @@ export function petBattery(level) {
  * picked for someone or removed (layout wifi_ignored). */
 export function wifiPills(layout, wifi, person) {
   const table = layout?.person_wifi || {};
-  const manual = Array.isArray(table[person]) ? table[person] : [];
+  // An old plan may hold one tracker as a plain string: still that person's pick.
+  const manual = [table[person] || []].flat().filter((e) => typeof e === "string");
   const gone = new Set([...Object.values(table).flat(), ...(layout?.wifi_ignored || [])]);
   return [...manual.map((entity) => ({ entity, how: "manual", confidence: 1 })),
           ...((wifi?.assigned || {})[person] || []).filter((w) => w.how !== "manual" && !gone.has(w.entity))];

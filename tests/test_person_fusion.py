@@ -728,11 +728,16 @@ def test_a_removed_wifi_tracker_is_ignored_until_it_is_picked_again(tmp_path):
     run(st.save_layout(hass, {"floor": [{"name": "F", "scale": 100.0, "receivers": [], "zones": [], "subzones": []}]}))
     conn = _Conn()
     msg = {"type": "sextant/person/wifi/set", "person": "person.robin"}
-    run(ws.ws_person_wifi_set(hass, conn, {**msg, "id": 1, "trackers": ["device_tracker.phone"], "ignore": ["device_tracker.mac", "sensor.nope"]}))
+    run(ws.ws_person_wifi_set(hass, conn, {**msg, "id": 1, "trackers": ["device_tracker.phone", "device_tracker.watch"]}))
+    # A match Sextant made by itself is removed: the picks stand, the Mac is ignored.
+    run(ws.ws_person_wifi_set(hass, conn, {**msg, "id": 2, "trackers": ["device_tracker.phone", "device_tracker.watch"], "ignore": ["device_tracker.mac", "sensor.nope"]}))
     assert not conn.errors and st.get_layout(hass)["wifi_ignored"] == ["device_tracker.mac"]
-    assert st.get_layout(hass)["person_wifi"] == {"person.robin": ["device_tracker.phone"]}
-    # Removing the hand-picked one ignores it too; picking the Mac brings it back.
-    run(ws.ws_person_wifi_set(hass, conn, {**msg, "id": 2, "trackers": ["device_tracker.mac"], "ignore": ["device_tracker.phone"]}))
-    assert st.get_layout(hass)["wifi_ignored"] == ["device_tracker.phone"]
-    run(ws.ws_person_wifi_set(hass, conn, {**msg, "id": 3, "trackers": ["device_tracker.mac", "device_tracker.phone"]}))
-    assert "wifi_ignored" not in st.get_layout(hass)
+    assert st.get_layout(hass)["person_wifi"] == {"person.robin": ["device_tracker.phone", "device_tracker.watch"]}
+    # Two quick removals, each sent with the list from before the other: both go.
+    run(ws.ws_person_wifi_set(hass, conn, {**msg, "id": 3, "trackers": ["device_tracker.watch"], "ignore": ["device_tracker.phone"]}))
+    run(ws.ws_person_wifi_set(hass, conn, {**msg, "id": 4, "trackers": ["device_tracker.phone"], "ignore": ["device_tracker.watch"]}))
+    assert "person_wifi" not in st.get_layout(hass)
+    assert st.get_layout(hass)["wifi_ignored"] == ["device_tracker.mac", "device_tracker.phone", "device_tracker.watch"]
+    # Picking one from the list brings it back.
+    run(ws.ws_person_wifi_set(hass, conn, {**msg, "id": 5, "trackers": ["device_tracker.mac"]}))
+    assert st.get_layout(hass)["wifi_ignored"] == ["device_tracker.phone", "device_tracker.watch"]

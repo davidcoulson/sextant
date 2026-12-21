@@ -2004,8 +2004,9 @@ async def ws_person_wifi_set(hass, connection, msg):
     """A person's Wi-Fi client trackers (their phone, their watch), the ones
     that say they are home when BLE has lost them (layout person_wifi; see
     wifi.py). An empty list clears the choice and Sextant's own suggestion
-    stands again. ``ignore`` names trackers Sextant must stop matching to
-    anyone (layout wifi_ignored); picking one for a person brings it back."""
+    stands again. ``ignore`` names trackers to take off the person's saved
+    list (``trackers`` is not read then) and to stop matching to anyone by
+    itself (layout wifi_ignored); picking one for a person brings it back."""
     person = str(msg["person"])
     if not person.startswith("person."):
         return _error(connection, msg, "person must be a person.* entity")
@@ -2015,6 +2016,13 @@ async def ws_person_wifi_set(hass, connection, msg):
         if not isinstance(layout, dict):
             return _error(connection, msg, "No layout yet")
         table = layout.setdefault("person_wifi", {})
+        ignore = {t for t in msg.get("ignore") or [] if t.startswith("device_tracker.")}
+        if ignore:
+            # A removal works from the saved list: two quick clicks each carry
+            # the list from before the other, and the second would put the
+            # first tracker back.
+            saved = table.get(person)
+            trackers = [t for t in (saved if isinstance(saved, list) else [saved]) if isinstance(t, str) and t not in ignore]
         if trackers:
             table[person] = trackers
         else:
@@ -2023,8 +2031,7 @@ async def ws_person_wifi_set(hass, connection, msg):
             layout.pop("person_wifi", None)
         chosen = {e for lst in table.values() for e in (lst if isinstance(lst, list) else [lst])}
         old = layout.get("wifi_ignored") if isinstance(layout.get("wifi_ignored"), list) else []
-        ignored = sorted(({e for e in old if isinstance(e, str)}
-                          | {t for t in msg.get("ignore") or [] if t.startswith("device_tracker.")}) - chosen)
+        ignored = sorted(({e for e in old if isinstance(e, str)} | ignore) - chosen)
         if ignored:
             layout["wifi_ignored"] = ignored
         else:
