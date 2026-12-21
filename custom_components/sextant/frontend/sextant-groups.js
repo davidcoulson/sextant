@@ -48,3 +48,15 @@ export function petBattery(level) {
   const icon = tens >= 100 ? "mdi:battery" : tens <= 0 ? "mdi:battery-outline" : `mdi:battery-${tens}`;
   return { icon, tone: level > 50 ? "ok" : level > 30 ? "mid" : level > 15 ? "low" : "crit" };
 }
+
+/** The People card's Wi-Fi pills for one person: the trackers picked for them
+ * by hand, read from the plan so a click shows at once (the server's match
+ * list is one cycle old), then Sextant's own matches minus any tracker
+ * picked for someone or removed (layout wifi_ignored). */
+export function wifiPills(layout, wifi, person) {
+  const table = layout?.person_wifi || {};
+  const manual = Array.isArray(table[person]) ? table[person] : [];
+  const gone = new Set([...Object.values(table).flat(), ...(layout?.wifi_ignored || [])]);
+  return [...manual.map((entity) => ({ entity, how: "manual", confidence: 1 })),
+          ...((wifi?.assigned || {})[person] || []).filter((w) => w.how !== "manual" && !gone.has(w.entity))];
+}

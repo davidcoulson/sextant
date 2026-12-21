@@ -7074,6 +7074,10 @@ def _wifi_cycle(hass, layout, by_person):
             if isinstance(e, str) and e:
                 assigned.setdefault(person, []).append({"entity": e, "how": "manual", "confidence": 1.0})
     taken = {a["entity"] for lst in assigned.values() for a in lst}
+    # Removed on the People card (a laptop that is online says nothing about
+    # its owner): never matched to anyone until it is picked by hand again.
+    ignored = layout.get("wifi_ignored") if isinstance(layout.get("wifi_ignored"), list) else []
+    taken |= {e for e in ignored if isinstance(e, str)}
     for tracker in cands:
         if tracker in taken:
             continue

@@ -2,7 +2,7 @@
 // Run: node --test tests/frontend
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { personGroups } from "../../custom_components/sextant/frontend/sextant-groups.js";
+import { personGroups, wifiPills } from "../../custom_components/sextant/frontend/sextant-groups.js";
 
 const row = (ent) => ({ ent });
 const rows = ["mika_phone", "emilie_watch", "spirit_tag", "suky_tag", "wallet", "vacuum"].map(row);
@@ -60,4 +60,12 @@ test("a pet's battery badge: icon by the nearest ten, tone by band", async () =>
   assert.deepEqual(petBattery(16), { icon: "mdi:battery-20", tone: "low" });
   assert.deepEqual(petBattery(15), { icon: "mdi:battery-20", tone: "crit" });
   assert.deepEqual(petBattery(3), { icon: "mdi:battery-outline", tone: "crit" });
+});
+
+test("Wi-Fi pills: hand picks come from the plan, and a removed or re-picked match is gone at once", () => {
+  const wifi = { assigned: { "person.a": [{ entity: "device_tracker.mac", how: "name" }, { entity: "device_tracker.watch", how: "co-location" }, { entity: "device_tracker.old", how: "manual" }] } };
+  const layout = { person_wifi: { "person.a": ["device_tracker.phone"], "person.b": ["device_tracker.watch"] }, wifi_ignored: ["device_tracker.mac"] };
+  assert.deepEqual(wifiPills(layout, wifi, "person.a").map((w) => [w.entity, w.how]), [["device_tracker.phone", "manual"]]);
+  assert.deepEqual(wifiPills({}, wifi, "person.a").map((w) => w.entity), ["device_tracker.mac", "device_tracker.watch"]);
+  assert.deepEqual(wifiPills(undefined, undefined, "person.a"), []);
 });

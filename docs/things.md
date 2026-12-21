@@ -184,7 +184,10 @@ does the rest by itself:
   anyone else is matched to them (the card shows it as *learned*, with a
   tick to keep it); one whose name carries a person's first name - the
   controller's "Alex's Phone" - is matched at once (*by name*). Pick from
-  the list to decide for yourself; the choice wins over any match.
+  the list to decide for yourself; the choice wins over any match. The
+  cross removes a tracker, and Sextant stops matching it to anyone - a
+  laptop that is online says nothing about where you are. Pick it from the
+  list to bring it back.
 - **What each access point means.** Sextant learns each access point's
   footprint - the floors and rooms people are in, by BLE, while on it - so a
   wall unit under a bedroom learns to mean both floors. Until it has forty
