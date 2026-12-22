@@ -2257,6 +2257,43 @@ def _select_receivers(entries, max_receivers, max_range, near_always):
     return kept, heard
 
 
+def _extra_voters(entries, heard, no_vote, max_receivers, max_range):
+    """The voters to score a floor's fit with beyond the ones its solve kept.
+
+    The cap in _select_receivers is for the position: the far proxies are noise
+    there. But a floor's confidence counts the voters among the kept ones, so
+    every position-only proxy (floor_vote off) inside the cap pushed a voter
+    out of the count: a cat under a row of non-voting ceiling lights had two
+    Basement voters of the eight kept, and the floor above, all voters, won on
+    coverage with its proxies further away (Leela, 2026-12-22). So the next
+    nearest voters are added back, for the score only, until the floor has
+    ``max_receivers`` voters or runs out inside ``max_range``.
+
+    Returns ``(points, heard)``, nearest first: the points in the solver's
+    weighted shape ``(x, y, r, quality, slant_px)``, ``heard`` the (name,
+    distance) pairs behind them. Nothing when there is no cap or no name to
+    tell a proxy by.
+    """
+    if not max_receivers or not no_vote:
+        return [], []
+    # Counted per kept point, as the fit score counts them.
+    short = max(int(max_receivers), 3) - sum(1 for name, _m in heard if name not in no_vote)
+    if short <= 0 or len(heard) >= len(entries):
+        return [], []   # the usual cycle: nobody crowded out, nothing sorted
+    seen = {name for name, _m in heard}
+    points, extra = [], []
+    for entry in sorted(entries, key=lambda e: e[0]):
+        if len(points) >= short:
+            break
+        distance, pt, name = entry[0], entry[1], entry[2] if len(entry) > 2 else None
+        if name is None or name in seen or name in no_vote or (max_range and distance > max_range):
+            continue
+        seen.add(name)
+        points.append((pt[0], pt[1], pt[2], pt[4] if len(pt) > 4 else 1.0, pt[3]))
+        extra.append((name, round(float(distance), 2)))
+    return points, extra
+
+
 def _thing_height(data, entity=None):
     """Assumed thing height above the floor (m) for slant correction.
 
@@ -3856,6 +3893,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             "min_wr": min_wr, "stable_hint": stable_hint, "scale": scale,
             "zone_polys": zone_polys,
             "no_vote": cand.get("no_vote") or set(),
+            "vote_extra": cand.get("vote_extra") or [], "vote_heard": cand.get("vote_heard") or [],
             "fingerprint": None if not thing_vec or floor_name not in refs_by_floor else {
                 "mode": estimator,
                 "thing": thing_vec,
@@ -3920,6 +3958,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             "weighted": weighted,
             "heard": job.get("heard") or [],   # (proxy, metres) behind this floor's solve
             "no_vote": job.get("no_vote") or (),
+            "vote_heard": job.get("vote_heard") or [],   # voters beyond the cap, scored but not solved with
             "bounds": floor_bounds,
             "zone_polys": zone_polys,
             "scale": scale,
@@ -4020,6 +4059,8 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             # catwalk went from eight receivers to three and the floor below
             # won on what was left, and no telemetry said so.
             "heard": [[name, metres] for name, metres in (solved[f].get("heard") or [])],
+            # The voters beyond the cap that the fit was also scored on (_extra_voters).
+            **({"voters": [[name, metres] for name, metres in solved[f]["vote_heard"]]} if solved[f].get("vote_heard") else {}),
             # The shadow fix with the other floors' proxies borrowed (logged only).
             **({"cross": shadows[f]} if f in shadows else {}),
         }
@@ -4467,6 +4508,7 @@ def _solve_floor_jobs(jobs):
             conf, rms_m, _coverage = _score_floor_fit(fix, job["weighted"], job["scale"])
             if no_vote:
                 voters = [p for p, h in zip(job["weighted"], job.get("heard") or ()) if h[0] not in no_vote]
+                voters += job.get("vote_extra") or []   # the voters the position-only proxies crowded out of the cap
                 if voters:
                     conf = _score_floor_fit(fix, voters, job["scale"])[0]  # rms_m stays the whole solve's
             # A fit landing in this floor's no-go zone is physically impossible
@@ -7951,6 +7993,7 @@ def extract_candidate_floors(new_global_data, tmpentity):
             # Nearest-K cap: with thirty receivers on a floor, the far ones
             # contribute mostly noise, and 1/r^2 does not zero them out.
             cords, heard = _select_receivers(entries, max_receivers, max_range, near_always)
+            vote_extra, vote_heard = _extra_voters(entries, heard, no_vote, max_receivers, max_range)
             voting = [e[0] for e in entries if e[2] not in no_vote]
             nearest = min(voting, default=float("inf"))  # admission and the fingerprint-only gate: voters only
             ranked = sorted(voting)[:prox_k]
@@ -7968,6 +8011,9 @@ def extract_candidate_floors(new_global_data, tmpentity):
                     # The same over every proxy, voters or not: the stand-in when no voter heard it.
                     "near_k_any_m": sum(any_k) / len(any_k) if any_k else float("inf"),
                     "no_vote": no_vote,  # entity_ids of this floor's position-only proxies
+                    # Voters the cap left out because position-only proxies took their
+                    # places: scored with the fit (weighted-point shape), never solved with.
+                    "vote_extra": vote_extra, "vote_heard": vote_heard,
                     "_first": ranked[:1], "_first_any": any_k[:1],
                 })
     # A voting receiver under floor_proximity_near_m, and at most FLOOR_NEAR_RATIO

@@ -313,6 +313,7 @@ def resolve(core, layout, row, tuning=None, refs=None):
         jobs.append({
             "floor": name, "weighted": weighted, "bounds": core._floor_bounds(weighted, polys),
             "heard": cand.get("heard") or [], "no_vote": cand.get("no_vote") or set(),
+            "vote_extra": cand.get("vote_extra") or [], "vote_heard": cand.get("vote_heard") or [],
             "min_wr": core.MIN_WEIGHT_RADIUS_M * scale if scale else 1e-3,
             "stable_hint": tuple(f["hint"]) if f and f.get("hint") else None,
             "scale": scale, "zone_polys": polys, "fingerprint": spec,

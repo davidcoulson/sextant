@@ -91,7 +91,10 @@ under the floor above - hears the room overhead about as well as its own. Turn
 off *Use for floor choice* in its panel on the Edit page and it still helps
 place things on its own floor, but it no longer counts toward which floor wins:
 it is left out of the proximity term, of the nearest-proxy test that decides
-which floors are solved at all, and of the fit score's corroboration. A
+which floors are solved at all, and of the fit score's corroboration. The voting
+proxies it pushes out of the eight nearest are still counted in that fit score
+(not in the position), so a room full of such lights does not cost its floor
+the count. A
 floor whose proxies are all position-only is scored on them anyway.
 
 A wall tablet or phone panel used as a proxy often reads things across the
