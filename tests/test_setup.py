@@ -10,6 +10,8 @@ import re
 import types
 from pathlib import Path
 
+import pytest
+
 import sextant
 from sextant import ws
 from sextant import storage as st
@@ -36,6 +38,12 @@ class _Entry:
 
     def __init__(self):
         self.forwarded, self.unloaded, self.on_unload = [], [], []
+        self.tasks = []
+
+    def async_create_task(self, hass, coro, name, eager_start=True):
+        task = asyncio.create_task(coro, name=name)
+        self.tasks.append(task)
+        return task
 
     def add_update_listener(self, fn):
         return lambda: None
@@ -148,3 +156,42 @@ def test_unloading_stops_the_source_listener_then_cancels_robot_reads(tmp_path, 
         assert "sextant_robot_tick_stop" not in hass.data
     finally:
         sextant._robot_state.pop("vacuum.x", None)
+
+
+def test_unload_waits_for_the_registered_rename_commit_even_when_the_request_is_cancelled(tmp_path, monkeypatch):
+    entry = _Entry()
+    hass = _full_hass(tmp_path, entry)
+    hass.data["sextant"] = {"_entry": entry}
+    run(st.save_layout(hass, {"floor": [{"name": "F", "scale": 100}], "tuning": {}}))
+    monkeypatch.setattr(sextant, "_habits", {})
+    monkeypatch.setattr(sextant, "_wifi_heat", sextant.heat_mod.new_store())
+
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        save_layout = ws.save_layout
+
+        async def paused(hass, data):
+            entered.set()
+            await release.wait()
+            return await save_layout(hass, data)
+
+        monkeypatch.setattr(ws, "save_layout", paused)
+        conn = types.SimpleNamespace(send_result=lambda *args: None, send_error=lambda *args: None)
+        request = asyncio.create_task(ws.ws_floor_rename(hass, conn, {"id": 1, "floor": "F", "name": "Ground"}))
+        await entered.wait()
+        commit = hass.data["sextant"]["_floor_rename_task"]
+        assert entry.tasks == [commit]
+        request.cancel()
+        unload = asyncio.create_task(sextant.async_unload_entry(hass, entry))
+        await asyncio.sleep(0)
+        assert not unload.done() and not commit.cancelled()
+        assert not entry.unloaded
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert await unload is True
+        assert commit.done() and not commit.cancelled()
+        assert st.get_layout(hass)["floor"][0]["name"] == "Ground"
+        assert "_floor_rename_task" not in hass.data["sextant"]
+
+    run(scenario())

@@ -32,6 +32,14 @@ under **Floor setup**, which opens by itself while the Anchor tool is in
 use. The padlock in the toolbar is the **Layers** menu: lock rooms, spots,
 proxies or anchors to reach what is underneath them.
 
+To rename a floor, use **Map** and choose **Rename floor** in the floor card's
+**More actions** menu, alongside **Delete floor**. Enter the new name in
+the dialog and press **Rename**. Save or discard other edits first. The rename is
+saved immediately, keeping the map, rooms, spots, calibration pins, robot
+alignment and learned routines. It does not rename the linked Home Assistant
+floor. Previously recorded history and saved plans keep their original names;
+live positions refresh on the next positioning cycle.
+
 **One room at a time:** the focus button next to it lists the floor's rooms.
 Pick one and the map zooms to that room and fades the rest of the floor, so
 you can place its proxies, spots and sensors without the whole plan in the
