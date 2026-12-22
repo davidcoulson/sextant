@@ -2989,6 +2989,37 @@ def test_a_position_only_proxy_does_not_vote_for_its_floor():
     assert voted[2] == everyone[2]                       # rms_m is still the whole solve's
 
 
+def test_voters_crowded_out_of_the_cap_still_score_the_floor():
+    """Position-only proxies fill the solve's cap; the next voters are scored with the fit, not solved with."""
+    def ring(names_d, vote=True):
+        out = []
+        for i, (name, d) in enumerate(names_d):
+            a = 0.7 * i + (0.0 if vote else 0.3)
+            out.append({"entity_id": name, "cords": {"x": d * SCALE * math.cos(a), "y": d * SCALE * math.sin(a), "r": d * SCALE},
+                        "distance": d, **({} if vote else {"floor_vote": False})})
+        return out
+    lights = ring([(f"light{i}", 3.1 + 0.05 * i) for i in range(7)], vote=False)
+    voters = ring([("near", 2.0), ("v1", 4.0), ("v2", 4.5), ("v3", 5.0), ("far", 20.0)])
+    floor = {"name": "Basement", "scale": SCALE, "receivers": lights + voters}
+    layout = {"floor": [floor], "tuning": {"solver_max_receivers": 8, "solver_max_range": 12.0, "solver_near_always": 3.0}}
+    (cand,) = sextant.extract_candidate_floors([{"entity": "e", "data": layout}], "e")
+    assert [n for n, _m in cand["heard"]] == ["near"] + [f"light{i}" for i in range(7)]   # the cap: one voter of eight
+    assert cand["vote_heard"] == [("v1", 4.0), ("v2", 4.5), ("v3", 5.0)]                 # not the one beyond max range
+    weighted = [(p[0], p[1], p[2], 1.0, p[3]) for p in cand["cords"]]
+    job = {"weighted": weighted, "bounds": None, "min_wr": 1e-3, "stable_hint": None, "scale": SCALE, "zone_polys": [],
+           "fingerprint": None, "no_vote": cand["no_vote"], "heard": cand["heard"], "vote_extra": cand["vote_extra"]}
+    topped = sextant._solve_floor_jobs([job])[0]
+    capped = sextant._solve_floor_jobs([{**job, "vote_extra": []}])[0]
+    assert topped[0] == capped[0] and topped[2] == capped[2]   # same fix, same rms: the solve never saw them
+    assert topped[1] > capped[1] + 0.25                        # four voters' coverage instead of one's
+    # A floor of voters only has nobody crowded out, and no cap means no top-up.
+    for r in floor["receivers"]:
+        r.pop("floor_vote", None)
+    (cand,) = sextant.extract_candidate_floors([{"entity": "e", "data": layout}], "e")
+    assert cand["vote_heard"] == [] and cand["vote_extra"] == []
+    assert sextant._extra_voters([(1.0, (0, 0, 1, 1, 1.0), "a"), (2.0, (0, 0, 2, 2, 1.0), "b")], [("a", 1.0)], {"a"}, 0, 12.0) == ([], [])
+
+
 def test_cross_floor_shadow_borrows_the_floor_below():
     """A basement ceiling light becomes a point on the ground floor's plan, its slant shortened by the storey."""
     frame = {"ok": True, "theta": 0.0, "tx": 0.0, "ty": 0.0, "scale": SCALE}
