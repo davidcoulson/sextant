@@ -2276,15 +2276,19 @@ def _extra_voters(entries, heard, no_vote, max_receivers, max_range):
     """
     if not max_receivers or not no_vote:
         return [], []
-    kept = {name for name, _m in heard}
-    short = max(int(max_receivers), 3) - sum(1 for name in kept if name not in no_vote)
+    # Counted per kept point, as the fit score counts them.
+    short = max(int(max_receivers), 3) - sum(1 for name, _m in heard if name not in no_vote)
+    if short <= 0 or len(heard) >= len(entries):
+        return [], []   # the usual cycle: nobody crowded out, nothing sorted
+    seen = {name for name, _m in heard}
     points, extra = [], []
     for entry in sorted(entries, key=lambda e: e[0]):
         if len(points) >= short:
             break
         distance, pt, name = entry[0], entry[1], entry[2] if len(entry) > 2 else None
-        if name is None or name in kept or name in no_vote or (max_range and distance > max_range):
+        if name is None or name in seen or name in no_vote or (max_range and distance > max_range):
             continue
+        seen.add(name)
         points.append((pt[0], pt[1], pt[2], pt[4] if len(pt) > 4 else 1.0, pt[3]))
         extra.append((name, round(float(distance), 2)))
     return points, extra

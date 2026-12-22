@@ -3012,6 +3012,23 @@ def test_voters_crowded_out_of_the_cap_still_score_the_floor():
     capped = sextant._solve_floor_jobs([{**job, "vote_extra": []}])[0]
     assert topped[0] == capped[0] and topped[2] == capped[2]   # same fix, same rms: the solve never saw them
     assert topped[1] > capped[1] + 0.25                        # four voters' coverage instead of one's
+    # Every kept proxy position-only and more voters than places: exactly the cap's worth, the fit scored on them alone.
+    lights8 = ring([(f"light{i}", 2.0 + 0.05 * i) for i in range(8)], vote=False)
+    nine = ring([(f"v{i}", 4.0 + 0.2 * i) for i in range(9)])
+    nine[2]["quality"] = 0.5
+    nine[2]["cords"]["r"] += 0.5 * SCALE          # a half-weight voter half a metre out
+    lay8 = {"floor": [{"name": "Basement", "scale": SCALE, "receivers": lights8 + nine}], "tuning": layout["tuning"]}
+    (c8,) = sextant.extract_candidate_floors([{"entity": "e", "data": lay8}], "e")
+    assert [n for n, _m in c8["vote_heard"]] == [f"v{i}" for i in range(8)]
+    assert c8["vote_extra"][2][3] == 0.5 and c8["vote_extra"][0][3] == 1.0
+    job8 = {**job, "weighted": [(p[0], p[1], p[2], 1.0, p[3]) for p in c8["cords"]], "no_vote": c8["no_vote"],
+            "heard": c8["heard"], "vote_extra": c8["vote_extra"]}
+    fix8, conf8, _rms, _fp = sextant._solve_floor_jobs([job8])[0]
+    assert conf8 == sextant._score_floor_fit(fix8, c8["vote_extra"], SCALE)[0]
+    # The same proxy listed twice is counted once among the extras, and kept voters are counted per point.
+    dup = [(1.0, (0, 0, 1, 1, 1.0), "l"), (2.0, (0, 0, 2, 2, 1.0), "a"), (2.0, (0, 0, 2, 2, 1.0), "a"),
+           (4.0, (0, 0, 4, 4, 1.0), "b"), (4.0, (0, 0, 4, 4, 1.0), "b"), (5.0, (0, 0, 5, 5, 1.0), "c")]
+    assert sextant._extra_voters(dup, [("l", 1.0), ("a", 2.0), ("a", 2.0)], {"l"}, 3, 12.0)[1] == [("b", 4.0)]
     # A floor of voters only has nobody crowded out, and no cap means no top-up.
     for r in floor["receivers"]:
         r.pop("floor_vote", None)
