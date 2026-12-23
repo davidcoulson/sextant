@@ -4155,6 +4155,102 @@ def test_a_parked_thing_leaves_only_when_its_point_moves_well_away():
     assert 670 + sextant.PARK_OUTVOTED_SECS <= first <= 670 + sextant.PARK_OUTVOTED_SECS + 30   # from 670, 2 m over
 
 
+def test_a_tags_own_motion_ends_parking_and_its_stillness_keeps_it():
+    """A bag on a tag with motion slots: carried, it follows the usual rules at once; knocked, it stays;
+    still, no creep takes it out of its room, but a room with no evidence left lets it go."""
+    rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False),
+             ("Foyer", Polygon([(400, 0), (1200, 0), (1200, 400), (400, 400)]), 5.0, False)]
+    lay = {"tuning": {"zone_lock_warmup_secs": 0.0}}
+
+    def parked_bag():
+        sextant._zone_state.clear()
+
+        def elect(px, t, sigma=5.0, **tag):
+            return sextant._elect_zone("e", "F", "Kitchen" if px < 400 else "Foyer", Point(px, 200.0),
+                                       _kf(px, 200.0, sigma_px=sigma), rooms, 100.0, lay, now=float(t), parks=True, **tag)
+        for t in range(0, 65, 5):
+            zone, locked, _speed = elect(300, t)
+        assert (zone, locked) == ("Kitchen", True)
+        return elect
+
+    def left(elect, **tag):
+        return next((t - 65 for t in range(65, 665, 5) if elect(750, t, **tag)[0] == "Foyer"), None)
+    quiet, carried = left(parked_bag()), left(parked_bag(), slot="shake")
+    assert 60 <= quiet <= 70 and carried <= 25                            # no motion slots: as before
+
+    elect = parked_bag()                                                  # a knock, and one stray fix with it
+    assert elect(300, 65, slot="shake")[:2] == ("Kitchen", False)
+    assert elect(750, 70)[0] == "Kitchen"
+    assert all(elect(300, t)[0] == "Kitchen" for t in range(75, 120, 5))
+    assert elect(300, 120)[1]                                             # parked again
+
+    elect = parked_bag()                                                  # its point 3.5 m off, split between the rooms
+    assert {elect(650, t, sigma=400.0, still=True, slot="still")[0] for t in range(65, 665, 5)} == {"Kitchen"}
+    elect = parked_bag()
+    assert "Foyer" in {elect(650, t, sigma=400.0)[0] for t in range(65, 665, 5)}
+    assert sextant.PARK_OUTVOTED_SECS <= left(parked_bag(), still=True, slot="still") <= 600   # no evidence left: let go
+
+
+def _park_replay(beacon, far_px=650, moves=(), **tuning):
+    """The rooms the replay gives a bag parked at 300 px whose point then sits at ``far_px``, on a tag sending
+    ``beacon(moved)`` each cycle: it moved at the start and at ``moves``. Activity, still hold and election are the real ones."""
+    from sextant import replay
+    box = lambda a, b: [{"x": x, "y": y} for x, y in ((a, 0), (b, 0), (b, 400), (a, 400))]
+    lay = {"tuning": {"zone_lock_warmup_secs": 0.0, **tuning}, "thing_classes": {"bag": "bag"},
+           "floor": [{"name": "F", "scale": 100.0, "zones": [{"entity_id": "Kitchen", "cords": box(0, 400)}, {"entity_id": "Foyer", "cords": box(400, 1200)}]}]}
+    sextant._minor_counts.clear()
+    rows = []
+    for t in range(0, 500, 5):
+        px, b = (300 if t < 200 else far_px), beacon(t < 10 or t in moves)
+        rows.append({"t": float(t), "ent": "bag", "floor": "F", "cords": [px, 200], "zone_raw": "Kitchen" if px < 400 else "Foyer",
+                     "anchor": None, "rms_m": 0.1 if t < 200 else 8.0, "speed": 0.0, "beacon": b, "activity": sextant._activity("bag", b)})
+    return [(t, room) for t, _f, room in replay.run(sextant, lay, rows, habits={})["bag"]]
+
+
+def _slot_beacon(moved):
+    minor = 2 if moved else 1
+    return {"seen": [minor], "slots": [[10770, minor]], "holy": True}
+
+
+def _learned_beacon(moved):   # no motion slots: a tag merely heard on two minors, read as still on the usual one
+    minor = 8 if moved else 7
+    return {"seen": [minor], "slots": [[500, minor]]}
+
+
+def test_only_a_motion_slots_still_keeps_a_parked_thing_from_the_distance_release():
+    """Codex review of PR 435: still learned from a tag's changing minors held it too, so a parked
+    thing with no motion slots was no longer let go by park_move_m / park_move_secs."""
+    left = lambda beacon: next((t - 200 for t, room in _park_replay(beacon) if room == "Foyer"), None)
+    learned = left(_learned_beacon)
+    assert sextant._activity("bag", _learned_beacon(False)) == "still"   # it does read as still
+    assert learned is not None and learned >= 60
+    assert left(_slot_beacon) is None
+    assert sextant._slot_says("shake", _slot_beacon(True)) == "shake" and sextant._slot_says("moving", _learned_beacon(True)) is None
+    assert sextant._slot_says("still", None) is None
+
+
+def test_park_move_m_zero_turns_the_motion_unpark_off_too():
+    """Codex review of PR 435: a shake unlocked the room whatever park_move_m was."""
+    rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False)]
+    for park_m, locked in ((0.0, True), (3.0, False)):
+        sextant._zone_state.clear()
+        lay = {"tuning": {"zone_lock_warmup_secs": 0.0, "park_move_m": park_m}}
+        elect = lambda t, **tag: sextant._elect_zone("e", "F", "Kitchen", Point(300, 200), _kf(300, 200, sigma_px=5.0), rooms, 100.0, lay,
+                                                     now=float(t), parks=True, **tag)[1]
+        assert [elect(t) for t in range(0, 65, 5)][-1]
+        assert elect(65, slot="shake") is locked
+
+
+def test_the_nrf54_tags_frame_says_still_moving_and_fast():
+    """The advert rechargeable-tag's firmware sends (home-presence-guide), battery 80 %, any movement peak."""
+    from sextant import tag_battery
+    for slot, kind in ((1, "still"), (2, "shake"), (3, "fall")):
+        for peak in (0, 25, 255):
+            data = {0x4C: bytes.fromhex("0215ca77a60054154c1590000000000000012a12") + bytes([80, slot, peak])}
+            frame = tag_battery.byte_frame(data)
+            assert tag_battery.byte_level(frame) == 80 and tag_battery.SLOTS[tag_battery.byte_slot(frame)] == kind
+
+
 def test_a_thing_is_unattended_with_no_person_on_its_floor():
     from types import SimpleNamespace as NS
     hass = NS(states=NS(get={}.get))

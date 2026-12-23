@@ -224,7 +224,12 @@ its point has stayed `park_move_m` (3 m) from where it parked for
 kitchen's edge flipped to the foyer for hours this way; no creep that night
 held 3 m for 40 s. A proxy it sits on still moves it at once, and a room
 left with almost no evidence for five minutes lets it go, so a wrong first
-lock or a short move does not stay wrong for good. Replayed over that night,
+lock or a short move does not stay wrong for good. A tag with motion slots
+says more: once it reports movement it is no longer parked, and the usual room
+rules follow it (a knock on the table moves nothing, since another room still
+has to win). While it reports still, a point up to `motion_hold_release_m`
+(4 m) off does not let it go; further than that, the distance rule applies as
+usual. Replayed over that night,
 the laptop, backpack, purse and office AirPods kept their rooms while
 Michelle's AirPods still followed her upstairs. A parked thing keeps its
 floor too: a lead under the floor margin has to last 15 minutes, not 5. The
