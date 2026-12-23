@@ -55,20 +55,41 @@ def ibeacon_minors(manufacturer_data) -> dict:
 # whose numbering it is, so a collar that uses minors 1-3 for something else takes another major.
 # Only for frames under 0xFFFF from a tag whose scan response has the Holy-IoT layout (is_holy_iot).
 SLOTS = {(10770, 1): "still", (10770, 2): "shake", (10770, 3): "fall"}
+APPLE = 0x004C      # a standard iBeacon frame's company
+
+
+def byte_level(frame) -> int | None:
+    """The battery percentage in a standard iBeacon frame of SLOTS' major whose minor is two bytes:
+    the battery level on top, the motion slot below (a tag built here, 2026-12-22). None for any
+    other frame: a top byte of 0 is a plain minor."""
+    if frame is None or frame[0] != 10770 or not frame[1] >> 8:
+        return None
+    return min(frame[1] >> 8, 100)
+
+
+def slot_frame(frames):
+    """The (major, minor) to look up in SLOTS among an advert's ibeacon_frames: a 0xFFFF frame as it
+    is, else a byte_level frame's slot byte when SLOTS knows it (0, no motion to tell, is none)."""
+    if (frame := frames.get(str(_COMPANY))) is not None:
+        return frame
+    frame = frames.get(str(APPLE))
+    if byte_level(frame) is not None and (frame[0], frame[1] & 0xFF) in SLOTS:
+        return frame[0], frame[1] & 0xFF
+    return None
 
 
 def packet_frame(info):
-    """The 0xFFFF iBeacon (major, minor) this very packet carries. Home Assistant merges a receiver's
+    """The slot_frame this very packet carries. Home Assistant merges a receiver's
     manufacturer data across packets, so a scan response would repeat an old frame; the raw
     bytes (AD structures, where the receiver gives them) hold only this packet's."""
     raw = getattr(info, "raw", None)
     if not isinstance(raw, (bytes, bytearray)):
-        return ibeacon_frames({_COMPANY: (info.manufacturer_data or {}).get(_COMPANY) or b""}).get(str(_COMPANY))
+        return slot_frame(ibeacon_frames({c: (info.manufacturer_data or {}).get(c) or b"" for c in (_COMPANY, APPLE)}))
     i = 0
     while i < len(raw) and (n := raw[i]):
         ad = raw[i + 1:i + 1 + n]
-        if len(ad) >= 3 and ad[0] == 0xFF and int.from_bytes(ad[1:3], "little") == _COMPANY:
-            return ibeacon_frames({_COMPANY: ad[3:]}).get(str(_COMPANY))
+        if len(ad) >= 3 and ad[0] == 0xFF and (company := int.from_bytes(ad[1:3], "little")) in (_COMPANY, APPLE):
+            return slot_frame(ibeacon_frames({company: ad[3:]}))
         i += 1 + n
     return None
 
@@ -95,14 +116,21 @@ def _last_infos(hass, devices):
 
 def levels_now(hass, devices) -> dict:
     """{slug: level} for each tracked device whose latest advert says one."""
-    return {slug: pct for slug, address, info in _last_infos(hass, devices)
-            if (pct := level(info.service_data, address)) is not None}
+    out = {}
+    for slug, address, info in _last_infos(hass, devices):
+        pct = level(info.service_data, address)
+        if pct is None:
+            pct = byte_level(ibeacon_frames(getattr(info, "manufacturer_data", None)).get(str(APPLE)))
+        if pct is not None:
+            out[slug] = pct
+    return out
 
 
 def beacons_now(hass, devices, now_mono=None) -> dict:
     """{slug: {"minors": {company: minor}, "age": s}} for each tracked device whose latest advert
-    holds an iBeacon frame; with "seen" (the 0xFFFF minors heard) and "slots" (those frames'
-    [major, minor]) when there are any, and "holy": True once it has shown the Holy-IoT layout. Home Assistant replaces a company's frame with each new advert, so the
+    holds an iBeacon frame; with "seen" (the slot_frame minors heard) and "slots" (those frames'
+    [major, minor]) when there are any, and "holy": True once it has shown the Holy-IoT layout or a
+    byte_level frame, so its slots are SLOTS'. Home Assistant replaces a company's frame with each new advert, so the
     minor is the collar's latest; age is that of its latest packet of any kind (a scan response,
     which carries no frame, renews it too). Read once a cycle, so a Shake or Fall burst shorter
     than a cycle can be missed: give the slot 20 s or more."""
@@ -112,9 +140,10 @@ def beacons_now(hass, devices, now_mono=None) -> dict:
         seen = SEEN.pop(str(address).upper(), set())
         frames = ibeacon_frames(getattr(info, "manufacturer_data", None))
         at = getattr(info, "time", None)
-        if is_holy_iot(getattr(info, "service_data", None), address):
+        bytewise = byte_level(frames.get(str(APPLE))) is not None
+        if bytewise or is_holy_iot(getattr(info, "service_data", None), address):
             HOLY.add(str(address).upper())   # kept: the scan response that shows it is not in every advert
-        if str(_COMPANY) in frames:
+        if bytewise or str(_COMPANY) in frames:
             _hear_every_receiver(hass, address)
         # Home Assistant keeps a strong receiver's advert for up to 15 min after it stops hearing
         # the collar (Leela asleep, 2026-11-28); a weaker receiver's newer frame is the latest.
@@ -123,7 +152,7 @@ def beacons_now(hass, devices, now_mono=None) -> dict:
                 _SUBS.get(str(address).upper()) or not isinstance(at, (int, float)) or newer[1] > at):
             frames, at = {**frames, str(_COMPANY): newer[0]}, newer[1]
         fresh = not isinstance(at, (int, float)) or now_mono - at <= SEEN_FRESH_S
-        if (now := frames.get(str(_COMPANY))) is not None and fresh:
+        if (now := slot_frame(frames)) is not None and fresh:
             seen = seen | {now}
         if frames or seen:
             out[slug] = {"minors": {c: f[1] for c, f in frames.items()},
@@ -192,7 +221,7 @@ def frame_row(info, last: dict, now: float):
     slug = COLLARS.get(address)
     frame = packet_frame(info)
     if slug is not None and is_holy_iot(getattr(info, "service_data", None), address):
-        HOLY.add(address)   # often a scan response, which carries no frame
+        HOLY.add(address)   # often a scan response, which carries no frame (a byte_level tag: beacons_now)
     if slug is None or frame is None:
         return None
     SEEN.setdefault(address, set()).add(frame)

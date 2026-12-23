@@ -180,6 +180,47 @@ def test_a_holy_iot_collar_is_marked_and_stays_marked(monkeypatch):
     assert leela in tb.HOLY   # kept: losing it for a cycle shows a Shake as plain moving
 
 
+def test_a_two_byte_minor_gives_the_battery_and_the_slot(monkeypatch):
+    """The nRF54 test tag, 2026-12-22: a standard (Apple-company) frame, major 10770, minor 0x5000:
+    battery 80 on top, the collars' slot number below (0: no motion to tell)."""
+    import homeassistant.components as comps
+    monkeypatch.setattr(tb, "SEEN", {})
+    frame = lambda minor, major=10770: bytes.fromhex("0215ca77a60054154c159000000000000001") + major.to_bytes(2, "big") + minor.to_bytes(2, "big") + b"\xc5"
+    assert tb.ibeacon_frames({76: frame(0x5000)}) == {"76": (10770, 20480)}
+    assert tb.byte_level((10770, 0x5000)) == 80 and tb.byte_level((10770, 0xFF02)) == 100   # capped
+    assert tb.byte_level((10770, 2)) is None and tb.byte_level((2322, 0x5002)) is None and tb.byte_level(None) is None
+    assert tb.slot_frame({"76": (10770, 0x5002)}) == (10770, 2)
+    assert tb.slot_frame({"76": (10770, 0x5000)}) is None and tb.slot_frame({"76": (10770, 0x5007)}) is None
+    assert tb.slot_frame({"76": (10770, 2)}) is None and tb.slot_frame({}) is None   # a plain iBeacon's minor
+    assert tb.slot_frame({"76": (10770, 0x5002), "65535": (M, 9)}) == (M, 9)          # a collar's own frame first
+    tag = "E3:92:35:B7:43:0A"
+    infos = {tag: NS(service_data={}, manufacturer_data={76: frame(0x5000)}, time=99.0)}
+    bluetooth = NS(async_last_service_info=lambda h, a, c: infos.get(a))
+    monkeypatch.setitem(sys.modules, "homeassistant.components.bluetooth", bluetooth)
+    monkeypatch.setattr(comps, "bluetooth", bluetooth, raising=False)
+    devices = {tag.lower(): {"slug": "nrf"}}
+    assert tb.levels_now(None, devices) == {"nrf": 80}
+    assert tb.beacons_now(None, devices, now_mono=100.0) == {"nrf": {"minors": {"76": 0x5000}, "age": 1.0, "holy": True}}
+    infos[tag].manufacturer_data = {76: frame(0x4F02)}
+    assert tb.levels_now(None, devices) == {"nrf": 79}
+    assert tb.beacons_now(None, devices, now_mono=100.0) == {
+        "nrf": {"minors": {"76": 0x4F02}, "age": 1.0, "seen": [2], "slots": [[10770, 2]], "holy": True}}
+    assert sextant._activity("nrf", tb.beacons_now(None, devices, now_mono=100.0)["nrf"]) == "shake"
+    # This packet's own frame, from either company; another tag's standard frame is not one.
+    raw = lambda company, f: bytes([2, 1, 6, 3 + len(f), 0xFF]) + company.to_bytes(2, "little") + f
+    assert tb.packet_frame(NS(raw=raw(0x4C, frame(0x5003)), manufacturer_data={})) == (10770, 3)
+    assert tb.packet_frame(NS(raw=raw(0x4C, frame(0x5000)), manufacturer_data={})) is None
+    assert tb.packet_frame(NS(raw=raw(0x4C, frame(0x5003, 2322)), manufacturer_data={})) is None
+    assert tb.packet_frame(NS(raw=None, manufacturer_data={76: frame(0x5001)})) == (10770, 1)
+    # Heard from every receiver once tracked, like a collar: the frame log gets its packets.
+    tb.COLLARS[tag] = "nrf"
+    monkeypatch.setattr(tb, "FRESH", {})
+    row = tb.frame_row(NS(address=tag, raw=raw(0x4C, frame(0x5003)), manufacturer_data={}, service_data={}, time=99.5,
+                          source="p", rssi=-60), {}, 1.0)
+    assert (row["major"], row["minor"]) == (10770, 3) and tb.FRESH[tag] == ((10770, 3), 99.5)
+    tb.watch({})
+
+
 def test_a_collar_no_longer_tracked_stops_being_heard(monkeypatch):
     monkeypatch.setattr(tb, "FRESH", {"DA:36:EE:88:7B:DA": ((M, 1), 5.0)})
     cancelled = []
