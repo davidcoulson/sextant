@@ -4155,6 +4155,52 @@ def test_a_parked_thing_leaves_only_when_its_point_moves_well_away():
     assert 670 + sextant.PARK_OUTVOTED_SECS <= first <= 670 + sextant.PARK_OUTVOTED_SECS + 30   # from 670, 2 m over
 
 
+def test_a_tags_own_motion_ends_parking_and_its_stillness_keeps_it():
+    """A bag on a tag with motion slots: carried, it follows the usual rules at once; knocked, it stays;
+    still, no creep takes it out of its room, but a room with no evidence left lets it go."""
+    rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False),
+             ("Foyer", Polygon([(400, 0), (1200, 0), (1200, 400), (400, 400)]), 5.0, False)]
+    lay = {"tuning": {"zone_lock_warmup_secs": 0.0}}
+
+    def parked_bag():
+        sextant._zone_state.clear()
+
+        def elect(px, t, sigma=5.0, **tag):
+            return sextant._elect_zone("e", "F", "Kitchen" if px < 400 else "Foyer", Point(px, 200.0),
+                                       _kf(px, 200.0, sigma_px=sigma), rooms, 100.0, lay, now=float(t), parks=True, **tag)
+        for t in range(0, 65, 5):
+            zone, locked, _speed = elect(300, t)
+        assert (zone, locked) == ("Kitchen", True)
+        return elect
+
+    def left(elect, **tag):
+        return next((t - 65 for t in range(65, 665, 5) if elect(750, t, **tag)[0] == "Foyer"), None)
+    quiet, carried = left(parked_bag()), left(parked_bag(), moving=True)
+    assert 60 <= quiet <= 70 and carried <= 25                            # no motion slots: as before
+
+    elect = parked_bag()                                                  # a knock, and one stray fix with it
+    assert elect(300, 65, moving=True)[:2] == ("Kitchen", False)
+    assert elect(750, 70)[0] == "Kitchen"
+    assert all(elect(300, t)[0] == "Kitchen" for t in range(75, 120, 5))
+    assert elect(300, 120)[1]                                             # parked again
+
+    elect = parked_bag()                                                  # its point 3.5 m off, split between the rooms
+    assert {elect(650, t, sigma=400.0, still=True)[0] for t in range(65, 665, 5)} == {"Kitchen"}
+    elect = parked_bag()
+    assert "Foyer" in {elect(650, t, sigma=400.0)[0] for t in range(65, 665, 5)}
+    assert sextant.PARK_OUTVOTED_SECS <= left(parked_bag(), still=True) <= 600   # no evidence left: let go
+
+
+def test_the_nrf54_tags_frame_says_still_moving_and_fast():
+    """The advert rechargeable-tag's firmware sends (home-presence-guide), battery 80 %, any movement peak."""
+    from sextant import tag_battery
+    for slot, kind in ((1, "still"), (2, "shake"), (3, "fall")):
+        for peak in (0, 25, 255):
+            data = {0x4C: bytes.fromhex("0215ca77a60054154c1590000000000000012a12") + bytes([80, slot, peak])}
+            frame = tag_battery.byte_frame(data)
+            assert tag_battery.byte_level(frame) == 80 and tag_battery.SLOTS[tag_battery.byte_slot(frame)] == kind
+
+
 def test_a_thing_is_unattended_with_no_person_on_its_floor():
     from types import SimpleNamespace as NS
     hass = NS(states=NS(get={}.get))

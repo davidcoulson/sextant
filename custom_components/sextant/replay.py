@@ -134,6 +134,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
                                      closed=set(r.get("closed") or ()),
                                      still=still_hold(r["ent"], r.get("activity"), r["t"], lay, Point(x, y), scale, r["floor"]),
                                      parks=(lay.get("thing_classes") or {}).get(r["ent"]) in core.UNATTENDED_CLASSES,
+                                     moving=r.get("activity") in core.TAG_MOVED,
                                      near_point=near, claim=claim, proxied=proxied)
         last[r["ent"]] = zone
         out.setdefault(r["ent"], []).append((r["t"], r["floor"], zone))
