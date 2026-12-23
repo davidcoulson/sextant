@@ -82,6 +82,15 @@ def byte_slot(frame):
     return slot if slot in SLOTS else None
 
 
+def byte_peak(manufacturer_data) -> int | None:
+    """The motion peak, in mg, a byte_frame tag sends in its frame's last byte: 8 mg a step, the
+    highest of its last seconds. That byte is the iBeacon's measured power, which nothing here
+    reads; a tag flashed before 2026-12-23 still sends its power there. None for any other frame."""
+    if byte_frame(manufacturer_data) is None:
+        return None
+    return bytes(manufacturer_data[APPLE])[22] * 8
+
+
 def _packet_data(info) -> dict:
     """{company: bytes} of the manufacturer data this very packet carries. Home Assistant merges a
     receiver's manufacturer data across packets, so a scan response would repeat an old frame; the
@@ -179,6 +188,8 @@ def beacons_now(hass, devices, now_mono=None) -> dict:
                 out[slug]["slots"] = [list(f) for f in sorted(seen)]
             if str(address).upper() in HOLY:
                 out[slug]["holy"] = True
+            if (peak := PEAK.get(str(address).upper())) and now_mono - peak[1] <= SEEN_FRESH_S:
+                out[slug]["mg"] = peak[0]   # logged only
     return out
 
 
@@ -194,6 +205,7 @@ _COMPANY = 0xFFFF   # Holy-IoT sends its iBeacon frames under 0xFFFF
 SEEN_FRESH_S = 30.0  # the cached frame counts as heard this cycle only while its advert is this recent
 FRESH: dict = {}     # address (upper case) -> ((major, minor), monotonic time) of its newest frame from any receiver
                      # (None for a byte_frame that tells no slot)
+PEAK: dict = {}      # address (upper case) -> (mg, monotonic time): byte_peak of its newest packet from any receiver
 HOLY: set = set()    # addresses (upper case) whose scan response has shown the Holy-IoT layout; never cleared,
                      # a fact about the MAC: a cycle without it read Leela's Shake as plain moving (2026-11-28)
 _SUBS: dict = {}     # address (upper case) -> cancel, for the per-address callbacks below
@@ -224,6 +236,8 @@ def watch(devices) -> None:
         del SEEN[gone]
     for gone in FRESH.keys() - COLLARS.keys():
         del FRESH[gone]
+    for gone in PEAK.keys() - COLLARS.keys():
+        del PEAK[gone]
     for gone in _SUBS.keys() - COLLARS.keys():
         if cancel := _SUBS.pop(gone):
             cancel()
@@ -240,6 +254,9 @@ def frame_row(info, last: dict, now: float):
         HOLY.add(address)   # often a scan response, which carries no frame (a byte_frame tag: beacons_now)
     if slug is None:
         return None
+    if ((mg := byte_peak(_packet_data(info))) is not None and isinstance(heard := getattr(info, "time", None), (int, float))
+            and heard >= PEAK.get(address, (None, heard))[1]):
+        PEAK[address] = (mg, heard)
     if frame is None:
         # A byte_frame with no slot to tell is still the tag's newest word: its last slot is over.
         if (byte_frame(_packet_data(info)) is not None and isinstance(at := getattr(info, "time", None), (int, float))
@@ -305,6 +322,7 @@ def setup_frame_log(hass):
                 cancel()
         _SUBS.clear()
         FRESH.clear()
+        PEAK.clear()
         SEEN.clear()
         if timer[0]:
             timer[0].cancel()
