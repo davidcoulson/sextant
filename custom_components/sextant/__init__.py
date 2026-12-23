@@ -878,6 +878,13 @@ def _activity(entity, beacon):
     return "still" if set(seen) == {still} else "moving"
 
 
+def _slot_says(activity, beacon):
+    """``activity`` when this cycle's ``beacon`` named it by a motion slot (tag_battery.SLOTS); None when it was
+    only learned from the tag's changing minors, which is too weak to park or unpark a thing (_elect_zone)."""
+    slots = (beacon or {}).get("slots") or () if (beacon or {}).get("holy") else ()
+    return activity if any(tuple(f) in tag_battery.SLOTS for f in slots) else None
+
+
 def _collar_seen(entity, activity, now, age=None):
     """Keep the still run _collar_holds_floor reads, from this cycle's collar activity (None: no frame, no change).
     ``age`` (s) is that of the collar's latest packet: a cached frame is not a new hearing."""
@@ -1304,7 +1311,8 @@ TUNING_SPEC = {
     # park_move_m from there for park_move_secs. Its fit creeps across a room line
     # with no speed at all (2026-12-01 night: a laptop 1.3 m into the foyer, a bag
     # 5 m out of the kitchen), but no creep held 3 m for 40 s. 0 m = off. A tag with
-    # motion slots ends it sooner by moving, and is not let go by distance while still.
+    # motion slots ends it sooner by moving, and while the still hold is on (up to
+    # motion_hold_release_m) distance does not let it go.
     "park_move_m": (3.0, float, 0.0, 20.0),
     "park_move_secs": (60.0, float, 0.0, 3600.0),
     # How long a thing may go unheard before the Live page draws it as a
@@ -4296,7 +4304,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             still=_still_hold(entity, activity, now, layout, test_point, scale, floor=lowest_floor_name),
             unattended=_unattended(hass, layout, entity, lowest_floor_name, now),
             parks=(layout.get("thing_classes") or {}).get(entity) in UNATTENDED_CLASSES,
-            moving=activity in TAG_MOVED,
+            slot=_slot_says(activity, _tag_beacons.get(entity)),
             near_point=(Point(*min(weighted, key=lambda pt: pt[2])[:2])
                         if weighted and (layout.get("thing_classes") or {}).get(entity) in ("phone", "watch") else None),
             claim=claim, proxied=proxied,
@@ -8836,7 +8844,7 @@ def _cross_still_hold(entity, cross, dot_room, locked, speed, layout, now):
     return True
 
 
-def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, scale, layout, now=None, hold=False, anchor_point=None, closed=(), new_floor=False, doors_shut=None, still=False, unattended=False, parks=False, moving=False, near_point=None, claim=None, proxied=()):
+def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, scale, layout, now=None, hold=False, anchor_point=None, closed=(), new_floor=False, doors_shut=None, still=False, unattended=False, parks=False, slot=None, near_point=None, claim=None, proxied=()):
     """The zone to PUBLISH for a thing this cycle. Returns
     (zone, locked, speed_m_s).
 
@@ -9174,7 +9182,7 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     inset = _tuning(layout, "zone_anchor_inset_m")
     lone_secs = _tuning(layout, "unattended_move_secs") if unattended else 0.0
     park_px = _tuning(layout, "park_move_m") * (scale if isinstance(scale, (int, float)) and scale > 0 else 1.0)
-    if parks and moving:   # its own motion sensor felt it: not put down. The usual rules now say where it is.
+    if parks and park_px > 0 and slot in TAG_MOVED:   # its own motion sensor felt it: not put down. The usual rules now say where it is.
         st.update(locked=False, still_since=None, outvoted_since=None, park=None, park_away=None)
     if parks and st["locked"] and not st.get("park"):   # locked before parking existed (a reload)
         st["park"], st["park_away"] = [center[0], center[1]], None
@@ -9266,8 +9274,8 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
         # reading must be away: one far fix does not start a clock the creep keeps.
         gap = math.hypot(center[0] - st["park"][0], center[1] - st["park"][1])
         st["park_away"] = (st.get("park_away") or now) if gap > park_px else None
-        # A tag that says it is still was not carried off, however far its point creeps.
-        moved = not still and st["park_away"] is not None and now - st["park_away"] >= _tuning(layout, "park_move_secs")
+        # Its motion slot says still: not carried off (_still_hold ends past motion_hold_release_m).
+        moved = not (still and slot == "still") and st["park_away"] is not None and now - st["park_away"] >= _tuning(layout, "park_move_secs")
         # A wrong room, or a real move under park_move_m, still ends: the room with
         # all but no evidence for PARK_OUTVOTED_SECS (overnight blips lasted 1-3 min).
         st["outvoted_since"] = (st["outvoted_since"] or now) if probs.get(incumbent, 0.0) < ZONE_OUTVOTED_SHARE else None
@@ -9833,7 +9841,7 @@ def _geometry_array(geoms):
 # clock are different thresholds and a fix resting on the margin resolves one
 # way or the other instead of stalling forever. See _elect_zone.
 ZONE_AWAY_RESET_FRACTION = 0.5
-TAG_MOVED = frozenset({"shake", "fall"})   # a tag's own motion slots; "moving" is only learned from its minors
+TAG_MOVED = frozenset({"shake", "fall"})   # the motion slots that say a tag moved (_slot_says)
 PARK_OUTVOTED_SECS = 300.0   # a parked thing's room with all but no evidence this long lets it go
 # A locked zone holding less than this share of the smoothed membership
 # evidence has been left, whatever the distance margin says (see _elect_zone).

@@ -43,7 +43,7 @@ def load_rows(dirpath: str, hours: float, now: float | None = None) -> list:
     rows = []
     for r in election_log.iter_rows(dirpath, since):
         if r.get("cords") and r.get("floor") and r.get("zone_raw"):
-            rows.append({k: r.get(k) for k in ("t", "ent", "floor", "cords", "zone_raw", "zone", "anchor", "rms_m", "speed", "activity", "closed", "floor_cands", "floors")})
+            rows.append({k: r.get(k) for k in ("t", "ent", "floor", "cords", "zone_raw", "zone", "anchor", "rms_m", "speed", "activity", "beacon", "closed", "floor_cands", "floors")})
     rows.sort(key=lambda r: r["t"])
     return rows
 
@@ -134,7 +134,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
                                      closed=set(r.get("closed") or ()),
                                      still=still_hold(r["ent"], r.get("activity"), r["t"], lay, Point(x, y), scale, r["floor"]),
                                      parks=(lay.get("thing_classes") or {}).get(r["ent"]) in core.UNATTENDED_CLASSES,
-                                     moving=r.get("activity") in core.TAG_MOVED,
+                                     slot=core._slot_says(r.get("activity"), r.get("beacon")),
                                      near_point=near, claim=claim, proxied=proxied)
         last[r["ent"]] = zone
         out.setdefault(r["ent"], []).append((r["t"], r["floor"], zone))

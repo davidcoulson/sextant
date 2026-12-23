@@ -55,6 +55,7 @@ def test_load_rows_keeps_the_window_and_skips_what_cannot_be_replayed(tmp_path):
     rows = replay.load_rows(str(tmp_path), 6, now=now)
     assert [r["t"] for r in rows] == [now - 600] and "radii_n" not in rows[0]
     assert replay.load_rows(str(tmp_path / "missing"), 6, now=now) == []
+    assert all("beacon" in r for r in rows)   # what the tag's motion slot said (_slot_says)
 
 
 def test_cross_floor_replay_measures_both_fixes():
