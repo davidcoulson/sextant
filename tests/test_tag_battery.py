@@ -252,6 +252,11 @@ def test_a_two_byte_minor_gives_the_battery_and_the_slot(monkeypatch):
     peak(3, 103.5)   # an older packet, heard late
     assert tb.PEAK[tag] == (200, 104.0)
     assert tb.beacons_now(None, devices, now_mono=105.0)["nrf"]["mg"] == 200
+    subs[tag](NS(address=tag, raw=raw(0x4C, frame(0x5002, last=40)), manufacturer_data={}, service_data={}, time=104.5,
+                 source="p", rssi=-60))
+    assert tb.PEAK[tag] == (320, 104.5)   # a packet that tells a slot carries the peak too
+    peak(0, 104.8)
+    assert tb.beacons_now(None, devices, now_mono=105.0)["nrf"]["mg"] == 0   # no movement is a reading, not a gap
     assert "mg" not in tb.beacons_now(None, devices, now_mono=104.0 + tb.SEEN_FRESH_S + 1)["nrf"]   # not heard lately
     tb.watch({})
     assert tb.PEAK == {}
