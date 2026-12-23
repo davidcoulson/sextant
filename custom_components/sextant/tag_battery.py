@@ -55,22 +55,54 @@ def ibeacon_minors(manufacturer_data) -> dict:
 # whose numbering it is, so a collar that uses minors 1-3 for something else takes another major.
 # Only for frames under 0xFFFF from a tag whose scan response has the Holy-IoT layout (is_holy_iot).
 SLOTS = {(10770, 1): "still", (10770, 2): "shake", (10770, 3): "fall"}
+APPLE = 0x004C      # a standard iBeacon frame's company
+BYTE_UUID = bytes.fromhex("ca77a600")   # how the proximity UUID of a tag in byte layout starts
+
+
+def byte_frame(manufacturer_data):
+    """(major, minor) of a tag's standard iBeacon frame in byte layout, else None: SLOTS' major, a
+    UUID that starts BYTE_UUID, and a minor of two bytes, the battery level on top and the motion
+    slot below (a tag built here, 2026-12-22). Any other iBeacon's minor is its own business."""
+    data = bytes((manufacturer_data or {}).get(APPLE) or b"")
+    if len(data) != 23 or data[:2] != b"\x02\x15" or data[2:2 + len(BYTE_UUID)] != BYTE_UUID:
+        return None
+    major, minor = int.from_bytes(data[18:20], "big"), int.from_bytes(data[20:22], "big")
+    return (major, minor) if major == 10770 else None
+
+
+def byte_level(frame) -> int | None:
+    """The battery percentage a byte_frame gives; None without a frame or with a top byte of 0."""
+    return min(frame[1] >> 8, 100) if frame and frame[1] >> 8 else None
+
+
+def byte_slot(frame):
+    """A byte_frame's slot as SLOTS has it, (major, slot); None for a slot it does not know
+    (0: no motion to tell)."""
+    slot = (frame[0], frame[1] & 0xFF) if frame else None
+    return slot if slot in SLOTS else None
+
+
+def _packet_data(info) -> dict:
+    """{company: bytes} of the manufacturer data this very packet carries. Home Assistant merges a
+    receiver's manufacturer data across packets, so a scan response would repeat an old frame; the
+    raw bytes (AD structures, where the receiver gives them) hold only this packet's."""
+    raw = getattr(info, "raw", None)
+    if not isinstance(raw, (bytes, bytearray)):
+        return dict(info.manufacturer_data or {})
+    out, i = {}, 0
+    while i < len(raw) and (n := raw[i]):
+        ad = raw[i + 1:i + 1 + n]
+        if len(ad) >= 3 and ad[0] == 0xFF:
+            out.setdefault(int.from_bytes(ad[1:3], "little"), ad[3:])
+        i += 1 + n
+    return out
 
 
 def packet_frame(info):
-    """The 0xFFFF iBeacon (major, minor) this very packet carries. Home Assistant merges a receiver's
-    manufacturer data across packets, so a scan response would repeat an old frame; the raw
-    bytes (AD structures, where the receiver gives them) hold only this packet's."""
-    raw = getattr(info, "raw", None)
-    if not isinstance(raw, (bytes, bytearray)):
-        return ibeacon_frames({_COMPANY: (info.manufacturer_data or {}).get(_COMPANY) or b""}).get(str(_COMPANY))
-    i = 0
-    while i < len(raw) and (n := raw[i]):
-        ad = raw[i + 1:i + 1 + n]
-        if len(ad) >= 3 and ad[0] == 0xFF and int.from_bytes(ad[1:3], "little") == _COMPANY:
-            return ibeacon_frames({_COMPANY: ad[3:]}).get(str(_COMPANY))
-        i += 1 + n
-    return None
+    """The motion frame this very packet carries (_packet_data): a 0xFFFF iBeacon's (major, minor),
+    else a byte_frame's slot."""
+    data = _packet_data(info)
+    return ibeacon_frames({_COMPANY: data.get(_COMPANY) or b""}).get(str(_COMPANY)) or byte_slot(byte_frame(data))
 
 
 def _last_infos(hass, devices):
@@ -95,14 +127,21 @@ def _last_infos(hass, devices):
 
 def levels_now(hass, devices) -> dict:
     """{slug: level} for each tracked device whose latest advert says one."""
-    return {slug: pct for slug, address, info in _last_infos(hass, devices)
-            if (pct := level(info.service_data, address)) is not None}
+    out = {}
+    for slug, address, info in _last_infos(hass, devices):
+        pct = level(info.service_data, address)
+        if pct is None:
+            pct = byte_level(byte_frame(getattr(info, "manufacturer_data", None)))
+        if pct is not None:
+            out[slug] = pct
+    return out
 
 
 def beacons_now(hass, devices, now_mono=None) -> dict:
     """{slug: {"minors": {company: minor}, "age": s}} for each tracked device whose latest advert
-    holds an iBeacon frame; with "seen" (the 0xFFFF minors heard) and "slots" (those frames'
-    [major, minor]) when there are any, and "holy": True once it has shown the Holy-IoT layout. Home Assistant replaces a company's frame with each new advert, so the
+    holds an iBeacon frame; with "seen" (the motion frames' minors heard) and "slots" (those frames'
+    [major, minor]) when there are any, and "holy": True once it has shown the Holy-IoT layout or a
+    byte_frame, so its slots are SLOTS'. Home Assistant replaces a company's frame with each new advert, so the
     minor is the collar's latest; age is that of its latest packet of any kind (a scan response,
     which carries no frame, renews it too). Read once a cycle, so a Shake or Fall burst shorter
     than a cycle can be missed: give the slot 20 s or more."""
@@ -111,19 +150,24 @@ def beacons_now(hass, devices, now_mono=None) -> dict:
     for slug, address, info in _last_infos(hass, devices):
         seen = SEEN.pop(str(address).upper(), set())
         frames = ibeacon_frames(getattr(info, "manufacturer_data", None))
+        ours = byte_frame(getattr(info, "manufacturer_data", None))
         at = getattr(info, "time", None)
-        if is_holy_iot(getattr(info, "service_data", None), address):
+        if ours is not None or is_holy_iot(getattr(info, "service_data", None), address):
             HOLY.add(str(address).upper())   # kept: the scan response that shows it is not in every advert
-        if str(_COMPANY) in frames:
+        if ours is not None or str(_COMPANY) in frames:
             _hear_every_receiver(hass, address)
         # Home Assistant keeps a strong receiver's advert for up to 15 min after it stops hearing
         # the collar (Leela asleep, 2026-11-28); a weaker receiver's newer frame is the latest.
         # Heard from every receiver, FRESH has the kept one's frames too, and only real frames.
         if (newer := FRESH.get(str(address).upper())) and (
                 _SUBS.get(str(address).upper()) or not isinstance(at, (int, float)) or newer[1] > at):
-            frames, at = {**frames, str(_COMPANY): newer[0]}, newer[1]
+            now, at = newer[0], newer[1]
+            if ours is None:
+                frames = {**frames, str(_COMPANY): now}
+        else:
+            now = frames.get(str(_COMPANY)) or byte_slot(ours)
         fresh = not isinstance(at, (int, float)) or now_mono - at <= SEEN_FRESH_S
-        if (now := frames.get(str(_COMPANY))) is not None and fresh:
+        if now is not None and fresh:
             seen = seen | {now}
         if frames or seen:
             out[slug] = {"minors": {c: f[1] for c, f in frames.items()},
@@ -149,6 +193,7 @@ LOG_HOURS = 48.0
 _COMPANY = 0xFFFF   # Holy-IoT sends its iBeacon frames under 0xFFFF
 SEEN_FRESH_S = 30.0  # the cached frame counts as heard this cycle only while its advert is this recent
 FRESH: dict = {}     # address (upper case) -> ((major, minor), monotonic time) of its newest frame from any receiver
+                     # (None for a byte_frame that tells no slot)
 HOLY: set = set()    # addresses (upper case) whose scan response has shown the Holy-IoT layout; never cleared,
                      # a fact about the MAC: a cycle without it read Leela's Shake as plain moving (2026-11-28)
 _SUBS: dict = {}     # address (upper case) -> cancel, for the per-address callbacks below
@@ -192,8 +237,14 @@ def frame_row(info, last: dict, now: float):
     slug = COLLARS.get(address)
     frame = packet_frame(info)
     if slug is not None and is_holy_iot(getattr(info, "service_data", None), address):
-        HOLY.add(address)   # often a scan response, which carries no frame
-    if slug is None or frame is None:
+        HOLY.add(address)   # often a scan response, which carries no frame (a byte_frame tag: beacons_now)
+    if slug is None:
+        return None
+    if frame is None:
+        # A byte_frame with no slot to tell is still the tag's newest word: its last slot is over.
+        if (byte_frame(_packet_data(info)) is not None and isinstance(at := getattr(info, "time", None), (int, float))
+                and at >= FRESH.get(address, (None, at))[1]):
+            FRESH[address] = (None, at)
         return None
     SEEN.setdefault(address, set()).add(frame)
     if isinstance(at := getattr(info, "time", None), (int, float)) and at >= FRESH.get(address, (None, at))[1]:
