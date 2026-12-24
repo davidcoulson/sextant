@@ -116,6 +116,21 @@ class _Entries:
         return all(e.state is sextant.ConfigEntryState.LOADED for e in self.entries)
 
 
+def _stub_loader(hass, monkeypatch):
+    """Home Assistant's cached record of the integration: "old" until a reload swaps in the rescan."""
+    hass.data[sextant.DATA_INTEGRATIONS] = {"reloadme": "old-record"}
+    hass.data[sextant.DATA_CUSTOM_COMPONENTS] = {"stale": True}
+    hass.invalidated = []
+    hass.found = found = {"reloadme": "new-record"}
+
+    async def rescan(h):
+        assert sextant.DATA_CUSTOM_COMPONENTS not in h.data  # the cache is dropped first
+        return found
+
+    monkeypatch.setattr(sextant, "async_get_custom_components", rescan)
+    monkeypatch.setattr(sextant, "async_invalidate_translations", lambda h, domains: hass.invalidated.append(domains))
+
+
 def _reload_fixture(tmp_path, monkeypatch):
     """A fake integration "reloadme" that stands in for sextant, so the real files are never edited."""
     import asyncio
@@ -146,6 +161,7 @@ def _reload_fixture(tmp_path, monkeypatch):
     asyncio.run(hass.config_entries.async_setup("x"))
     assert entry.running == 1
     old = sys.modules["reloadme"]
+    _stub_loader(hass, monkeypatch)
 
     def reload():
         asyncio.run(sextant._reload_code_once(hass))
@@ -589,8 +605,11 @@ def _addon_fixture(tmp_path, monkeypatch):
     assert addon.running == 1
     hass.data.update({
         "components": {"reloadme": object(), ADDON: object(), f"{ADDON}.sensor": object(), f"{ADDON}_two": object()},
-        "integrations": {ADDON: types.SimpleNamespace(version="1.0.0")},   # Home Assistant's, from its start
+        "integrations": {"reloadme": "old-record", ADDON: types.SimpleNamespace(version="1.0.0")},   # Home Assistant's, from its start
         "sextant": {"api": object()}, "sextant_sensors": {}, ADDON: "its own", f"{ADDON}_x": "its own"})
+
+    hass.found[ADDON] = types.SimpleNamespace(version="rescanned")
+    del hass.data[sextant.DATA_CUSTOM_COMPONENTS]   # a cache of the whole folder's scan: any reload drops it
 
     handlers = {}
     monkeypatch.setattr(sextant, "async_register_admin_service",
@@ -979,3 +998,132 @@ def test_the_action_offers_every_integration_of_the_family():
     text = (Path(sextant.__file__).parent / "services.yaml").read_text()
     section = text.partition("\nreload_code:")[2].partition("\nrecord_cycles:")[0]
     assert [line.strip()[2:] for line in section.splitlines() if line.strip().startswith("- ")] == list(FAMILY)
+
+
+def test_a_reload_swaps_in_the_rescanned_integration_record(tmp_path, monkeypatch):
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    write("sub.py", "VALUE = 2\n")
+    reload()
+    assert hass.data[sextant.DATA_INTEGRATIONS]["reloadme"] == "new-record"
+    assert hass.invalidated == [{"reloadme"}]
+
+
+def test_a_domain_missing_from_the_rescan_changes_nothing(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    hass.found.clear()
+    with pytest.raises(Exception, match="does not accept the files"):
+        reload()
+    assert entry.state is sextant.ConfigEntryState.LOADED and sys.modules["reloadme"] is old
+    assert hass.data[sextant.DATA_INTEGRATIONS]["reloadme"] == "old-record"
+
+
+def test_a_rollback_restores_the_old_integration_record(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    write("sub.py", "VALUE = no_such_name\n")
+    with pytest.raises(Exception, match="previous code is running again"):
+        reload()
+    assert hass.data[sextant.DATA_INTEGRATIONS]["reloadme"] == "old-record"
+
+
+def _records(house):
+    return dict(house.hass.data[sextant.DATA_INTEGRATIONS])
+
+
+def _watch_scans(house, monkeypatch, during=lambda: None):
+    """Count the rescans; ``during`` is what else happens in Home Assistant meanwhile."""
+    scans = []
+
+    async def rescan(hass):
+        assert sextant.DATA_CUSTOM_COMPONENTS not in hass.data
+        scans.append(1)
+        during()
+        return house.hass.found
+
+    house.hass.data[sextant.DATA_CUSTOM_COMPONENTS] = {"stale": True}
+    monkeypatch.setattr(sextant, "async_get_custom_components", rescan)
+    return scans
+
+
+@pytest.mark.parametrize("state", ["LOADED", *IDLE])
+def test_an_add_on_reload_swaps_in_its_own_rescanned_record(tmp_path, monkeypatch, state):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    house.addon.state = sextant.ConfigEntryState[state]
+    old = _records(house)
+    scans = _watch_scans(house, monkeypatch)
+    seen = []
+    real = sextant._import_code
+    monkeypatch.setattr(sextant, "_import_code", lambda package: (seen.append((_records(house), list(house.hass.invalidated))), real(package)))
+    house.call(integration=ADDON)
+    new = {**old, ADDON: house.hass.found[ADDON]}
+    assert scans == [1] and seen == [(new, [{ADDON}])]   # in place before the new code is imported
+    assert _records(house) == new and house.hass.invalidated == [{ADDON}]
+
+
+def test_an_add_on_with_no_record_yet_gets_one(tmp_path, monkeypatch):
+    house = _idle(tmp_path, monkeypatch, "SETUP_ERROR")
+    del house.hass.data[sextant.DATA_INTEGRATIONS][ADDON]   # Home Assistant drops the record of one it did not find
+    house.call(integration=ADDON)
+    assert _records(house) == {"reloadme": "old-record", ADDON: house.hass.found[ADDON]}
+
+
+@pytest.mark.parametrize("name, text", [("sub.py", "VALUE = no_such_name\n"), ("__init__.py", "def setup():\n    raise RuntimeError\n")])
+def test_a_failed_add_on_reload_puts_its_old_record_back(tmp_path, monkeypatch, name, text):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    old = _records(house)
+    during = []
+    real = house.entries.async_setup
+
+    async def setup(entry_id):
+        during.append(_records(house))
+        return await real(entry_id)
+
+    house.entries.async_setup = setup
+    house.write(name, text)
+    with pytest.raises(sextant.HomeAssistantError, match="previous code is running again"):
+        house.call(integration=ADDON)
+    assert during[-1] == _records(house) == old   # back before the old code is set up
+    assert house.hass.invalidated == [{ADDON}, {ADDON}]
+
+
+@pytest.mark.parametrize("why", ["SETUP_IN_PROGRESS", "UNLOAD_IN_PROGRESS", "MIGRATION_ERROR", "FAILED_UNLOAD", "package", "entry"])
+def test_a_refused_add_on_reload_rescans_nothing(tmp_path, monkeypatch, why):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    if why == "package":
+        house.root.rename(tmp_path / "elsewhere")
+    elif why == "entry":
+        house.entries.entries.remove(house.addon)
+    else:
+        house.addon.state = sextant.ConfigEntryState[why]
+    old = _records(house)
+    scans = _watch_scans(house, monkeypatch)
+    with pytest.raises(sextant.HomeAssistantError):
+        house.call(integration=ADDON)
+    assert scans == [] and house.hass.data[sextant.DATA_CUSTOM_COMPONENTS] == {"stale": True}
+    assert _records(house) == old and house.hass.invalidated == []
+
+
+def test_an_add_on_that_gets_busy_during_the_rescan_is_refused_with_nothing_dropped(tmp_path, monkeypatch):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    old = _records(house)
+    _watch_scans(house, monkeypatch, lambda: setattr(house.addon, "state", sextant.ConfigEntryState.UNLOAD_IN_PROGRESS))
+    with pytest.raises(sextant.HomeAssistantError, match=BUSY):
+        house.call(integration=ADDON)
+    assert house.entries.calls == [] and sys.modules[PACKAGE] is house.module
+    assert _records(house) == old and house.hass.invalidated == []
+
+
+@pytest.mark.parametrize("state, says", [("LOADED", "The running code is unchanged$"),
+                                         ("SETUP_ERROR", f"It was not running. Fix it and .* with integration: {ADDON}$")])
+def test_an_add_on_missing_from_the_rescan_changes_nothing(tmp_path, monkeypatch, state, says):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    house.addon.state = sextant.ConfigEntryState[state]
+    old = _records(house)
+    del house.hass.found[ADDON]
+    with pytest.raises(sextant.HomeAssistantError, match=f"^{ADDON} was not reloaded: Home Assistant does not accept the files on disk.*{says}"):
+        house.call(integration=ADDON)
+    assert house.entries.calls == [] and sys.modules[PACKAGE] is house.module
+    assert _records(house) == old and house.hass.invalidated == []
