@@ -15,7 +15,9 @@ BERMUDA_FEATURES = frozenset({
     "device_management", "rssi_history", "rssi_history_columns", "rssi_offsets", "scanner_ranging", "scanners",
     "tile_identity", "tracked_devices", "tracked_only",
 })
-# The first release with all of them, which the notice says to update to. Raise it with the list above.
+# The first release with all of them, which the notice says to update to: the oldest tag of the fork whose api.py
+# lists every one in SNAPSHOT_FEATURES. Work it out again when the list above changes, or a fork that is new
+# enough by this but lacks the added feature is told to restart, which would not help.
 MIN_BERMUDA_FORK = "2026.12.16.1"
 BERMUDA_URL = "https://github.com/davidcoulson/bermuda"
 

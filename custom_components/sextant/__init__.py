@@ -31,7 +31,7 @@ from .solver_numpy import fit_point
 import voluptuous as vol
 from homeassistant.core import ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryChange, ConfigEntryState
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 import logging
@@ -11914,12 +11914,11 @@ async def _check_bermuda(hass) -> None:
         # Only for the notice's text. Read first, so nothing changes between the verdict and the notice.
         installed = await hass.async_add_executor_job(
             requires.read_manifest_version, hass.config.path("custom_components/bermuda/manifest.json"))
-        api = bermuda_source._bermuda_api()
-        if not hass.config_entries.async_entries("bermuda"):
+        if not hass.config_entries.async_entries("bermuda"):   # first: asking for the API imports it, on the event loop
             state = "missing"
         # Only the fork has the API module; the original Bermuda gets no notice. Judged by what the loaded
         # code offers: the version on disk may not be loaded yet, or not be a release's.
-        elif api is not None and not BERMUDA_FEATURES <= bermuda_source._features(api):
+        elif (api := bermuda_source._bermuda_api()) is not None and not BERMUDA_FEATURES <= bermuda_source._features(api):
             on_disk = requires.parse_version(installed)
             # The update is there but the old code still runs: updating again would not help.
             new_on_disk = on_disk is not None and on_disk >= requires.parse_version(MIN_BERMUDA_FORK)
@@ -11938,6 +11937,23 @@ async def async_setup_entry(hass, entry):
     # After an unload (reload_code, an options change) this runs first, and async_setup inside it.
     await cycle_recorder.async_open(hass, _CODE_VERSION)
     await _start_engine(hass)
+
+    @callback
+    def _on_entry_change(change, changed) -> None:
+        """Any integration's config entry was added, removed or changed state."""
+        if changed.domain == "bermuda":
+            # Not halfway through a load: that changes no verdict, and Bermuda's own code reload has dropped its
+            # modules there, so asking for its API would import them on the event loop.
+            if change is not ConfigEntryChange.UPDATED or changed.state not in (
+                    ConfigEntryState.NOT_LOADED, ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS):
+                entry.async_create_background_task(hass, _check_bermuda(hass), "sextant check bermuda")
+        elif change is ConfigEntryChange.REMOVED and changed.domain in FAMILY[1:]:
+            # Its sensors are the core's again, and a setup makes them. Home Assistant says this last, with the
+            # add-on's registry entries already gone, so their names are free. Its code may be gone too: it cannot ask.
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    # Before the platforms: the sensor platform asks what the add-ons own, and must hear of one removed after that.
+    entry.async_on_unload(async_dispatcher_connect(hass, config_entries.SIGNAL_CONFIG_ENTRY_CHANGED, _on_entry_change))
     # (the sensor platform removes legacy duplicated-name entities as it sets up)
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_update_options))
@@ -11947,14 +11963,11 @@ async def async_setup_entry(hass, entry):
     if (stop := tag_battery.setup_frame_log(hass)) is not None:
         entry.async_on_unload(stop)
 
-    async def _on_bermuda_change(event) -> None:
-        # hot_reload names the integration in "domain", component_loaded in "component".
-        if "bermuda" in (event.data.get("domain"), event.data.get("component")):
+    async def _on_hot_reload(event) -> None:
+        if event.data.get("domain") == "bermuda":
             await _check_bermuda(hass)
 
-    entry.async_on_unload(hass.bus.async_listen("hot_reload", _on_bermuda_change))
-    # Bermuda added, or set up, after Sextant.
-    entry.async_on_unload(hass.bus.async_listen("component_loaded", _on_bermuda_change))
+    entry.async_on_unload(hass.bus.async_listen("hot_reload", _on_hot_reload))
     # In the background: neither setup nor Home Assistant's start waits for it.
     entry.async_create_background_task(hass, _check_bermuda(hass), "sextant check bermuda")
 

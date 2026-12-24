@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import sextant
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange, ConfigEntryState
 from sextant import bermuda_source, requires
 from sextant.const import BERMUDA_FEATURES, MIN_BERMUDA_FORK
 
@@ -73,7 +74,9 @@ def house(tmp_path, monkeypatch):
     entry = _Entry()
     hass = _full_hass(tmp_path, entry)
     hass.data["sextant"] = {}
-    house = types.SimpleNamespace(hass=hass, entry=entry, version=MIN_BERMUDA_FORK, features=BERMUDA_FEATURES, listeners={})
+    house = types.SimpleNamespace(hass=hass, entry=entry, version=MIN_BERMUDA_FORK, features=BERMUDA_FEATURES, listeners={},
+                                  bermuda=[types.SimpleNamespace(domain="bermuda", state=ConfigEntryState.LOADED)])
+    hass.config_entries.async_entries = lambda domain: {"sextant": [entry], "bermuda": house.bermuda}.get(domain, [])
     hass.bus.async_listen = lambda event, cb: (house.listeners.update({event: cb}) or (lambda: house.listeners.pop(event, None)))
 
     async def register_panel(_hass, **kw):
@@ -88,8 +91,10 @@ def house(tmp_path, monkeypatch):
         run(sextant.async_unload_entry(hass, entry))
 
 
-def test_no_bermuda_is_an_error_notice(house):
-    house.hass.config_entries.async_entries = lambda domain: []
+def test_no_bermuda_is_an_error_notice(house, monkeypatch):
+    house.bermuda.clear()
+    # Asking for the fork's API imports it, on the event loop.
+    monkeypatch.setattr(bermuda_source, "_bermuda_api", lambda: pytest.fail("the API was asked for with no entry"))
     run(sextant._check_bermuda(house.hass))
     issue = issues(house.hass)[NOTICE]
     assert issue["translation_key"] == "needs_missing" and issue["severity"] == "error"
@@ -164,20 +169,45 @@ def test_a_bermuda_hot_reload_checks_again(house):
     assert issues(house.hass) == {}
     for stop in house.entry.on_unload:
         stop()
-    assert "hot_reload" not in house.listeners and "component_loaded" not in house.listeners
+    assert "hot_reload" not in house.listeners
 
 
-def test_bermuda_set_up_after_sextant_checks_again(house):
-    entries = house.hass.config_entries.async_entries
-    house.hass.config_entries.async_entries = lambda domain: []
+def _changed(house, change, domain="bermuda", state=ConfigEntryState.LOADED):
+    """Home Assistant says a config entry was added, removed or changed state."""
+    sextant.async_dispatcher_send(house.hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange[change],
+                                  types.SimpleNamespace(domain=domain, state=state))
+
+
+def test_a_change_of_bermudas_entry_checks_again(house):
     run(sextant.async_setup_entry(house.hass, house.entry))
-    assert issues(house.hass)[NOTICE]["translation_key"] == "needs_missing"
-    house.hass.config_entries.async_entries = entries
-    on_loaded = house.listeners["component_loaded"]
-    run(on_loaded(types.SimpleNamespace(data={"component": "light"})))
-    assert NOTICE in issues(house.hass), "another component's setup is not ours to act on"
-    run(on_loaded(types.SimpleNamespace(data={"component": "bermuda"})))
     assert issues(house.hass) == {}
+    entries, house.bermuda = house.bermuda, []
+    _changed(house, "REMOVED", domain="light")
+    assert issues(house.hass) == {}, "another integration's entry is not ours to act on"
+    _changed(house, "REMOVED", state=ConfigEntryState.NOT_LOADED)
+    assert issues(house.hass)[NOTICE]["translation_key"] == "needs_missing"
+    house.bermuda = entries
+    _changed(house, "ADDED", domain="light")
+    assert NOTICE in issues(house.hass)
+    _changed(house, "ADDED", state=ConfigEntryState.NOT_LOADED)
+    assert issues(house.hass) == {}
+
+    house.features = WITHOUT_COLUMNS   # loaded again, by an older copy
+    _changed(house, "UPDATED")
+    assert NOTICE in issues(house.hass)
+    house.features = BERMUDA_FEATURES
+    for stop in house.entry.on_unload:
+        stop()
+    _changed(house, "UPDATED")
+    assert NOTICE in issues(house.hass), "still listening after the unload"
+
+
+@pytest.mark.parametrize("state", ["NOT_LOADED", "SETUP_IN_PROGRESS", "UNLOAD_IN_PROGRESS"])
+def test_bermuda_between_two_states_is_not_asked_for_its_api(house, monkeypatch, state):
+    """Its own code reload drops its modules there: asking would import them on the event loop."""
+    run(sextant.async_setup_entry(house.hass, house.entry))
+    monkeypatch.setattr(sextant, "_check_bermuda", lambda hass: pytest.fail("checked"))
+    _changed(house, "UPDATED", state=ConfigEntryState[state])
 
 
 def test_a_check_that_fails_does_not_stop_setup(house, monkeypatch):
