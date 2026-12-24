@@ -257,6 +257,60 @@ def test_a_flush_without_the_cycles_read_asks_bermuda_first(tmp_path, bermuda, n
     asyncio.run(scenario())
 
 
+def _bermuda_that_teaches_nothing(monkeypatch, how):
+    if how == "API absent":
+        monkeypatch.setitem(sys.modules, "custom_components.bermuda", None)   # importing it fails
+        return
+    api = _install_bermuda_api(monkeypatch, {"version": 1, "devices": {}})
+    api.SNAPSHOT_FEATURES = ("tracked_devices",) if how == "answers None" else ()
+    api.async_get_tracked_devices = lambda hass: None
+
+
+@pytest.mark.parametrize("flush", ["after the read", "fallback", "stop"])
+@pytest.mark.parametrize("how", ["API absent", "answers None", "no feature"])
+def test_a_restored_bermuda_entity_is_scrubbed_when_bermuda_teaches_nothing(tmp_path, monkeypatch, how, flush):
+    """Before Bermuda is ready the engine reads every state, and an unnamed device's id is in its entity's id."""
+    _bermuda_that_teaches_nothing(monkeypatch, how)
+
+    async def scenario():
+        hass = _wire(make_hass(tmp_path))
+        hass._store_backing[_WINDOW] = {"until": time.time() + 3600, "max_mb": 100}
+        entity_id = f"device_tracker.bermuda_{_ID}_bermuda_tracker"
+        cycle_recorder.er.async_get(hass).add(entity_id, platform="bermuda", unique_id=_ID)
+        await cycle_recorder.async_open(hass, "1.2.3")
+        recorder = hass.data[cycle_recorder.DATA]
+        hass.found = [_state(entity_id, "home")]
+        if flush == "after the read":
+            _cycle(lambda hass: (world.states(hass), bermuda_source.async_get_tracked_devices(hass)))(hass)
+            assert _absent(tmp_path, _ID) and _lines(tmp_path) == []   # None taught nothing, so nothing is written yet
+            await recorder.async_close()
+        else:
+            _cycle(lambda hass: world.states(hass))(hass)
+            if flush == "fallback":
+                recorder.tick(99, "cycle", time.time(), time.monotonic() + 31)
+            else:
+                await recorder.async_close()
+        assert "device_tracker.bermuda_h_" in _text(tmp_path) and _absent(tmp_path, _ID)
+
+    asyncio.run(scenario())
+
+
+def test_a_bermuda_tracker_registered_while_recording_is_scrubbed(tmp_path, monkeypatch):
+    _bermuda_that_teaches_nothing(monkeypatch, "answers None")
+
+    async def scenario():
+        hass = await _open(tmp_path)
+        entity_id = f"device_tracker.bermuda_{_ID}_bermuda_tracker"
+        cycle_recorder.er.async_get(hass).add(entity_id, platform="bermuda", unique_id=_ID)
+        hass.bus.async_fire("entity_registry_updated", {"action": "create", "entity_id": entity_id})
+        hass.found = [_state(entity_id, "home")]
+        _cycle(lambda hass: world.states(hass))(hass)
+        await hass.data[cycle_recorder.DATA].async_close()
+        assert "device_tracker.bermuda_h_" in _text(tmp_path) and _absent(tmp_path, _ID)
+
+    asyncio.run(scenario())
+
+
 # --- the service ------------------------------------------------------------- #
 
 
@@ -349,6 +403,45 @@ def test_stop_closes_the_recording_without_a_reload(tmp_path, monkeypatch, bermu
         assert len(reloads) == 1 and world.mode == "off" and hass.bus.listeners == []
         assert not hass._store_backing[_WINDOW] and cycle_recorder.DATA not in hass.data
         assert [line["k"] for line in _lines(tmp_path)] == ["tick"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("waiting_for", ["window", "header"])
+def test_a_stop_while_the_recording_is_opening_leaves_nothing_recording(tmp_path, monkeypatch, bermuda, waiting_for):
+    async def scenario():
+        hass, call, _reloads = await _service(tmp_path, monkeypatch)
+        hass._store_backing[_WINDOW] = {"until": time.time() + 3600, "max_mb": 100}
+        gate, reached = asyncio.Event(), asyncio.Event()
+        load, executor = cycle_recorder.Store.async_load, hass.async_add_executor_job
+
+        async def held(answer):
+            reached.set()
+            await gate.wait()
+            return await answer
+
+        async def slow_load(store):
+            answer = await load(store)   # what was saved before the stop
+            if waiting_for == "window" and store._key == _WINDOW:
+                reached.set()
+                await gate.wait()
+            return answer
+
+        monkeypatch.setattr(cycle_recorder.Store, "async_load", slow_load)
+        if waiting_for == "header":
+            hass.async_add_executor_job = lambda fn, *args: held(executor(fn, *args))
+        opening = asyncio.create_task(cycle_recorder.async_open(hass, "1.2.3"))
+        await reached.wait()
+        await call(stop=True)
+        gate.set()
+        await opening
+        assert world.mode == "off" and cycle_recorder.DATA not in hass.data and hass.bus.listeners == []
+        assert not hass._store_backing[_WINDOW]
+        # And the stop is spent: the next start records.
+        hass._store_backing[_WINDOW] = {"until": time.time() + 3600, "max_mb": 100}
+        monkeypatch.setattr(cycle_recorder, "_folder_name", lambda started: "next")
+        await cycle_recorder.async_open(hass, "1.2.3")
+        assert world.mode == "record"
 
     asyncio.run(scenario())
 

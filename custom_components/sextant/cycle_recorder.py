@@ -33,6 +33,7 @@ _LOGGER = logging.getLogger(__name__)
 STORE_KEY = "sextant_cycle_log"   # {"until", "max_mb"} while a recording is wanted, else empty
 FOLDER = "sextant_cycle_log"      # under the config folder
 DATA = "sextant_cycle_recorder"   # hass.data: the open Recorder
+STOPS = "sextant_cycle_stops"     # hass.data: how often a stop was asked for, so an opening recording can notice one
 FULL_MB = 8192
 FLUSH_SECS = 30   # with no cycle reading Bermuda's devices, what is queued is written this often
 TEACHES = "bermuda.async_get_tracked_devices"
@@ -94,7 +95,8 @@ class Recorder:
         self.folder = ""
         self.recording: cycle_log.Recording | None = None
 
-    async def async_start(self, version: str) -> None:
+    async def async_start(self, version: str, stops: int) -> None:
+        """`stops` is what STOPS stood at before the window was read."""
         hass = self.hass
         # A restart and reload_code both start with no layout cached: its ids then come from the disk, as the
         # start reads other stores before the layout.
@@ -109,6 +111,8 @@ class Recorder:
         }
         self.recording = await hass.async_add_executor_job(self._create, hass.config.path(FOLDER), header)
         # No await from here on: nothing can be registered or read between the seeds and the listeners.
+        if hass.data.get(STOPS, 0) != stops:
+            return   # stopped while it was opening: only a header was written
         try:
             for entry in er.async_get(hass).entities.values():
                 self._meet(entry)
@@ -144,7 +148,7 @@ class Recorder:
     @_guarded
     def read(self, i, name, args, value) -> None:
         self.recording.read(i, name, args, value)
-        if name == TEACHES:
+        if name == TEACHES and value is not None:   # None: Bermuda is not ready, or too old to say
             self._flush()
 
     def _layout(self, i) -> None:
@@ -156,8 +160,8 @@ class Recorder:
     # --- writing --- #
 
     def _flush(self) -> None:
-        """Write the lines queued so far, in an executor thread. Only for right after the ids of every tracked
-        device were learned: an answer from before that may hold one. A line queued later waits for the next."""
+        """Write the lines queued so far, in an executor thread. Only for right after Bermuda was asked for its
+        devices: an answer from before that may hold the id of a new one. A line queued later waits for the next."""
         self._flushed = time.monotonic()
         if self._flushing:   # a slow disk must not collect Home Assistant's threads; the next flush takes these lines
             return
@@ -177,7 +181,8 @@ class Recorder:
 
     def _learn(self) -> None:
         """Ask Bermuda for its devices' ids, where no read of the engine's has just done so. Asked directly:
-        the reader would record the answer, and it remembers slugs for the engine."""
+        the reader would record the answer, and it remembers slugs for the engine. A Bermuda that cannot
+        answer teaches nothing here; the ids of its devices then come from the entity registry (_meet)."""
         api = bermuda_source._bermuda_api()
         if api is not None and "tracked_devices" in bermuda_source._features(api):
             self._scrubber.add(cycle_log._tracked_ids(api.async_get_tracked_devices(self.hass)))
@@ -189,6 +194,8 @@ class Recorder:
             self._ours.add(entry.entity_id)
         elif entry.platform == "private_ble_device":
             self._scrubber.add([str(entry.unique_id).partition("_")[0]])   # the rest names the kind of sensor
+        elif entry.platform == "bermuda" and entry.entity_id.startswith("device_tracker."):
+            self._scrubber.add([entry.unique_id])   # the device's own id; its other entities add a suffix to it
 
     @callback
     @_guarded
@@ -266,6 +273,7 @@ async def async_open(hass, version: str) -> None:
     """Start a recording if the saved window says so and none is open. Called before each start step of the engine."""
     if hass.data.get(DATA) is not None or world.mode == "replay":
         return
+    stops = hass.data.get(STOPS, 0)
     try:
         window = await _window(hass).async_load()
         if not window:
@@ -273,7 +281,7 @@ async def async_open(hass, version: str) -> None:
         if window["until"] <= time.time():   # it ended while Sextant was down
             await _window(hass).async_save({})
             return
-        await Recorder(hass, window).async_start(version)
+        await Recorder(hass, window).async_start(version, stops)
     except Exception as err:  # noqa: BLE001 - the engine starts all the same
         _LOGGER.exception("The cycle recording did not start")
         with contextlib.suppress(Exception):
@@ -292,6 +300,7 @@ async def async_request(hass, data: dict, reload) -> None:
     begin with the engine's start, or a replay of it would not know the state the engine began with."""
     if data.get("stop"):
         await _window(hass).async_save({})
+        hass.data[STOPS] = hass.data.get(STOPS, 0) + 1   # after the save: an opening that starts now finds no window
         await async_close(hass)
         return
     if (recorder := hass.data.get(DATA)) is not None:
