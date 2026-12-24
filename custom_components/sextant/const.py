@@ -36,6 +36,8 @@ CAT_ACTIVITY_ENTITY_ID = "sensor.sextant_cat_activity"
 HOLIDAY_ENTITY_ID = "sensor.sextant_holiday"
 # The add-on that takes over those two, by its integration domain (api.addon_owns).
 ADDON_TOYBOX = "sextant_pets_toybox"
+# Sextant itself first, then its add-ons: all that sextant.reload_code will reload.
+FAMILY = ("sextant", ADDON_TOYBOX)
 GLOBAL_ENTITY_IDS = frozenset({ACCURACY_ENTITY_ID, UNTRACKED_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID})
 # The iBeacon UUID every calibration probe advertises (README, "make each probe advertise"), lower-case
 # hex without dashes. Bermuda names such a beacon <uuid>_<major>_<minor>; it is never a device to track.

@@ -3,6 +3,8 @@ import importlib
 import sys
 import types
 
+import pytest
+
 import sextant
 
 
@@ -487,3 +489,267 @@ def test_a_rollback_unloads_a_platform_only_the_new_code_has(tmp_path, monkeypat
     with pytest.raises(Exception, match="previous code"):
         reload()
     assert "lawn_mower" in hass.config_entries.forwarded
+
+
+ADDON = "sextant_pets_toybox"
+PACKAGE = f"custom_components.{ADDON}"
+
+
+class _FamilyEntries:
+    """Config entries of several integrations; setting one up imports that integration's package."""
+
+    def __init__(self, packages):
+        self.packages, self.entries, self.calls, self.forwarded = packages, [], [], []
+
+    def async_entries(self, domain, **_kw):
+        return [e for e in self.entries if e.domain == domain]
+
+    def async_loaded_entries(self, domain):
+        return [e for e in self.async_entries(domain) if e.state is sextant.ConfigEntryState.LOADED]
+
+    def _entry(self, entry_id):
+        return next(e for e in self.entries if e.entry_id == entry_id)
+
+    async def async_unload(self, entry_id):
+        self.calls.append(("unload", entry_id))
+        self._entry(entry_id).state = sextant.ConfigEntryState.NOT_LOADED
+        return True
+
+    async def async_setup(self, entry_id):
+        self.calls.append(("setup", entry_id))
+        entry = self._entry(entry_id)
+        try:
+            entry.running = importlib.import_module(self.packages[entry.domain]).setup()
+            entry.state = sextant.ConfigEntryState.LOADED
+        except Exception:  # noqa: BLE001
+            entry.state = sextant.ConfigEntryState.SETUP_ERROR
+        return entry.state is sextant.ConfigEntryState.LOADED
+
+    async def async_forward_entry_unload(self, entry, platform):
+        self.forwarded.append((entry.entry_id, platform))
+        return True
+
+
+def _addon_fixture(tmp_path, monkeypatch):
+    """A stand-in core ("reloadme") and add-on side by side on disk, both loaded, and the action's handler."""
+    import asyncio
+    import enum
+    import json
+
+    hass, core, core_module, _reload, _write = _reload_fixture(tmp_path, monkeypatch)
+    root = tmp_path / ADDON
+    root.mkdir()
+
+    def write(name, text):
+        (root / name).write_text(text)
+        importlib.invalidate_caches()
+
+    def write_version(version):
+        write("manifest.json", json.dumps({"domain": ADDON, "version": version}))
+
+    write("__init__.py", "from .sub import VALUE\n\n\ndef setup():\n    return VALUE\n")
+    write("sub.py", "VALUE = 1\n")
+    write("sensor.py", "")
+    write("diagnostics.py", "")
+    write_version("1.0.0")
+    parent = types.ModuleType("custom_components")
+    parent.__path__ = [str(tmp_path)]
+    monkeypatch.setitem(sys.modules, "custom_components", parent)
+    for name in ("", ".sub", ".sensor", ".diagnostics"):
+        monkeypatch.delitem(sys.modules, PACKAGE + name, raising=False)
+    loader = types.ModuleType("homeassistant.loader")
+    loader.BASE_PRELOAD_PLATFORMS = ["diagnostics"]
+    monkeypatch.setitem(sys.modules, "homeassistant.loader", loader)
+    monkeypatch.setattr(sys.modules["homeassistant.const"], "Platform",
+                        enum.Enum("Platform", {"SENSOR": "sensor", "SWITCH": "switch"}), raising=False)
+    monkeypatch.setattr(sextant, "_import_code", _REAL_IMPORT_CODE)
+    notes = {}
+    monkeypatch.setattr(sextant, "persistent_notification", types.SimpleNamespace(
+        async_create=lambda hass, message, title, notification_id: notes.__setitem__(notification_id, (title, message)),
+        async_dismiss=lambda hass, notification_id: notes.pop(notification_id, None)))
+
+    entries = hass.config_entries = _FamilyEntries({"reloadme": "reloadme", ADDON: PACKAGE})
+    core.domain = "reloadme"
+    addon = types.SimpleNamespace(entry_id="toy", title="Toybox", domain=ADDON, running=None,
+                                  state=sextant.ConfigEntryState.NOT_LOADED)
+    entries.entries += [core, addon]
+    asyncio.run(entries.async_setup("toy"))
+    entries.calls.clear()
+    assert addon.running == 1
+    hass.data.update({
+        "components": {"reloadme": object(), ADDON: object(), f"{ADDON}.sensor": object(), f"{ADDON}_two": object()},
+        "integrations": {ADDON: types.SimpleNamespace(version="1.0.0")},   # Home Assistant's, from its start
+        "sextant": {"api": object()}, "sextant_sensors": {}, ADDON: "its own", f"{ADDON}_x": "its own"})
+
+    handlers = {}
+    monkeypatch.setattr(sextant, "async_register_admin_service",
+                        lambda hass, domain, name, handler, **_kw: handlers.__setitem__(name, handler))
+    sextant._register_calibration_services(hass)
+
+    def call(**data):
+        asyncio.run(handlers["reload_code"](types.SimpleNamespace(data=data, context="ctx")))
+
+    return types.SimpleNamespace(hass=hass, core=core, core_module=core_module, addon=addon, entries=entries, call=call,
+                                 write=write, write_version=write_version, notes=notes, root=root,
+                                 module=sys.modules[PACKAGE])
+
+
+_REAL_IMPORT_CODE = sextant._import_code
+
+
+def _core_untouched(house, data):
+    """Nothing of the core moved: its entry, its modules, and every hass.data key but the import caches."""
+    assert not [c for c in house.entries.calls if c[1] == "x"]
+    assert house.core.state is sextant.ConfigEntryState.LOADED
+    assert sys.modules["reloadme"] is house.core_module
+    assert "reloadme" in house.hass.data["components"]
+    caches = ("components", "missing_platforms")
+    assert {k: v for k, v in house.hass.data.items() if k not in caches} == {k: v for k, v in data.items() if k not in caches}
+
+
+def test_an_integration_named_reloads_only_that_add_on(tmp_path, monkeypatch):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    closed = []
+
+    async def close(hass):
+        closed.append(hass)
+
+    monkeypatch.setattr(sextant.cycle_recorder, "async_close", close)
+    before = dict(house.hass.data)
+    kept = house.hass.data["components"][f"{ADDON}_two"]
+    house.write("sub.py", "VALUE = 2\n")
+    house.write_version("1.1.0")
+    house.call(integration=ADDON)
+    assert house.entries.calls == [("unload", "toy"), ("setup", "toy")]
+    assert house.addon.running == 2 and sys.modules[PACKAGE] is not house.module
+    assert f"{PACKAGE}.sensor" in sys.modules and f"{PACKAGE}.diagnostics" in sys.modules   # imported off the event loop
+    assert set(house.hass.data["components"]) == {"reloadme", f"{ADDON}_two"}
+    assert house.hass.data["components"][f"{ADDON}_two"] is kept   # a name that only starts the same
+    assert closed == []   # a recording goes on
+    _core_untouched(house, before)
+
+
+def test_an_add_on_reload_fires_its_own_domain_and_version(tmp_path, monkeypatch):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    for version in ("1.1.0", "1.2.0"):
+        house.write_version(version)
+        house.call(integration=ADDON)
+    house.write_version("1.3.0")
+    house.write("sub.py", "VALUE = no_such_name\n")
+    with pytest.raises(sextant.HomeAssistantError):
+        house.call(integration=ADDON)
+    said = [(e, d["domain"], d["ok"], d["previous_version"], d["version"], c) for e, d, c in house.hass.events]
+    assert said == [("hot_reload", ADDON, True, "1.0.0", "1.1.0", "ctx"),
+                    ("hot_reload", ADDON, True, "1.1.0", "1.2.0", "ctx"),
+                    ("hot_reload", ADDON, False, "1.2.0", "1.2.0", "ctx")]   # the old code runs, whatever the disk says
+
+
+@pytest.mark.parametrize("name", ["bermuda", "sextant_pets", "../sextant_pets_toybox", ""])
+def test_an_unknown_integration_is_refused_before_anything_is_unloaded(tmp_path, monkeypatch, name):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    before = dict(house.hass.data)
+    with pytest.raises(sextant.HomeAssistantError) as raised:
+        house.call(integration=name)
+    assert str(raised.value) == f"{name} is not a Sextant integration"
+    assert house.entries.calls == [] and sys.modules[PACKAGE] is house.module
+    _core_untouched(house, before)
+
+
+def test_no_integration_reloads_the_core_and_leaves_the_add_on(tmp_path, monkeypatch):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(sextant, "_import_code", lambda package: importlib.import_module(package))   # the stand-in core has no platforms
+    (tmp_path / "reloadme" / "sub.py").write_text("VALUE = 2\n")
+    house.call()
+    assert house.entries.calls == [("unload", "x"), ("setup", "x")]
+    assert house.core.running == 2 and sys.modules["reloadme"] is not house.core_module
+    assert sys.modules[PACKAGE] is house.module and f"{ADDON}.sensor" in house.hass.data["components"]
+    assert house.hass.data[ADDON] == house.hass.data[f"{ADDON}_x"] == "its own"
+    assert "sextant_sensors" not in house.hass.data
+    assert [(d["domain"], d["ok"]) for _e, d, _c in house.hass.events] == [("reloadme", True)]
+
+
+def test_a_core_reset_keeps_the_add_ons_own_data():
+    import asyncio
+
+    hass = types.SimpleNamespace(data=dict.fromkeys(
+        ("sextant", "sextant_sensors", "sextant_pets", "sextant_pets_toyboxes", "sextant_reloading", ADDON, f"{ADDON}_x"), 1))
+    asyncio.run(sextant._reset_runtime_state(hass))
+    assert set(hass.data) == {"sextant_reloading", ADDON, f"{ADDON}_x"}
+
+
+@pytest.mark.parametrize("missing", ["package", "entry"])
+def test_an_add_on_that_is_not_there_changes_nothing(tmp_path, monkeypatch, missing):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    if missing == "package":
+        house.root.rename(tmp_path / "elsewhere")
+    else:
+        house.entries.entries.remove(house.addon)
+    before = dict(house.hass.data)
+    components = dict(house.hass.data["components"])
+    with pytest.raises(sextant.HomeAssistantError, match="not installed" if missing == "package" else "no enabled config entry"):
+        house.call(integration=ADDON)
+    assert house.entries.calls == [] and sys.modules[PACKAGE] is house.module
+    assert house.hass.data["components"] == components
+    _core_untouched(house, before)
+
+
+@pytest.mark.parametrize("name, text, error", [
+    ("sub.py", "VALUE = (\n", r"^sextant_pets_toybox was not reloaded: sub\.py line 1.*unchanged"),
+    ("sub.py", "VALUE = no_such_name\n", "previous code is running again"),
+    ("__init__.py", "def setup():\n    raise RuntimeError\n", "did not set up.*previous code"),
+])
+def test_a_failed_add_on_reload_puts_its_old_code_back(tmp_path, monkeypatch, name, text, error):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    before = dict(house.hass.data)
+    components = dict(house.hass.data["components"])
+    house.write(name, text)
+    with pytest.raises(sextant.HomeAssistantError, match=error):
+        house.call(integration=ADDON)
+    assert house.addon.state is sextant.ConfigEntryState.LOADED and house.addon.running == 1
+    assert sys.modules[PACKAGE] is house.module is sys.modules["custom_components"].sextant_pets_toybox
+    assert house.hass.data["components"] == components
+    # Only a setup that failed can have forwarded platforms, and only the entity platforms it has files for.
+    assert house.entries.forwarded == ([("toy", "sensor")] if name == "__init__.py" else [])
+    _core_untouched(house, before)
+    assert list(house.notes) == [f"{ADDON}_reload_code"]   # its own notice: a good core reload does not clear it
+
+
+def test_a_stuck_add_on_blocks_only_itself(tmp_path, monkeypatch):
+    house = _addon_fixture(tmp_path, monkeypatch)
+
+    async def refuse(entry_id):
+        return False
+
+    with monkeypatch.context() as stuck:
+        stuck.setattr(house.entries, "async_unload", refuse)
+        with pytest.raises(sextant.HomeAssistantError, match="Toybox did not unload"):
+            house.call(integration=ADDON)
+    monkeypatch.setattr(sextant, "_import_code", lambda package: importlib.import_module(package))
+    house.call()   # the core still reloads
+    assert house.core.state is sextant.ConfigEntryState.LOADED
+    with pytest.raises(sextant.HomeAssistantError, match="restart Home Assistant"):   # and does not lift the block
+        house.call(integration=ADDON)
+    assert sys.modules[PACKAGE] is house.module
+
+
+def test_an_add_on_waits_for_the_core_but_never_holds_it_up(tmp_path, monkeypatch):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    house.hass.data["sextant_reloading"] = True
+    with pytest.raises(sextant.HomeAssistantError, match="Sextant is already reloading"):
+        house.call(integration=ADDON)
+    del house.hass.data["sextant_reloading"]
+    house.hass.data[f"{ADDON}_reloading"] = True
+    with pytest.raises(sextant.HomeAssistantError, match=f"{ADDON} is already reloading"):
+        house.call(integration=ADDON)
+    monkeypatch.setattr(sextant, "_import_code", lambda package: importlib.import_module(package))
+    house.call()   # the recorder's start is a core reload
+    assert house.entries.calls == [("unload", "x"), ("setup", "x")]
+
+
+def test_the_action_offers_every_integration_of_the_family():
+    from pathlib import Path
+
+    from sextant.const import FAMILY
+    text = (Path(sextant.__file__).parent / "services.yaml").read_text()
+    section = text.partition("\nreload_code:")[2].partition("\nrecord_cycles:")[0]
+    assert [line.strip()[2:] for line in section.splitlines() if line.strip().startswith("- ")] == list(FAMILY)

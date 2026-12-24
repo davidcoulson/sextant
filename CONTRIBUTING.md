@@ -90,6 +90,9 @@ stays callable), and a setup that failed part-way: if `reload_code` reports
 that the new code did not set up and a second call after the fix fails too,
 restart.
 
+With `integration: sextant_pets_toybox` the action reloads that add-on
+instead, and leaves Sextant running.
+
 Every call fires a `hot_reload` event when it finishes, with `domain`, `ok`,
 `version` (the code now running), `previous_version` (the code that was running
 when the action was called; the same as `version` when nothing changed) and `error`. It's the same event as
