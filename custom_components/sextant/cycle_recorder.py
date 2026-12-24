@@ -1,0 +1,317 @@
+"""sextant.record_cycles: a recording (cycle_log.py) of what the engine reads (world.py), for a set time.
+
+Two rules run through all of it. An error in here ends the recording and never
+reaches the engine. And nothing is written before the ids it may hold are known:
+see `Recorder._flush`.
+"""
+from __future__ import annotations
+
+import contextlib
+import functools
+import logging
+import os
+import platform
+import time
+from datetime import datetime, timezone
+
+import homeassistant.const as ha_const
+import numpy as np
+import shapely
+from homeassistant.components import persistent_notification
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
+
+from . import bermuda_source, cycle_log, storage, world
+from .const import DOMAIN
+from .storage import get_layout, get_layout_version
+
+_LOGGER = logging.getLogger(__name__)
+
+STORE_KEY = "sextant_cycle_log"   # {"until", "max_mb"} while a recording is wanted, else empty
+FOLDER = "sextant_cycle_log"      # under the config folder
+DATA = "sextant_cycle_recorder"   # hass.data: the open Recorder
+FULL_MB = 8192
+FLUSH_SECS = 30   # with no cycle reading Bermuda's devices, what is queued is written this often
+TEACHES = "bermuda.async_get_tracked_devices"
+# What the engine fires. Not hot_reload: that is reload_code's, and other integrations fire it too.
+EVENTS = ("sextant_layout_changed", "sextant_person_arrived", "sextant_person_left", "sextant_first_arrived",
+          "sextant_everyone_left", "sextant_person_room_changed", "sextant_room_occupancy_changed")
+_WHY = {"time": "the set time is over", "size": "it reached its size limit", "error": "it failed (see the log)"}
+
+
+def _window(hass) -> Store:
+    """The saved window. Never read through world: a recording must not hold it, nor a replay answer it."""
+    return Store(hass, 1, STORE_KEY)
+
+
+def _folder_name(started: float) -> str:
+    return datetime.fromtimestamp(started, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _refuse_full(root: str) -> None:
+    """Blocking."""
+    size = cycle_log.folder_mb(root)
+    if size > FULL_MB:
+        raise HomeAssistantError(
+            f"sextant.record_cycles: {root} already holds {size:.0f} MB; delete old recordings first",
+            translation_domain=DOMAIN, translation_key="recordings_full", translation_placeholders={"folder": root, "size": f"{size:.0f}"})
+
+
+def _notify(hass, message: str) -> None:
+    persistent_notification.async_create(hass, message, title="Sextant's cycle recording", notification_id=STORE_KEY)
+
+
+def _guarded(method):
+    """On the engine's path: ignored once the recording is closed, and an error closes it and goes no further."""
+    @functools.wraps(method)
+    def guarded(self, *args):
+        if self.recording.closed:
+            return
+        try:
+            method(self, *args)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("The cycle recorder failed and has stopped")
+            self.recording.close("error")
+    return guarded
+
+
+class Recorder:
+    """The sink of world.py: the Recording, plus the layout lines, what Sextant publishes, and when to write."""
+
+    def __init__(self, hass, window: dict):
+        self.hass = hass
+        self.until = window["until"]
+        self._max_mb = window["max_mb"]
+        self._scrubber = cycle_log.Scrubber()
+        self._unsubs: list = []
+        self._ours: set = set()      # the entity ids of Sextant's own entities
+        self._layout_version = 0     # of the last one written; 0 = none is loaded yet
+        self._flushed = time.monotonic()
+        self._flushing = False
+        self.folder = ""
+        self.recording: cycle_log.Recording | None = None
+
+    async def async_start(self, version: str) -> None:
+        hass = self.hass
+        # A restart and reload_code both start with no layout cached: its ids then come from the disk, as the
+        # start reads other stores before the layout.
+        layout = get_layout(hass) or await storage._layout_store(hass).async_load()
+        self._scrubber.add(cycle_log._layout_ids(layout))
+        started = time.time()
+        header = {
+            "format": 1, "contract": world.CONTRACT, "sextant": version, "python": platform.python_version(),
+            "numpy": np.__version__, "shapely": shapely.__version__, "homeassistant": getattr(ha_const, "__version__", None),
+            "tz": hass.config.time_zone, "lat": hass.config.latitude, "lon": hass.config.longitude,
+            "started": started, "until": self.until, "max_mb": self._max_mb,
+        }
+        self.recording = await hass.async_add_executor_job(self._create, hass.config.path(FOLDER), header)
+        # No await from here on: nothing can be registered or read between the seeds and the listeners.
+        try:
+            for entry in er.async_get(hass).entities.values():
+                self._meet(entry)
+            self._unsubs = [hass.bus.async_listen(event, heard) for event, heard in (
+                ("entity_registry_updated", self._registry_updated), ("state_changed", self._state_changed),
+                (EVENT_HOMEASSISTANT_STOP, self._stopping), *((event, self._event_fired) for event in EVENTS))]
+            hass.data[DATA] = self
+            world.record(self)
+        except Exception:
+            self._detach()
+            hass.data.pop(DATA, None)
+            raise
+
+    def _create(self, root: str, header: dict) -> cycle_log.Recording:
+        _refuse_full(root)   # a house that restarts often opens many recordings in one window
+        self.folder = os.path.join(root, _folder_name(header["started"]))
+        return cycle_log.Recording(self.folder, header, self._scrubber, until=self.until, max_mb=self._max_mb, on_close=self._on_close)
+
+    # --- the sink --- #
+
+    @_guarded
+    def tick(self, i, name, t, m) -> None:
+        self._fall_back(m)
+        self.recording.tick(i, name, t, m)
+        self._layout(i)
+
+    @_guarded
+    def push(self, i, name, args, t, m) -> None:
+        self._fall_back(m)
+        self.recording.push(i, name, args, t, m)
+        self._layout(i)
+
+    @_guarded
+    def read(self, i, name, args, value) -> None:
+        self.recording.read(i, name, args, value)
+        if name == TEACHES:
+            self._flush()
+
+    def _layout(self, i) -> None:
+        version = get_layout_version(self.hass)
+        if version != self._layout_version:
+            self.recording.layout(i, get_layout(self.hass))
+            self._layout_version = version
+
+    # --- writing --- #
+
+    def _flush(self) -> None:
+        """Write the lines queued so far, in an executor thread. Only for right after the ids of every tracked
+        device were learned: an answer from before that may hold one. A line queued later waits for the next."""
+        self._flushed = time.monotonic()
+        if self._flushing:   # a slow disk must not collect Home Assistant's threads; the next flush takes these lines
+            return
+        self._flushing = True
+        self.hass.async_add_executor_job(self._write, self.recording.queued)
+
+    def _write(self, upto: int) -> None:
+        try:
+            self.recording.flush(upto)
+        finally:
+            self._flushing = False
+
+    def _fall_back(self, m: float) -> None:
+        if m - self._flushed >= FLUSH_SECS:
+            self._learn()
+            self._flush()
+
+    def _learn(self) -> None:
+        """Ask Bermuda for its devices' ids, where no read of the engine's has just done so. Asked directly:
+        the reader would record the answer, and it remembers slugs for the engine."""
+        api = bermuda_source._bermuda_api()
+        if api is not None and "tracked_devices" in bermuda_source._features(api):
+            self._scrubber.add(cycle_log._tracked_ids(api.async_get_tracked_devices(self.hass)))
+
+    # --- the listeners --- #
+
+    def _meet(self, entry) -> None:
+        if entry.platform == DOMAIN:
+            self._ours.add(entry.entity_id)
+        elif entry.platform == "private_ble_device":
+            self._scrubber.add([str(entry.unique_id).partition("_")[0]])   # the rest names the kind of sensor
+
+    @callback
+    @_guarded
+    def _registry_updated(self, event) -> None:
+        entity_id = event.data["entity_id"]
+        self._ours -= {entity_id, event.data.get("old_entity_id")}
+        if (entry := er.async_get(self.hass).async_get(entity_id)) is not None:
+            self._meet(entry)
+
+    @callback
+    @_guarded
+    def _state_changed(self, event) -> None:
+        if (entity_id := event.data["entity_id"]) in self._ours:
+            new = event.data.get("new_state")
+            self.recording.published({"t": time.time(), "e": entity_id, "s": new and new.state, "a": dict(new.attributes) if new else {}})
+
+    @callback
+    @_guarded
+    def _event_fired(self, event) -> None:
+        self.recording.published({"t": time.time(), "ev": event.event_type, "d": dict(event.data)})
+
+    async def _stopping(self, _event) -> None:
+        await self.async_close()
+
+    # --- the end --- #
+
+    def _detach(self) -> None:
+        world.off()
+        while self._unsubs:
+            self._unsubs.pop()()
+
+    async def async_close(self) -> None:
+        """Close it and write what is queued. The saved window stays, so a setup inside it records on."""
+        try:
+            self._detach()
+            self.recording.close()
+            self._learn()
+            await self.hass.async_add_executor_job(self.recording.flush)
+        except Exception:  # noqa: BLE001 - an unload and a stop go on
+            _LOGGER.exception("The last lines of the cycle recording were not written")
+        finally:
+            self._forget()
+
+    def _forget(self) -> None:
+        if self.hass.data.get(DATA) is self:
+            self.hass.data.pop(DATA)
+
+    def _on_close(self, reason: str) -> None:
+        """The recording closed itself, in whichever thread noticed."""
+        self.hass.loop.call_soon_threadsafe(self._closed_itself, reason)
+
+    def _closed_itself(self, reason: str) -> None:
+        if self.hass.data.get(DATA) is self:   # else an unload or a stop was first
+            self._detach()
+            self.hass.async_create_task(self._finish(reason))
+
+    async def _finish(self, reason: str) -> None:
+        hass = self.hass
+        try:
+            await _window(hass).async_save({})
+            if reason == "time":   # the lines from before the end; after the other reasons nothing more is written
+                self._learn()
+                await hass.async_add_executor_job(self.recording.flush)
+            size = await hass.async_add_executor_job(cycle_log.folder_mb, self.folder)
+            _LOGGER.info("The cycle recording has ended, %s: %s (%.1f MB)", _WHY[reason], self.folder, size)
+            _notify(hass, f"The recording has ended: {_WHY[reason]}. It is in {self.folder} ({size:.1f} MB). "
+                          "It holds where people were, so do not share it.")
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("The cycle recording has ended, but not cleanly")
+        finally:
+            self._forget()
+
+
+async def async_open(hass, version: str) -> None:
+    """Start a recording if the saved window says so and none is open. Called before each start step of the engine."""
+    if hass.data.get(DATA) is not None or world.mode == "replay":
+        return
+    try:
+        window = await _window(hass).async_load()
+        if not window:
+            return
+        if window["until"] <= time.time():   # it ended while Sextant was down
+            await _window(hass).async_save({})
+            return
+        await Recorder(hass, window).async_start(version)
+    except Exception as err:  # noqa: BLE001 - the engine starts all the same
+        _LOGGER.exception("The cycle recording did not start")
+        with contextlib.suppress(Exception):
+            await _window(hass).async_save({})
+        with contextlib.suppress(Exception):
+            _notify(hass, f"The recording did not start: {err}")
+
+
+async def async_close(hass) -> None:
+    if (recorder := hass.data.get(DATA)) is not None:
+        await recorder.async_close()
+
+
+async def async_request(hass, data: dict, reload) -> None:
+    """The sextant.record_cycles action. `reload` runs what sextant.reload_code runs: a recording has to
+    begin with the engine's start, or a replay of it would not know the state the engine began with."""
+    if data.get("stop"):
+        await _window(hass).async_save({})
+        await async_close(hass)
+        return
+    if (recorder := hass.data.get(DATA)) is not None:
+        from homeassistant.util import dt as dt_util  # noqa: PLC0415
+        until = datetime.fromtimestamp(recorder.until, dt_util.get_default_time_zone()).strftime("%Y-%m-%d %H:%M")
+        raise HomeAssistantError(f"sextant.record_cycles: already recording, until {until}",
+                                 translation_domain=DOMAIN, translation_key="already_recording", translation_placeholders={"until": until})
+    if hass.data.get("sextant_reloading") or hass.data.get("sextant_reload_blocked"):
+        raise HomeAssistantError("sextant.record_cycles: Sextant cannot reload now; try again in a minute, or restart Home Assistant",
+                                 translation_domain=DOMAIN, translation_key="recording_needs_reload")
+    await hass.async_add_executor_job(_refuse_full, hass.config.path(FOLDER))
+    await _window(hass).async_save({"until": time.time() + data.get("hours", 24) * 3600, "max_mb": data.get("max_mb", 2048)})
+    hass.async_create_task(_reload(hass, reload))
+
+
+async def _reload(hass, reload) -> None:
+    try:
+        await reload()
+    except Exception as err:  # noqa: BLE001 - reload_code has raised its own notification
+        _LOGGER.warning("Sextant's reload for a cycle recording failed: %s", err)
+        # Not left for a later restart to act on, unless the code put back is recording or another reload is under way.
+        if hass.data.get(DATA) is None and not hass.data.get("sextant_reloading"):
+            await _window(hass).async_save({})

@@ -119,6 +119,7 @@ from . import heat as heat_mod
 from . import rooms as rooms_mod
 from . import runtime as runtime_mod
 from . import world
+from . import cycle_recorder
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -11215,6 +11216,15 @@ def _register_calibration_services(hass) -> None:
 
     async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code, schema=vol.Schema({}))
 
+    async def _record_cycles(call: ServiceCall) -> None:
+        await cycle_recorder.async_request(hass, call.data, lambda: reload_code(hass, call.context))
+
+    async_register_admin_service(hass, DOMAIN, "record_cycles", _record_cycles, schema=vol.Schema({
+        vol.Optional("hours"): vol.All(vol.Coerce(float), vol.Range(min=1, max=72)),
+        vol.Optional("max_mb"): vol.All(vol.Coerce(int), vol.Range(min=16, max=8192)),
+        vol.Optional("stop"): cv.boolean,
+    }))
+
     async def _release(call: ServiceCall) -> None:
         if not release_thing(hass, call.data["thing"]):
             raise HomeAssistantError(f"sextant.release: Sextant does not track a thing called {call.data['thing']!r}", translation_domain=DOMAIN, translation_key="unknown_thing", translation_placeholders={"thing": repr(call.data["thing"])})
@@ -11251,6 +11261,7 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
     also drops the loaded modules and returns them.
     """
     from .storage import LAYOUT_LOCK  # noqa: PLC0415
+    await cycle_recorder.async_close(hass)   # a setup that failed was never unloaded, and its recording is still open
     # Under the layout lock, and with no await inside: a layout save still
     # in flight finishes first, instead of landing on the new code's state.
     async with LAYOUT_LOCK:
@@ -11511,6 +11522,8 @@ async def async_setup(hass, config):
         return True  # Abort if already running
 
     hass.data["sextant_initialized"] = True  # Set flag
+    # At a restart this runs before the entry is set up: the first point before either start step.
+    await cycle_recorder.async_open(hass, _CODE_VERSION)
 
     # A clean stop writes the state one last time, so a restart resumes from
     # the moment it went down rather than from the last periodic save. STOP
@@ -11713,6 +11726,7 @@ async def async_unload_entry(hass: HomeAssistant, entry):
         task = hass.data.pop(key, None)
         if task:
             task.cancel()
+    await cycle_recorder.async_close(hass)   # before anything below can return early
     await _save_runtime(hass, final=True)
     # The cancelled loop flushes the election log only at the end of a cycle.
     try:
@@ -11815,6 +11829,8 @@ async def _start_engine(hass):
 async def async_setup_entry(hass, entry):
     """Set the integration from a configuration entry"""
     _LOGGER.info("async_setup_entry called")
+    # After an unload (reload_code, an options change) this runs first, and async_setup inside it.
+    await cycle_recorder.async_open(hass, _CODE_VERSION)
     await _start_engine(hass)
     # (the sensor platform removes legacy duplicated-name entities as it sets up)
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)

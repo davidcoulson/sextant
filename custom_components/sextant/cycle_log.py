@@ -262,6 +262,8 @@ class Recording:
         self._on_close = on_close
         # (time of the tick, line), or (time, tick number, name, arguments, answer) for a read. Not scrubbed yet, so never to be logged.
         self._queue: deque = deque()
+        self.queued = 0   # lines ever queued, and of those the ones taken by a flush
+        self._taken = 0
         self._last: dict[tuple, str] = {}   # name and arguments -> the last answer, all as written: flush's own
         self._segment = 0
         self._writing = threading.Lock()
@@ -302,10 +304,12 @@ class Recording:
 
     @_while_open
     def published(self, line: dict) -> None:
-        self._put(_dumps({"k": "pub", **{k: encode(v) for k, v in line.items()}}))
+        # As text what is not plain: only the report reads these, and an attribute must not stop a recording.
+        self._put(_dumps({"k": "pub", **{k: encode(v, as_text=True) for k, v in line.items()}}))
 
     def _put(self, *line) -> None:
         self._queue.append((self._t, *line))
+        self.queued += 1
 
     def _written(self, i, *read) -> str:
         """The line of a read, scrubbed. Whether it is "same" is decided here, on what goes to disk: an id
@@ -318,15 +322,17 @@ class Recording:
         return f'{{"k":"read","i":{_dumps(i)},"n":{n},"a":{a},"v":{v}}}'
 
     @_guarded
-    def flush(self) -> None:
-        """Scrub and write what is queued. Blocking; safe to call from any thread, any number at a time."""
+    def flush(self, upto: int | None = None) -> None:
+        """Scrub and write what is queued, or only the lines up to a value `queued` had: a line queued
+        since may hold an id not yet known. Blocking; safe to call from any thread, any number at a time."""
         with self._writing:
             taken = []
-            while self._queue and not self._discard:
+            while self._queue and not self._discard and (upto is None or self._taken < upto):
                 try:
                     taken.append(self._queue.popleft())   # one at a time: the loop may be adding
                 except IndexError:   # closed, and so emptied, since the check
                     break
+                self._taken += 1
             if not taken or self._discard:
                 return
             text = "".join((self._scrubber.scrub(*line) if len(line) == 1 else self._written(*line)) + "\n" for _t, *line in taken)
@@ -339,9 +345,9 @@ class Recording:
         if self._bytes >= self._max_bytes:
             self._end("size")
 
-    def close(self) -> None:
-        """Stop it from outside. The next flush still writes what is queued."""
-        self._end("stopped")
+    def close(self, reason: str = "stopped") -> None:
+        """Stop it from outside. The next flush still writes what is queued, unless the reason is "error"."""
+        self._end(reason)
 
     def _end(self, reason: str) -> None:
         with self._ending:
