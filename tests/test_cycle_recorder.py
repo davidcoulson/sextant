@@ -157,7 +157,7 @@ def test_a_device_first_heard_in_the_middle_of_a_tick_never_reaches_the_disk(tmp
 
         def work(hass):
             hass.found = [_state("sensor.new", note=f"heard {_ID.upper()}_area today")]
-            world.states(hass)
+            world.states(hass, "sensor")
             bermuda[_ID] = {"slug": "new", "unique_id": _ID}
             bermuda_source.async_get_tracked_devices(hass)
 
@@ -173,7 +173,7 @@ def test_an_id_seen_before_the_read_that_teaches_it_waits_for_that_read(tmp_path
         hass = await _open(tmp_path)
         hass.held = []
         hass.found = [_state("sensor.new", note=f"x{_ID}x")]
-        _push(lambda hass: world.states(hass))(hass)
+        _push(lambda hass: world.states(hass, "sensor"))(hass)
         assert hass.held == []   # nothing may be written yet
         bermuda[_ID] = {"slug": "new", "unique_id": _ID}
         _cycle(bermuda_source.async_get_tracked_devices)(hass)
@@ -191,7 +191,7 @@ def test_a_flush_leaves_what_was_queued_after_the_read_it_belongs_to(tmp_path, b
         hass.held = []
         _cycle(bermuda_source.async_get_tracked_devices)(hass)
         hass.found = [_state("sensor.new", note=_ID)]
-        _push(lambda hass: world.states(hass))(hass)
+        _push(lambda hass: world.states(hass, "sensor"))(hass)
         _run_held(hass)
         assert [line["k"] for line in _lines(tmp_path)] == ["tick", "read"] and _absent(tmp_path, _ID)
         bermuda[_ID] = {"slug": "new", "unique_id": _ID}
@@ -210,7 +210,7 @@ def test_a_private_ble_device_registered_while_recording_is_scrubbed(tmp_path, b
         registry.add("sensor.watch_distance", platform="private_ble_device", unique_id=f"{_IRK}_estimated_distance")
         hass.bus.async_fire("entity_registry_updated", {"action": "create", "entity_id": "sensor.watch_distance"})
         hass.found = [_state("sensor.any", note=_IRK)]
-        _cycle(lambda hass: (world.states(hass), bermuda_source.async_get_tracked_devices(hass)))(hass)
+        _cycle(lambda hass: (world.states(hass, "sensor"), bermuda_source.async_get_tracked_devices(hass)))(hass)
         _run_held(hass)
         assert "h_" in _text(tmp_path) and _absent(tmp_path, _IRK)
 
@@ -226,7 +226,7 @@ def test_the_seeds_are_the_layouts_ids_and_the_private_ble_devices(tmp_path, ber
         cycle_recorder.er.async_get(hass).add("device_tracker.w", platform="private_ble_device", unique_id=_IRK)
         await cycle_recorder.async_open(hass, "1.2.3")
         hass.found = [_state("sensor.any", a=_ID, b=_IRK)]
-        _cycle(lambda hass: (world.states(hass), bermuda_source.async_get_tracked_devices(hass)))(hass)
+        _cycle(lambda hass: (world.states(hass, "sensor"), bermuda_source.async_get_tracked_devices(hass)))(hass)
         assert len(set(re.findall(r"h_\w{16}", _text(tmp_path)))) == 2 and _absent(tmp_path, _ID, _IRK)
 
     asyncio.run(scenario())
@@ -237,7 +237,7 @@ def test_a_flush_without_the_cycles_read_asks_bermuda_first(tmp_path, bermuda, n
     async def scenario():
         hass = await _open(tmp_path)
         hass.found = [_state("sensor.new", note=_ID)]
-        _push(lambda hass: world.states(hass))(hass)
+        _push(lambda hass: world.states(hass, "sensor"))(hass)
         assert _lines(tmp_path) == []
         bermuda[_ID] = {"slug": "new", "unique_id": _ID}
         recorder = hass.data[cycle_recorder.DATA]
@@ -281,11 +281,11 @@ def test_a_restored_bermuda_entity_is_scrubbed_when_bermuda_teaches_nothing(tmp_
         recorder = hass.data[cycle_recorder.DATA]
         hass.found = [_state(entity_id, "home")]
         if flush == "after the read":
-            _cycle(lambda hass: (world.states(hass), bermuda_source.async_get_tracked_devices(hass)))(hass)
+            _cycle(lambda hass: (world.states(hass, "sensor"), bermuda_source.async_get_tracked_devices(hass)))(hass)
             assert _absent(tmp_path, _ID) and _lines(tmp_path) == []   # None taught nothing, so nothing is written yet
             await recorder.async_close()
         else:
-            _cycle(lambda hass: world.states(hass))(hass)
+            _cycle(lambda hass: world.states(hass, "sensor"))(hass)
             if flush == "fallback":
                 recorder.tick(99, "cycle", time.time(), time.monotonic() + 31)
             else:
@@ -304,7 +304,7 @@ def test_a_bermuda_tracker_registered_while_recording_is_scrubbed(tmp_path, monk
         cycle_recorder.er.async_get(hass).add(entity_id, platform="bermuda", unique_id=_ID)
         hass.bus.async_fire("entity_registry_updated", {"action": "create", "entity_id": entity_id})
         hass.found = [_state(entity_id, "home")]
-        _cycle(lambda hass: world.states(hass))(hass)
+        _cycle(lambda hass: world.states(hass, "sensor"))(hass)
         await hass.data[cycle_recorder.DATA].async_close()
         assert "device_tracker.bermuda_h_" in _text(tmp_path) and _absent(tmp_path, _ID)
 
@@ -355,9 +355,6 @@ def test_starting_saves_the_window_and_reloads(tmp_path, monkeypatch):
         window = hass._store_backing[_WINDOW]
         assert window["max_mb"] == 2048 and abs(window["until"] - time.time() - 86400) < 5
 
-    # Two recordings in one second would share a folder name.
-    names = iter(f"rec{n}" for n in range(9))
-    monkeypatch.setattr(cycle_recorder, "_folder_name", lambda started: next(names))
     asyncio.run(scenario())
 
 
@@ -432,9 +429,11 @@ def test_a_stop_while_the_recording_is_opening_leaves_nothing_recording(tmp_path
             hass.async_add_executor_job = lambda fn, *args: held(executor(fn, *args))
         opening = asyncio.create_task(cycle_recorder.async_open(hass, "1.2.3"))
         await reached.wait()
-        await call(stop=True)
+        stopping = asyncio.create_task(call(stop=True))   # it waits for the opening to notice it
+        await _settle()
         gate.set()
         await opening
+        await stopping
         assert world.mode == "off" and cycle_recorder.DATA not in hass.data and hass.bus.listeners == []
         assert not hass._store_backing[_WINDOW]
         # And the stop is spent: the next start records.
@@ -704,5 +703,192 @@ def test_diagnostics_never_mention_the_recordings(tmp_path, bermuda):
         hass = await _open(tmp_path)
         text = json.dumps(await diagnostics.async_get_config_entry_diagnostics(hass, None))
         assert "cycle_log" not in text and _folders(tmp_path)[0].name not in text
+
+    asyncio.run(scenario())
+
+
+# --- what a flush knows, and how it is taken down ----------------------------- #
+
+
+@pytest.mark.parametrize("unique_id", [f"{_ID[:8]}_{_ID[8:]}_device_tracker", f"{_IRK}_device_tracker", f"{_IRK}_estimated_distance"])
+def test_a_private_ble_id_is_known_whole(tmp_path, bermuda, unique_id):
+    async def scenario():
+        hass = _wire(make_hass(tmp_path))
+        hass._store_backing[_WINDOW] = {"until": time.time() + 3600, "max_mb": 100}
+        cycle_recorder.er.async_get(hass).add("device_tracker.w", platform="private_ble_device", unique_id=unique_id)
+        await cycle_recorder.async_open(hass, "1.2.3")
+        hass.found = [_state("sensor.any", a=f"{_ID[:8]}_{_ID[8:]}", b=_ID, c=_IRK, d=unique_id)]
+        _cycle(lambda hass: (world.states(hass, "sensor"), bermuda_source.async_get_tracked_devices(hass)))(hass)
+        assert "sensor.any" in _text(tmp_path) and _absent(tmp_path, _ID[8:] if _ID[:8] in unique_id else _IRK)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("how", ["fallback", "stop", "home assistant stops", "time"])
+def test_a_layout_saved_since_the_last_tick_is_known_to_every_flush(tmp_path, bermuda, notes, how):
+    async def scenario():
+        hass = await _open(tmp_path, layout={"thing_ids": {}})
+        recorder = hass.data[cycle_recorder.DATA]
+        hass.found = [_state("sensor.new", note=_ID)]
+        _push(lambda hass: world.states(hass, "sensor"))(hass)
+        storage._bucket(hass)["layout"] = {"thing_ids": {"phone": _ID}}
+        storage._bump_layout_version(hass)
+        if how == "fallback":
+            recorder.tick(99, "cycle", time.time(), time.monotonic() + 31)
+        elif how == "stop":
+            await cycle_recorder.async_close(hass)
+        elif how == "time":
+            recorder.recording._end("time")
+            await _settle()
+        else:
+            await hass.bus.fire_and_wait("homeassistant_stop")
+        assert "sensor.new" in _text(tmp_path) and _absent(tmp_path, _ID)
+
+    asyncio.run(scenario())
+
+
+def test_the_engines_end_does_not_wait_for_a_stuck_disk(tmp_path, bermuda, monkeypatch, caplog):
+    monkeypatch.setattr(cycle_recorder, "LAST_SECS", 0.01)
+
+    async def scenario():
+        hass = await _open(tmp_path)
+        _cycle(lambda hass: None)(hass)
+        hass.held = []
+        await asyncio.wait_for(cycle_recorder.async_close(hass), 1)
+        assert "slow" in caplog.text and cycle_recorder.DATA not in hass.data and world.mode == "off"
+        _run_held(hass)
+        assert [line["k"] for line in _lines(tmp_path)] == ["tick"]
+
+    asyncio.run(scenario())
+
+
+def test_a_disk_that_does_not_keep_up_is_said(tmp_path, bermuda, notes, monkeypatch):
+    async def scenario():
+        hass = await _open(tmp_path)
+        monkeypatch.setattr(cycle_log, "_MAX_QUEUED", 1)
+        _cycle(lambda hass: None)(hass)
+        await _settle()
+        assert world.mode == "off" and hass.bus.listeners == [] and "keep up" in notes[0]
+
+    asyncio.run(scenario())
+
+
+def test_it_ends_on_time_without_a_tick(tmp_path, bermuda, notes):
+    async def scenario():
+        hass = await _open(tmp_path, hours=0.05 / 3600)
+        assert world.mode == "record"
+        await asyncio.sleep(0.1)
+        assert world.mode == "off" and hass.bus.listeners == [] and "time is over" in notes[0]
+        assert not hass._store_backing[_WINDOW] and cycle_recorder.DATA not in hass.data
+
+    asyncio.run(scenario())
+
+
+def test_an_error_in_world_takes_the_recorder_down(tmp_path, bermuda, notes):
+    async def scenario():
+        hass = await _open(tmp_path)
+        hass.found = [types.SimpleNamespace(entity_id="sensor.odd")]   # no state to make plain
+        assert _cycle(lambda hass: len(world.states(hass, "sensor")))(hass) == 1
+        await _settle()
+        assert world.mode == "off" and hass.bus.listeners == [] and len(notes) == 1
+        assert not hass._store_backing[_WINDOW] and cycle_recorder.DATA not in hass.data
+
+    asyncio.run(scenario())
+
+
+def test_two_starts_at_once_make_one_recording(tmp_path, monkeypatch, bermuda):
+    async def scenario():
+        hass, call, reloads = await _service(tmp_path, monkeypatch)
+        done = await asyncio.gather(call(hours=1), call(hours=2), return_exceptions=True)
+        assert [type(out).__name__ for out in done] == ["NoneType", "HomeAssistantError"]
+        assert len(reloads) == 1 and len(_folders(tmp_path)) == 1
+        # And two entries set up at once open one between them.
+        await call(stop=True)
+        hass._store_backing[_WINDOW] = {"until": time.time() + 3600, "max_mb": 100}
+        await asyncio.gather(*(cycle_recorder.async_open(hass, "1.2.3") for _ in range(2)))
+        assert len(_folders(tmp_path)) == 2 and world.mode == "record"
+
+    asyncio.run(scenario())
+
+
+def test_the_lock_and_the_stop_count_outlive_a_reload(tmp_path):
+    async def scenario():
+        hass = _wire(make_hass(tmp_path))
+        lock = cycle_recorder._lock(hass)
+        hass.data[cycle_recorder.STOPS] = 3
+        await sextant._reset_runtime_state(hass)
+        assert cycle_recorder._lock(hass) is lock and hass.data[cycle_recorder.STOPS] == 3
+
+    asyncio.run(scenario())
+
+
+def test_a_listener_that_cannot_be_added_leaves_none_behind(tmp_path, notes):
+    async def scenario():
+        hass = _wire(make_hass(tmp_path))
+        hass._store_backing[_WINDOW] = {"until": time.time() + 3600, "max_mb": 100}
+        listen = hass.bus.async_listen
+
+        def third_fails(event, cb):
+            if len(hass.bus.listeners) == 2:
+                raise RuntimeError("no more")
+            return listen(event, cb)
+        hass.bus.async_listen = third_fails
+        await cycle_recorder.async_open(hass, "1.2.3")
+        assert hass.bus.listeners == [] and world.mode == "off" and cycle_recorder.DATA not in hass.data
+
+    asyncio.run(scenario())
+
+
+def test_a_listener_that_will_not_go_does_not_keep_the_others(tmp_path, bermuda):
+    async def scenario():
+        hass = await _open(tmp_path)
+        recorder = hass.data[cycle_recorder.DATA]
+        recorder._unsubs.insert(3, lambda: 1 / 0)
+        await recorder.async_close()
+        assert hass.bus.listeners == [] and recorder._unsubs == [] and recorder.recording.closed == "stopped"
+
+    asyncio.run(scenario())
+
+
+def test_recordings_of_one_second_get_folders_of_their_own(tmp_path, monkeypatch, bermuda):
+    monkeypatch.setattr(cycle_recorder, "_folder_name", lambda started: "now")
+
+    async def scenario():
+        hass = await _open(tmp_path)
+        for _ in range(2):
+            await cycle_recorder.async_close(hass)
+            await cycle_recorder.async_open(hass, "1.2.3")
+        assert [folder.name for folder in _folders(tmp_path)] == ["now", "now-2", "now-3"]
+
+    asyncio.run(scenario())
+
+
+def test_starting_says_it_loads_an_installed_update():
+    package = Path(sextant.__file__).parent
+    said = json.loads((package / "translations" / "en.json").read_text())["services"]["record_cycles"]["description"]
+    assert "installed update" in said and "from disk" in said
+    assert " ".join((package / "services.yaml").read_text().split()).count(said) == 1
+
+
+def test_a_start_and_a_stop_by_hand_are_logged(tmp_path, monkeypatch, bermuda, caplog):
+    caplog.set_level("INFO")
+
+    async def scenario():
+        _hass, call, _reloads = await _service(tmp_path, monkeypatch)
+        await call(stop=True)   # nothing to stop: nothing to say
+        await call()
+        await call(stop=True)
+
+    asyncio.run(scenario())
+    assert [r.getMessage().partition(".")[0] for r in caplog.records if r.levelname == "INFO" and "cycle recording" in r.getMessage()] == [
+        "A cycle recording has started", "The cycle recording was stopped by hand"]
+
+
+def test_the_end_says_backups_hold_it(tmp_path, bermuda, notes):
+    async def scenario():
+        hass = await _open(tmp_path)
+        hass.data[cycle_recorder.DATA].recording._end("time")
+        await _settle()
+        assert "backups" in notes[0]
 
     asyncio.run(scenario())

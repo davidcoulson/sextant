@@ -294,10 +294,7 @@ def get_filtered_entities(hass):
 
     ent_reg = er.async_get(hass)
     filtered = set()
-    for state in world.states(hass):
-        eid = state.entity_id
-        if not (eid.startswith("sensor.") and "_distance_to_" in eid):
-            continue
+    for eid in world.entity_ids(hass, "sensor", "_distance_to_"):
         entry = ent_reg.async_get(eid)
         if entry is None or entry.platform != "bermuda":
             continue
@@ -705,9 +702,9 @@ def cleanup_legacy_sextant_entities(hass):
 def cleanup_legacy_sextant_states(hass):
     """Remove lingering legacy states from the state machine."""
     legacy_state_ids = [
-        state.entity_id
-        for state in world.states(hass)
-        if is_legacy_sextant_entity_id(state.entity_id)
+        entity_id
+        for entity_id in world.entity_ids(hass, "sensor", "_sextant_")
+        if is_legacy_sextant_entity_id(entity_id)
     ]
     for entity_id in legacy_state_ids:
         _LOGGER.info("Removing legacy Sextant state: %s", entity_id)

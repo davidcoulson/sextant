@@ -1,4 +1,5 @@
 """The one door for what the engine reads (sextant/world.py)."""
+import ast
 import asyncio
 import importlib
 import sys
@@ -20,14 +21,14 @@ def run(coro):
 ENGINE_READERS, ENGINE_TICKS, ENGINE_PUSHES = world.READERS, world.TICKS, world.PUSHES
 
 EXPECTED_READERS = {
-    "state", "states", "last_state",
+    "state", "states", "entity_ids", "zones", "device_trackers", "last_state",
     "bermuda.hold", "bermuda.async_api_available", "bermuda.async_get_snapshot_distance_pairs",
     "bermuda.async_get_tracked_device_prefixes", "bermuda.async_get_scanner_ages", "bermuda.async_get_readings",
     "bermuda.async_get_scanner_ranging", "bermuda.async_get_tracked_devices", "bermuda.async_get_findmy_accessories",
     "bermuda.async_get_scanner_directory", "bermuda.async_get_readings_by_address", "bermuda.dump",
     "adverts.worn_now", "adverts.in_use_now", "tags.levels_now", "tags.beacons_now",
-    "registry.radars", "registry.robot_map", "registry.wifi", "registry.access_points", "registry.phones",
-    "entries.unifi", "entries.mobile_app", "entries.roborock", "entries.options",
+    "registry.radars", "registry.robot_map", "registry.wifi", "registry.access_points", "registry.entities", "registry.phones",
+    "entries.unifi", "entries.mobile_app", "entries.roborock", "entries.options", "config.has_recorder",
     "service.roborock.get_vacuum_current_position", "service.ecovacs.raw_get_positions",
     "history.last_charge",
     "store.layout", "store.truth", "store.fp_gains", "store.fp_refs", "store.wifi_heat", "store.habits", "store.runtime",
@@ -260,7 +261,6 @@ def test_states_are_recorded_as_plain_data_and_replayed():
     world.record(sink)
     assert world.state(hass, "binary_sensor.door") is door
     assert world.state(hass, "binary_sensor.gone") is None
-    assert len(world.states(hass)) == 2
     assert world.states(hass, "binary_sensor") == [door]
     assert run(world.last_state(Entity())).state == "5"
 
@@ -269,10 +269,10 @@ def test_states_are_recorded_as_plain_data_and_replayed():
     reads = [c[2:] for c in sink.calls]
     assert reads[0] == ("state", ("binary_sensor.door",), plain)
     assert reads[1] == ("state", ("binary_sensor.gone",), None)
-    assert reads[2][:2] == ("states", (None,)) and reads[3] == ("states", ("binary_sensor",), [{"e": "binary_sensor.door", **plain}])
-    assert reads[4] == ("last_state", ("sensor.restored",), {**plain, "s": "5"})
+    assert reads[2] == ("states", ("binary_sensor",), [{"e": "binary_sensor.door", **plain}])
+    assert reads[3] == ("last_state", ("sensor.restored",), {**plain, "s": "5"})
 
-    answers = {"state": plain, "states": reads[3][2], "last_state": {**plain, "s": "5"}}
+    answers = {"state": plain, "states": reads[2][2], "last_state": {**plain, "s": "5"}}
     world.replay(Source(answers))
     st = world.state(_no_hass(), "binary_sensor.door")
     assert (st.entity_id, st.state, st.last_updated) == ("binary_sensor.door", "on", door.last_updated)
@@ -362,6 +362,130 @@ def test_no_engine_module_reads_states_behind_the_door_s_back():
     assert "states.get(entity_id)" not in (package / "sensor.py").read_text()
 
 
+def test_every_engine_read_of_many_states_names_a_domain():
+    package = Path(world.__file__).parent
+    calls = 0
+    for name in ENGINE:
+        for node in ast.walk(ast.parse((package / name).read_text())):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("states", "entity_ids")
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "world"):
+                calls += 1
+                domain = node.args[1] if len(node.args) > 1 else None
+                assert isinstance(domain, ast.Constant) and isinstance(domain.value, str), f"{name}:{node.lineno}"
+    assert calls
+
+
+def test_a_read_of_many_states_is_filtered_before_it_is_recorded():
+    phone, desk, door = _state("sensor.phone_distance_to_desk"), _state("sensor.desk"), _state("binary_sensor.door_distance_to_x")
+    hass = _hass(phone, desk, door)
+    sink = Sink()
+    for mode in ("off", "record"):
+        if mode == "record":
+            world.record(sink)
+        assert world.states(hass, "sensor", "_distance_to_") == [phone]
+        assert world.entity_ids(hass, "sensor", "_distance_to_") == [phone.entity_id]
+        assert world.entity_ids(hass, "sensor") == [phone.entity_id, desk.entity_id]
+    assert [(c[2], c[3]) for c in sink.calls] == [
+        ("states", ("sensor", "_distance_to_")), ("entity_ids", ("sensor", "_distance_to_")), ("entity_ids", ("sensor",))]
+    assert "sensor.desk" not in repr(sink.calls[0]) and sink.calls[1][4] == [phone.entity_id]
+
+
+def test_a_read_of_every_state_is_not_recorded_and_says_so_once(caplog):
+    hass = _hass(_state("sensor.a"), _state("lock.b"))
+    assert len(world.states(hass)) == 2 and caplog.records == []
+    sink = Sink()
+    world.record(sink)
+    assert len(world.states(hass)) == len(world.states(hass)) == 2
+    assert sink.calls == [] and world.mode == "record" and len(caplog.records) == 1
+
+
+def test_a_recorded_state_holds_no_access_token():
+    camera = _state("camera.front")
+    camera.attributes = {"access_token": "made-up-key", "entity_picture": "/api/camera_proxy/camera.front?token=made-up-key", "fps": 5}
+    sink = Sink()
+    world.record(sink)
+    assert world.state(_hass(camera), "camera.front") is camera and "access_token" in camera.attributes
+    assert sink.calls[0][4]["a"] == {"entity_picture": "/api/camera_proxy/camera.front", "fps": 5}
+
+
+def test_zones_and_trackers_are_recorded_with_what_the_engine_reads_of_them():
+    zone, router, gps = _state("zone.home", "2"), _state("device_tracker.wifi", "home"), _state("device_tracker.gps", "home")
+    zone.name, zone.attributes = "Home", {"latitude": 1.5, "persons": ["person.a"]}
+    router.attributes = {"source_type": "router", "mac": "02:00:00:00:00:01", "hostname": "made-up"}
+    gps.attributes = {"source_type": "gps", "latitude": 1.5}
+    hass = _hass(zone, router, gps)
+    sink = Sink()
+    world.record(sink)
+    assert world.zones(hass) == [zone]
+    assert world.device_trackers(hass) == [(st.entity_id, "home", st.attributes) for st in (router, gps)]
+    assert [c[4] for c in sink.calls] == [
+        [("zone.home", "Home")], [("device_tracker.wifi", "home", {"source_type": "router", "mac": "02:00:00:00:00:01"})]]
+    world.replay(Source({"zones": sink.calls[0][4]}))
+    assert [(z.entity_id, z.name) for z in world.zones(_no_hass())] == [("zone.home", "Home")]
+
+
+def test_a_sink_that_holds_the_answer_is_not_given_it_again():
+    plained = []
+
+    @world.reads("x", plain=lambda value: plained.append(value) or value)
+    def f(hass, a):
+        return a
+
+    class Skips(Sink):
+        def skip(self, i, name, args):
+            return args == (1,)
+
+    sink = Skips()
+    world.record(sink)
+    assert [f(None, 1), f(None, 2)] == [1, 2]
+    assert plained == [2] and sink.calls == [("read", None, "x", (2,), 2)]
+
+
+@pytest.mark.parametrize("deaf", [False, True])
+def test_a_sink_is_told_when_its_recording_is_turned_off(deaf, caplog):
+    @world.reads("secretive", plain=lambda value: {}[value])
+    def f(hass):
+        return "made-up-key"
+
+    told = []
+
+    class Tells(Sink):
+        def failed(self):
+            told.append(world.mode)
+            if deaf:
+                raise RuntimeError("no")
+
+    world.record(Tells())
+    assert f(None) == "made-up-key"
+    assert told == ["off"] and world.mode == "off"
+    # The log names the reader, never what it answered.
+    assert "secretive" in caplog.text and "made-up-key" not in caplog.text
+
+
+@pytest.mark.parametrize("coroutine", [False, True])
+def test_off_a_reader_looks_at_the_mode_once(monkeypatch, coroutine):
+    looks = []
+
+    class Mode(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            looks.append(other)
+            return str(self) is other or str.__eq__(self, other)
+
+    if coroutine:
+        @world.reads("x")
+        async def f(hass):
+            return 1
+    else:
+        @world.reads("x")
+        def f(hass):
+            return 1
+    monkeypatch.setattr(world, "mode", Mode("off"))
+    assert (run(f(None)) if coroutine else f(None)) == 1
+    assert looks == ["off"]
+
+
 def test_states_calls_home_assistant_as_the_engine_did():
     bare = types.SimpleNamespace(states=types.SimpleNamespace(async_all=lambda: []))
     assert world.states(bare) == []
@@ -445,7 +569,7 @@ def test_the_last_charge_is_asked_of_the_recorder_once_and_again_after_a_failure
     world.record(sink)
     sextant._ask_last_charge(hass, "watch", "sensor.w", 1e9)
     assert sextant._last_charging == {"watch": 50.0} and sextant._charging_asked == {("watch", "sensor.w")}
-    assert sink.calls == [("read", None, "history.last_charge", ("sensor.w",), (50.0, None, True))]
+    assert sink.calls == [("read", None, "history.last_charge", ("sensor.w",), (50.0, None))]
 
     sextant._charging_asked.clear()
     recorder.get_instance = lambda h: 1 / 0
@@ -484,6 +608,82 @@ def test_a_companion_phone_s_notifier_and_network_sensors(monkeypatch):
     assert sent == [("notify", "mobile_app_my_phone", "request_location_update")]
     up.clear()
     assert sextant._ask_phones_for_location(hass, {}, "person.a") is False
+
+
+def _two_phones(monkeypatch, asked):
+    """Two companion phones; the registry fails on the second."""
+    phones = {e: _entry(e, device_id=e, config_entry_id=e) for e in ("device_tracker.one", "device_tracker.two")}
+    _registries(monkeypatch, {**phones, "sensor.one_ssid": _entry("sensor.one_ssid", device_id="device_tracker.one")})
+    whole = sextant.er.async_get(None).async_get
+
+    def get(eid):
+        asked.append(eid)
+        if eid == "device_tracker.two":
+            raise RuntimeError("registry trouble")
+        return whole(eid)
+    monkeypatch.setattr(sextant.er, "async_get", lambda h: asked.append("registry") or types.SimpleNamespace(async_get=get))
+    monkeypatch.setattr(sextant, "slugify", lambda text: text)
+    monkeypatch.setattr(sextant.persons_mod, "gps_sources", lambda layout, person: list(phones))
+    hass = _hass(_state("sensor.one_ssid", "home-net"))
+    hass.config_entries = types.SimpleNamespace(async_get_entry=lambda i: types.SimpleNamespace(data={"device_name": "one"}))
+    hass.services = types.SimpleNamespace(has_service=lambda *a: True, async_call=lambda *a, **k: asked.append("push"))
+    hass.async_create_task = lambda sent: None
+    return hass
+
+
+@pytest.mark.parametrize("recording", [False, True])
+def test_a_phone_is_asked_before_the_next_is_looked_up(monkeypatch, recording):
+    asked = []
+    hass = _two_phones(monkeypatch, asked)
+    if recording:
+        world.record(Sink())
+    assert sextant._ask_phones_for_location(hass, {}, "person.a") is True
+    assert asked == ["registry", "device_tracker.one", "push", "device_tracker.two"]
+    assert not recording or world.mode == "record"
+
+    def no_registry(_hass):
+        raise RuntimeError("not up")
+    monkeypatch.setattr(sextant.er, "async_get", no_registry)
+    with pytest.raises(RuntimeError, match="not up"):   # no phone's own trouble: the caller's
+        sextant._ask_phones_for_location(hass, {}, "person.a")
+    assert sextant._phone_ssids(hass, {}, "person.a") == []
+
+
+@pytest.mark.parametrize("recording", [False, True])
+def test_the_networks_read_before_an_error_count(monkeypatch, recording):
+    asked = []
+    hass = _two_phones(monkeypatch, asked)
+    if recording:
+        world.record(Sink())
+    assert [ssid for ssid, _at in sextant._phone_ssids(hass, {}, "person.a")] == ["home-net"]
+    assert asked == ["registry", "device_tracker.one", "device_tracker.two"]
+
+
+def test_the_recorder_is_looked_for_only_after_a_failed_history_read(monkeypatch):
+    looked = []
+
+    class Components(set):
+        def __contains__(self, name):
+            looked.append(name)
+            return False
+
+    async def executor(f):
+        return f()
+    recorder = types.SimpleNamespace(
+        get_instance=lambda h: types.SimpleNamespace(async_add_executor_job=executor),
+        history=types.SimpleNamespace(state_changes_during_period=lambda *a, **k: {}))
+    monkeypatch.setitem(sys.modules, "homeassistant.components.recorder", recorder)
+    monkeypatch.setattr(sextant.persons_mod, "last_charge_began", lambda states: 50.0)
+    monkeypatch.setattr(sextant, "_charging_asked", set())
+    monkeypatch.setattr(sextant, "_last_charging", {})
+    monkeypatch.setattr(sextant, "get_layout", lambda h: {"thing_charging_entity": {"watch": "sensor.w"}})
+    hass = types.SimpleNamespace(config=types.SimpleNamespace(components=Components()), async_create_task=run)
+    sextant._ask_last_charge(hass, "watch", "sensor.w", 1e9)
+    assert sextant._last_charging == {"watch": 50.0} and looked == []
+    recorder.get_instance = lambda h: 1 / 0
+    sextant._charging_asked.clear()
+    sextant._ask_last_charge(hass, "watch", "sensor.w", 1e9)
+    assert looked == ["recorder"] and sextant._charging_asked == {("watch", "sensor.w")}   # no recorder: not asked again
 
 
 def test_only_an_outside_door_s_own_change_is_a_push(monkeypatch):

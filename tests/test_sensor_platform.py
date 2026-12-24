@@ -23,7 +23,7 @@ class _States:
     def __init__(self):
         self.states = {}
 
-    def async_all(self):
+    def async_all(self, domain=None):
         return [types.SimpleNamespace(entity_id=e) for e in self.states]
 
     def async_remove(self, entity_id):

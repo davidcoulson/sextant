@@ -12,7 +12,10 @@ import inspect
 import itertools
 import logging
 import time
+import types
 from datetime import datetime, timezone
+
+from .wifi import ROUTER
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -28,11 +31,12 @@ PUSHES: dict = {}
 _sink = None
 _source = None
 _numbers = itertools.count(1)
+_warned = False   # of a read of every state, in this recording
 
 
 def record(sink) -> None:
-    global mode, _sink, _source
-    _sink, _source, mode = sink, None, "record"
+    global mode, _sink, _source, _warned
+    _sink, _source, mode, _warned = sink, None, "record", False
 
 
 def replay(source) -> None:
@@ -49,11 +53,16 @@ def _tell(send) -> None:
     """Hand something to the sink. An error here stops the recording, never the engine."""
     if mode != "record":
         return
+    sink = _sink
     try:
-        send(_sink)
+        send(sink)
     except Exception:  # noqa: BLE001
         off()
         _LOGGER.exception("The recording failed and has stopped")
+        try:
+            getattr(sink, "failed", lambda: None)()   # it may hold listeners and an open file
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("The recorder could not be told that it has stopped")
 
 
 def _register(table: dict, name: str, f) -> None:
@@ -69,7 +78,9 @@ def _args(args: tuple, kwargs: dict) -> tuple:
 
 
 def reads(name: str, *, default=None, plain=lambda value: value, back=lambda args, value: value):
-    """Tap f(hass, *args). `plain` makes its value recordable; `back` undoes that in replay."""
+    """Tap f(hass, *args). `plain` makes its value recordable; `back` undoes that in replay.
+
+    A sink with a `skip(i, name, args)` that answers true already holds the answer to that question in that tick."""
     def deco(f):
         _register(READERS, name, f)
 
@@ -77,11 +88,22 @@ def reads(name: str, *, default=None, plain=lambda value: value, back=lambda arg
             return back(args, _source.answer(current.get(), name, args, default))
 
         def note(args, value):
-            _tell(lambda sink: sink.read(current.get(), name, args, plain(value)))
+            def send(sink):
+                i = current.get()
+                if hasattr(sink, "skip") and sink.skip(i, name, args):
+                    return
+                try:
+                    recordable = plain(value)
+                except Exception as err:  # noqa: BLE001 - its text may quote the value, so only its type is passed on
+                    raise TypeError(f"The answer of {name} cannot be recorded ({type(err).__name__})") from None
+                sink.read(i, name, args, recordable)
+            _tell(send)
 
         if inspect.iscoroutinefunction(f):
             @functools.wraps(f)
             async def reader(hass, *args, **kwargs):
+                if mode == "off":
+                    return await f(hass, *args, **kwargs)
                 if mode == "replay":
                     return answer(_args(args, kwargs))
                 value = await f(hass, *args, **kwargs)
@@ -91,6 +113,8 @@ def reads(name: str, *, default=None, plain=lambda value: value, back=lambda arg
         else:
             @functools.wraps(f)
             def reader(hass, *args, **kwargs):
+                if mode == "off":
+                    return f(hass, *args, **kwargs)
                 if mode == "replay":
                     return answer(_args(args, kwargs))
                 value = f(hass, *args, **kwargs)
@@ -161,10 +185,18 @@ class RecordedState:
         return self.attributes.get("friendly_name") or self.entity_id.partition(".")[2]
 
 
+def recordable_attributes(attributes) -> dict:
+    """An entity's attributes without the token that opens its picture to anyone who has it."""
+    out = {k: v for k, v in attributes.items() if k != "access_token"}
+    if isinstance(picture := out.get("entity_picture"), str):
+        out["entity_picture"] = picture.partition("?")[0]
+    return out
+
+
 def _plain_state(st) -> dict | None:
     if st is None:
         return None
-    return {"s": st.state, "a": dict(st.attributes), "lc": st.last_changed.timestamp(), "lu": st.last_updated.timestamp()}
+    return {"s": st.state, "a": recordable_attributes(st.attributes), "lc": st.last_changed.timestamp(), "lu": st.last_updated.timestamp()}
 
 
 def _recorded_state(args: tuple, recorded: dict | None) -> RecordedState | None:
@@ -176,15 +208,55 @@ def state(hass, entity_id: str):
     return hass.states.get(entity_id)
 
 
+def _matching(hass, domain, contains=None) -> list:
+    found = hass.states.async_all() if domain is None else hass.states.async_all(domain)
+    return [st for st in found if contains is None or contains in st.entity_id]
+
+
 @reads("states", default=(),
        plain=lambda found: [{"e": st.entity_id, **_plain_state(st)} for st in found],
        back=lambda args, recorded: [RecordedState(r["e"], r) for r in recorded])
-def _states(hass, domain):
-    return list(hass.states.async_all() if domain is None else hass.states.async_all(domain))
+def _states(hass, domain, contains=None):
+    return _matching(hass, domain, contains)
 
 
-def states(hass, domain: str | None = None) -> list:
-    return _states(hass, domain)  # domain always passed on, so it is always part of the reader's args
+def states(hass, domain: str | None = None, contains: str | None = None) -> list:
+    """The states of a domain whose entity id holds `contains`. The recording holds just those, so ask for no more
+    than is used: other integrations keep keys in their attributes."""
+    global _warned
+    if domain is None and contains is None and mode == "record":
+        if not _warned:
+            _warned = True
+            _LOGGER.warning("Every state in Home Assistant was read at once: that is not recorded")
+        return _matching(hass, None)
+    # The domain is always passed on, so it is always part of the reader's args.
+    return _states(hass, domain) if contains is None else _states(hass, domain, contains)
+
+
+@reads("entity_ids", default=())
+def entity_ids(hass, domain: str, contains: str | None = None) -> list:
+    """The entity ids of a domain that hold `contains`, for where the states themselves are not needed."""
+    return [st.entity_id for st in _matching(hass, domain, contains)]
+
+
+@reads("zones", default=(),
+       plain=lambda found: [(z.entity_id, z.name) for z in found],
+       back=lambda args, recorded: [types.SimpleNamespace(entity_id=e, name=name) for e, name in recorded])
+def zones(hass) -> list:
+    """Home Assistant's zones. Recorded: their ids and names."""
+    return _matching(hass, "zone")
+
+
+_ROUTER_TRACKER = ("source_type", "mac", "ap_mac", "friendly_name", "essid")
+
+
+@reads("device_trackers", default=(),
+       plain=lambda found: [(entity_id, value, {k: attrs[k] for k in _ROUTER_TRACKER if k in attrs})
+                            for entity_id, value, attrs in found if attrs.get("source_type") == ROUTER])
+def device_trackers(hass) -> list:
+    """[(entity id, state, attributes)] of every device tracker, for the Wi-Fi view. Recorded: only the routers'
+    clients, with what that view reads of them. The others hold where people are."""
+    return [(st.entity_id, st.state, st.attributes) for st in _matching(hass, "device_tracker")]
 
 
 # The entity stands where hass does: it is what gets asked, and only its id is recorded.

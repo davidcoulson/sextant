@@ -9,6 +9,7 @@ import importlib
 import importlib.util
 import sys
 import time
+import types
 from pathlib import Path
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
@@ -2908,10 +2909,7 @@ def _bermuda_distance_sensor_ids(hass):
 
     ent_reg = er.async_get(hass)
     ids = []
-    for st in world.states(hass, "sensor"):
-        eid = st.entity_id
-        if "_distance_to_" not in eid:
-            continue
+    for eid in world.entity_ids(hass, "sensor", "_distance_to_"):
         entry = ent_reg.async_get(eid)
         if entry is None or entry.platform != "bermuda":
             continue
@@ -2939,7 +2937,7 @@ def _scanner_slugs_and_readings(hass):
         return slugs, with_reading
 
     with_reading = set()
-    for st in world.states(hass, "sensor"):
+    for st in world.states(hass, "sensor", "_distance_to_"):
         eid = st.entity_id
         if eid not in allowed:
             continue
@@ -3199,7 +3197,7 @@ def _scanner_linking(hass, coordinates_json):
             by_slug.setdefault(scanner_slug, []).append({"device": device_slug, "entity_id": eid, "state": state})
     else:
         allowed = set(_bermuda_distance_sensor_ids(hass))
-        for st in world.states(hass, "sensor"):
+        for st in world.states(hass, "sensor", "_distance_to_"):
             eid = st.entity_id
             if eid not in allowed:
                 continue
@@ -3280,7 +3278,7 @@ def _beacon_links(hass):
             })
     else:
         allowed = set(_bermuda_distance_sensor_ids(hass))
-        for st in world.states(hass, "sensor"):
+        for st in world.states(hass, "sensor", "_distance_to_"):
             eid = st.entity_id
             if eid not in allowed:
                 continue
@@ -6838,9 +6836,9 @@ _charging_asked: set = set()   # (thing, sensor) pairs whose charge sensor's his
 CHARGE_LOOKBACK_S = 3 * 86400.0
 
 
-@world.reads("history.last_charge", default=(None, None, False))
+@world.reads("history.last_charge", default=(None, None))
 async def _last_charge(asked, sensor):
-    """(when the sensor's last charge began or None, why it was not read or None, whether there is a recorder)."""
+    """(when the sensor's last charge began or None, why it was not read or None)."""
     hass, now = asked   # the time is no part of the key
     try:
         from homeassistant.components.recorder import get_instance, history  # noqa: PLC0415
@@ -6848,10 +6846,14 @@ async def _last_charge(asked, sensor):
         found = await get_instance(hass).async_add_executor_job(
             lambda: history.state_changes_during_period(
                 hass, start, None, sensor, no_attributes=True, include_start_time_state=False))
-        began, error = persons_mod.last_charge_began(found.get(sensor)), None
+        return persons_mod.last_charge_began(found.get(sensor)), None
     except Exception as e:  # noqa: BLE001 - _ask_last_charge handles it
-        began, error = None, str(e)
-    return began, error, "recorder" in hass.config.components
+        return None, str(e)
+
+
+@world.reads("config.has_recorder", default=False)
+def _has_recorder(hass):
+    return "recorder" in hass.config.components
 
 
 def _ask_last_charge(hass, ent, sensor, now):
@@ -6863,8 +6865,8 @@ def _ask_last_charge(hass, ent, sensor, now):
     _charging_asked.add((ent, sensor))
 
     async def ask():
-        began, error, recorder = await _last_charge((hass, now), sensor)
         try:
+            began, error = await _last_charge((hass, now), sensor)
             if error is not None:
                 raise OutsideReadError(error)
             same = (get_layout(hass) or {}).get("thing_charging_entity", {}).get(ent) == sensor   # not re-pointed meanwhile
@@ -6872,7 +6874,7 @@ def _ask_last_charge(hass, ent, sensor, now):
                 _last_charging[ent] = began
         except Exception as e:  # noqa: BLE001 - no recorder: the hold starts with the next charge
             _LOGGER.debug("Charge history for %s not read: %s", sensor, e)
-            if recorder:
+            if _has_recorder(hass):
                 _charging_asked.discard((ent, sensor))   # the recorder was not ready: ask again next cycle
     hass.async_create_task(ask())
 
@@ -7266,7 +7268,7 @@ def _wifi_cycle(hass, layout, by_person):
     """This cycle's Wi-Fi view (see _wifi_now): the client trackers, the
     access points, and which tracker is whose - the People card's table
     first, Sextant's own suggestion where it has none."""
-    states = [(st.entity_id, st.state, st.attributes) for st in world.states(hass, "device_tracker")]
+    states = world.device_trackers(hass)
     # The access points are whatever some client is on, plus any router
     # tracker that is a Ubiquiti device itself (UniFi tracks its own access
     # points and switches as clients of nothing): neither is a phone.
@@ -7408,53 +7410,54 @@ def _wifi_floor_factor(entity, layout, floor_name):
     return wifi_mod.floor_factor(wifi["odds"], floor_name, weight)
 
 
-@world.reads("entries.mobile_app", default={})
-def _phone_notifiers(hass, trackers):
-    """{tracker: the notify action that reaches its companion-app phone}, without those that have none up yet."""
-    ent_reg = er.async_get(hass)   # outside the try: no registry stops the caller
-    out = {}
-    for eid in trackers:
-        try:
-            entry = ent_reg.async_get(eid)
-            if not entry or entry.platform != "mobile_app" or not entry.config_entry_id:
-                continue
-            cfg = hass.config_entries.async_get_entry(entry.config_entry_id)
-            name = "mobile_app_" + slugify(str((cfg.data if cfg else {}).get("device_name") or ""))
-            if hass.services.has_service("notify", name):
-                out[eid] = name
-        except Exception:
-            _LOGGER.debug("location request for %s failed", eid, exc_info=True)
-    return out
+@world.reads("registry.entities", plain=lambda registry: None)
+def _entity_registry(hass):
+    """The entity registry. A replay has none: there the readers it is handed to answer from the recording."""
+    return er.async_get(hass)
+
+
+@world.reads("entries.mobile_app")
+def _phone_notifier(asked, eid):
+    """The notify action that reaches this tracker's companion-app phone, or None when there is none or it is not up yet."""
+    hass, ent_reg = asked
+    entry = ent_reg.async_get(eid)
+    if not entry or entry.platform != "mobile_app" or not entry.config_entry_id:
+        return None
+    cfg = hass.config_entries.async_get_entry(entry.config_entry_id)
+    name = "mobile_app_" + slugify(str((cfg.data if cfg else {}).get("device_name") or ""))
+    return name if hass.services.has_service("notify", name) else None
 
 
 def _ask_phones_for_location(hass, layout, person):
     """Fire a request_location_update push at each of the person's companion-app
     phones. False when none was sent (no phone, or its notify service is not
     up yet), so the caller asks again next cycle."""
+    ent_reg = _entity_registry(hass)
     sent = False
-    trackers = tuple(persons_mod.gps_sources(layout, person))
-    notifiers = _phone_notifiers(hass, trackers)
-    for eid in trackers:
-        if eid not in notifiers:
-            continue
+    for eid in persons_mod.gps_sources(layout, person):
         try:
-            hass.async_create_task(hass.services.async_call(
-                "notify", notifiers[eid], {"message": "request_location_update"}, blocking=False))
-            sent = True
+            name = _phone_notifier((hass, ent_reg), eid)
+            if name is not None:
+                hass.async_create_task(hass.services.async_call(
+                    "notify", name, {"message": "request_location_update"}, blocking=False))
+                sent = True
         except Exception:
             _LOGGER.debug("location request for %s failed", eid, exc_info=True)
     return sent
 
 
-@world.reads("registry.phones", default=())
-def _phone_ssid_sensors(hass, eid):
-    """The Wi-Fi network sensors on this tracker's companion-app phone."""
-    ent_reg = er.async_get(hass)
+def _is_ssid_sensor(e):
+    return e.domain == "sensor" and e.entity_id.endswith(("_ssid", "_wifi_connection"))
+
+
+@world.reads("registry.phones", default=(), plain=lambda entries: [e.entity_id for e in entries if _is_ssid_sensor(e)],
+             back=lambda args, ids: [types.SimpleNamespace(domain="sensor", entity_id=i) for i in ids])
+def _phone_entities(ent_reg, eid):
+    """The registry entries on this tracker's companion-app phone. Recorded: only the ids of its Wi-Fi network sensors."""
     entry = ent_reg.async_get(eid)
     if not entry or entry.platform != "mobile_app" or not entry.device_id:
-        return []
-    return [e.entity_id for e in er.async_entries_for_device(ent_reg, entry.device_id)
-            if e.domain == "sensor" and e.entity_id.endswith(("_ssid", "_wifi_connection"))]
+        return ()
+    return er.async_entries_for_device(ent_reg, entry.device_id)
 
 
 def _phone_ssids(hass, layout, person):
@@ -7463,11 +7466,13 @@ def _phone_ssids(hass, layout, person):
     persons.ssid_left. None found, or the registry not up: [], which says nothing."""
     out = []
     try:
+        ent_reg = _entity_registry(hass)
         for eid in persons_mod.gps_sources(layout, person):
-            for sensor in _phone_ssid_sensors(hass, eid):
-                st = world.state(hass, sensor)
-                if st is not None:
-                    out.append((st.state, st.last_changed.timestamp()))
+            for e in _phone_entities(ent_reg, eid):
+                if _is_ssid_sensor(e):
+                    st = world.state(hass, e.entity_id)
+                    if st is not None:
+                        out.append((st.state, st.last_changed.timestamp()))
     except Exception:  # noqa: BLE001 - a phone's network is a help, never a stop
         _LOGGER.debug("Phone networks for %s not read", person, exc_info=True)
     return out
@@ -11267,7 +11272,8 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
     async with LAYOUT_LOCK:
         for key in [k for k in hass.data if str(k).startswith("sextant_")
                     and k not in ("sextant_views_registered", "sextant_stop_listeners", "sextant_reloading",
-                                  "sextant_reload_blocked", "sextant_started_requirements")]:  # installed only at a restart
+                                  "sextant_reload_blocked", cycle_recorder.LOCK, cycle_recorder.STOPS,
+                                  "sextant_started_requirements")]:  # installed only at a restart
             hass.data.pop(key, None)
         hass.data.pop(DOMAIN, None)
         return _forget_code(hass, __name__, DOMAIN) if forget else []
@@ -11780,10 +11786,9 @@ async def async_unload_entry(hass: HomeAssistant, entry):
 
     # Remove Sextant states from the state machine when integration is unloaded.
     sextant_state_ids = [
-        state.entity_id
-        for state in world.states(hass)
-        if state.entity_id.startswith("sensor.")
-        and state.entity_id.endswith(
+        entity_id
+        for entity_id in world.entity_ids(hass, "sensor", "_sextant_")
+        if entity_id.endswith(
             ("_sextant_room", "_sextant_floor", "_sextant_nearest_room", "_sextant_spot", "_sextant_location")
         )
     ]

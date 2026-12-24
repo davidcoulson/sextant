@@ -77,7 +77,7 @@ class SextantPersonTracker(TrackerEntity):
 
     def _zone_states(self):
         hass = getattr(self, "hass", None)
-        return world.states(hass, "zone") if hass is not None else []
+        return world.zones(hass) if hass is not None else []
 
     @callback
     def set_fix(self, fix):
