@@ -8,9 +8,12 @@ export function addons() {
   return (globalThis.sextantAddons ||= { interface: 1, pictures: [] });
 }
 
+// Anyone can write the global: a malformed one must not throw into the card's render.
+const list = () => { const p = addons().pictures; return Array.isArray(p) ? p : []; };
+
 /** The first resolver's picture for a where-card entry, or null. A broken add-on is skipped, never the row. */
 export function pictureFrom(entry, ctx) {
-  for (const r of addons().pictures) {
+  for (const r of list()) {
     try {
       const url = r.picture?.(entry, ctx);
       if (url && typeof url === "string") return url;
@@ -21,7 +24,7 @@ export function pictureFrom(entry, ctx) {
 
 /** The entities the resolvers read for an entry, which a dashboard does not name. */
 export function pictureEntities(entry) {
-  return addons().pictures.flatMap((r) => {
+  return list().flatMap((r) => {
     try {
       const ids = r.entities?.(entry);
       return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];

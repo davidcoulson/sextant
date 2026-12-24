@@ -542,3 +542,12 @@ test("an add-on's global made first is not replaced", () => {
   assert.equal(pictureOf(atHome), "/first.jpg");
   assert.equal(addons(), made);
 });
+
+test("a malformed add-ons global costs no card its rows", () => {
+  for (const made of [{ interface: 1 }, { interface: 1, pictures: {} }]) {
+    globalThis.sextantAddons = made;
+    assert.equal(pictureOf(atHome), "/person.jpg");
+    assert.deepEqual(pictureEntities({ entity: "sensor.x" }), []);
+    assert.equal(addons(), made);
+  }
+});
