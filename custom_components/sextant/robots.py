@@ -192,4 +192,6 @@ def other_map(cfg, selected, options):
     lined-up map was renamed), the robot is placed as before."""
     lined_up = cfg.get("map_name") or (f"Map {cfg['map_flag']}" if cfg.get("map_flag") is not None else None)
     options = options or ()
-    return selected if lined_up in options and selected in options and selected != lined_up else None
+    if selected in ("unknown", "unavailable") or lined_up not in options or selected not in options:
+        return None
+    return selected if selected != lined_up else None

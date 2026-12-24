@@ -526,6 +526,8 @@ def test_another_map_is_only_called_when_the_lined_up_one_is_still_known():
     assert robots.other_map({}, "Upstairs", both) is None, "lined up before the map was recorded"
     assert robots.other_map({"map_name": "Basement "}, "Basement", ["Basement ", "Upstairs"]) is None, \
         "a selected map that is not one of the robot's maps says nothing"
+    assert robots.other_map(cfg, "unavailable", ["Ground", "unavailable"]) is None, \
+        "an unavailable select is not a map, even beside a map of that name"
     # Roborock shows a map without a name as "Map <number>".
     assert robots.other_map({"map_name": None, "map_flag": 0}, "Map 1", ["Map 0", "Map 1"]) == "Map 1"
     assert robots.other_map({"map_name": None, "map_flag": 0}, "Map 0", ["Map 0", "Map 1"]) is None
@@ -575,13 +577,21 @@ def test_a_cleaning_robot_on_another_map_is_not_asked_or_placed(tmp_path):
     assert tasks == [] and calls == [] and _row() is None
 
 
-def test_a_read_that_lands_after_the_map_changed_is_not_placed(tmp_path):
+def test_a_read_that_lands_after_the_map_changed_is_dropped_whole(tmp_path):
     hass, _calls, tasks = _hass_with_robot(tmp_path, "cleaning", position=(7000.0, 2000.0))
     now = _select_map(hass, "Ground")
-    run(sextant._robot_cycle(hass, st.get_layout(hass)))
+    drawn = _trail_coordinator("DUID-A", _trail_map([(6000.0, 2000.0), (7000.0, 2000.0)], (7000.0, 2000.0)))
+    hass.config_entries = types.SimpleNamespace(async_entries=lambda domain: (
+        [types.SimpleNamespace(runtime_data={"a": drawn})] if domain == "roborock" else []))
+    layout = st.get_layout(hass)
+    run(sextant._robot_cycle(hass, layout))
     now["map"] = "Upstairs"
     run(tasks.pop())
     assert _row() is None, "these millimetres may be the other map's"
+    assert not sextant._robot_state["vacuum.rocky"].get("trail_d"), "and so may the trail that came with them"
+    now["map"] = "Ground"
+    run(sextant._robot_cycle(hass, layout))
+    assert _row() is None, "back before a pass saw the other map: the dropped read is still not shown"
 
 
 def test_a_position_from_before_the_other_map_is_not_shown_again_on_return(tmp_path):
@@ -593,10 +603,21 @@ def test_a_position_from_before_the_other_map_is_not_shown_again_on_return(tmp_p
     assert _row()["cords"] == [700.0, 200.0]
     now["map"] = "Upstairs"
     run(sextant._robot_cycle(hass, layout))
-    sextant.apitricords = []
+    assert _row() is None, "known to be on another floor: its row goes now, not at the position timeout"
     now["map"] = "Ground"
     run(sextant._robot_cycle(hass, layout))
     assert _row() is None, "it is somewhere else by now: wait for a fresh read"
+
+
+def test_a_docked_robot_leaves_the_plan_when_its_map_changes(tmp_path):
+    hass, _calls, _tasks = _hass_with_robot(tmp_path, "docked")
+    now = _select_map(hass, "Ground")
+    layout = st.get_layout(hass)
+    run(sextant._robot_cycle(hass, layout))
+    assert _row()["cords"] == [100.0, 100.0]
+    now["map"] = "Upstairs"
+    run(sextant._robot_cycle(hass, layout))
+    assert _row() is None, "the dock it is on now is another floor's"
 
 
 def test_lining_up_records_which_map_it_was(tmp_path):
