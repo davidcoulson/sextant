@@ -243,7 +243,7 @@ def test_a_two_byte_minor_gives_the_battery_and_the_slot(monkeypatch):
     assert subs[tag](adv(0x5003, 101.0)) is None and tb.FRESH[tag] == (None, 102.0)   # an older packet, heard late
     assert tb.SEEN.pop(tag) == {(10770, 3)}   # ... which is motion heard since the last cycle all the same
     assert tb.beacons_now(None, devices, now_mono=103.0)["nrf"] == {"minors": {"76": 0x5003}, "age": 1.0, "holy": True, "mg": 0xC5 * 8}
-    # The frame's last byte is the motion peak, 8 mg a step: the newest packet's, from any proxy, for the log.
+    # The frame's last byte is the motion peak, 8 mg a step in layout version 1: the newest packet's, from any proxy, for the log.
     assert tb.byte_peak({76: frame(0x5001, last=25)}) == 200 and tb.byte_peak({76: frame(0x5001, last=0)}) == 0
     assert tb.byte_peak({76: frame(0x5001, 2322, last=25)}) is None and tb.byte_peak({65535: frame(0x5001)}) is None
     # From layout version 2 (the UUID's last byte) a step is 32 mg, so the byte reaches about 8 g.
