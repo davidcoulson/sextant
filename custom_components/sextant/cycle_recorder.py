@@ -176,6 +176,7 @@ class Recorder:
     def read(self, i, name, args, value) -> None:
         self.recording.read(i, name, args, value)
         if name == TEACHES and value is not None:   # None: Bermuda is not ready, or too old to say
+            self._learn_layout()
             self._flush()
 
     def _layout(self, i) -> None:
@@ -206,11 +207,15 @@ class Recorder:
             self._learn()
             self._flush()
 
+    def _learn_layout(self) -> None:
+        """Every flush needs this first: a layout saved since the last tick may have brought a new id."""
+        self._scrubber.add(cycle_log._layout_ids(get_layout(self.hass)))
+
     def _learn(self) -> None:
         """Learn the ids of a layout no tick has met yet, and ask Bermuda for its devices' ids, where no read of the engine's has just done so. Asked directly:
         the reader would record the answer, and it remembers slugs for the engine. A Bermuda that cannot
         answer teaches nothing here; the ids of its devices then come from the entity registry (_meet)."""
-        self._scrubber.add(cycle_log._layout_ids(get_layout(self.hass)))
+        self._learn_layout()
         api = bermuda_source._bermuda_api()
         if api is not None and "tracked_devices" in bermuda_source._features(api):
             self._scrubber.add(cycle_log._tracked_ids(api.async_get_tracked_devices(self.hass)))

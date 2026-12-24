@@ -747,6 +747,24 @@ def test_a_layout_saved_since_the_last_tick_is_known_to_every_flush(tmp_path, be
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("inside", [True, False], ids=["in a tick", "outside a tick"])
+def test_a_layout_saved_before_the_cycles_read_is_known_to_its_flush(tmp_path, bermuda, inside):
+    """Bermuda does not know the new thing yet, so only the layout can teach its id."""
+    async def scenario():
+        hass = await _open(tmp_path, layout={"thing_ids": {}})
+
+        def work(hass):
+            storage._bucket(hass)["layout"] = {"thing_ids": {"phone": _ID}}
+            storage._bump_layout_version(hass)
+            hass.bus.async_fire("sextant_layout_changed", {"thing": _ID, "note": f"added {_ID.upper()}_area"})
+            bermuda_source.async_get_tracked_devices(hass)
+
+        (_cycle(work) if inside else work)(hass)
+        assert "sextant_layout_changed" in _text(tmp_path) and "added h_" in _text(tmp_path) and _absent(tmp_path, _ID)
+
+    asyncio.run(scenario())
+
+
 def test_the_engines_end_does_not_wait_for_a_stuck_disk(tmp_path, bermuda, monkeypatch, caplog):
     monkeypatch.setattr(cycle_recorder, "LAST_SECS", 0.01)
 
