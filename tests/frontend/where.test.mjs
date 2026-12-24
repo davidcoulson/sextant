@@ -551,3 +551,56 @@ test("a malformed add-ons global costs no card its rows", () => {
     assert.equal(addons(), made);
   }
 });
+
+// What console.warn is given while fn runs.
+const warnings = (fn) => {
+  const said = [], real = console.warn;
+  console.warn = (...args) => said.push(args);
+  try { fn(); } finally { console.warn = real; }
+  return said;
+};
+
+test("nothing the add-ons global does reaches the card", () => {
+  const none = () => {
+    assert.equal(pictureOf(atHome), "/person.jpg");
+    assert.deepEqual(pictureEntities({ entity: "sensor.x" }), []);
+  };
+  globalThis.sextantAddons = { get pictures() { throw new Error("x"); } };
+  none();
+  const broken = [];
+  broken[Symbol.iterator] = () => { throw new Error("x"); };
+  for (const made of [{ pictures: broken }, { pictures: [null, 5, "x"] }, 5]) {
+    globalThis.sextantAddons = made;
+    assert.deepEqual(warnings(none), []);
+  }
+  Object.defineProperty(globalThis, "sextantAddons", { get() { throw new Error("x"); }, configurable: true });
+  none();
+});
+
+test("a failing resolver whose id cannot be read is still only skipped", () => {
+  const fail = () => { throw new Error("x"); };
+  resolve({ id: Symbol("s"), picture: fail, entities: fail }, { get id() { throw new Error("y"); }, picture: fail, entities: fail },
+    { id: "good", picture: () => "/good.jpg", entities: () => ["sensor.good"] });
+  assert.equal(warnings(() => {
+    assert.equal(pictureOf(atHome), "/good.jpg");
+    assert.deepEqual(pictureEntities({ entity: "sensor.x" }), ["sensor.good"]);
+  }).length, 2);
+});
+
+test("a resolver that adds resolvers while it is asked does not keep the card busy", () => {
+  let calls = 0;
+  const again = { id: "again", picture: () => { if (++calls < 50) addons().pictures.push(again); return null; },
+    entities: () => { if (++calls < 50) addons().pictures.push(again); return []; } };
+  resolve(again);
+  assert.equal(pictureOf(atHome), "/person.jpg");
+  assert.equal(calls, 1);
+  pictureEntities({ entity: "sensor.x" });
+  assert.equal(calls, 3, "the two there were when it was asked");
+});
+
+test("a failing resolver is reported once, not on every render", () => {
+  const fail = () => { throw new Error("x"); };
+  resolve({ id: "bad", picture: fail, entities: fail }, { id: "worse", picture: fail });
+  const said = warnings(() => { for (let n = 0; n < 3; n++) { pictureOf(atHome); pictureEntities({ entity: "sensor.x" }); } });
+  assert.deepEqual(said.map(([text]) => text), ["sextant add-on bad: picture", "sextant add-on worse: picture"]);
+});
