@@ -236,7 +236,7 @@ def _install_homeassistant_stubs():
     # The repairs registry: {(domain, issue_id): the create call's keywords} in hass.data.
     _module(
         "homeassistant.helpers.issue_registry",
-        IssueSeverity=types.SimpleNamespace(WARNING="warning"),
+        IssueSeverity=types.SimpleNamespace(ERROR="error", WARNING="warning"),
         async_get=lambda hass: types.SimpleNamespace(issues=hass.data.setdefault("issues", {})),
         async_create_issue=lambda hass, domain, issue_id, **k: hass.data.setdefault("issues", {}).__setitem__((domain, issue_id), k),
         async_delete_issue=lambda hass, domain, issue_id: hass.data.setdefault("issues", {}).pop((domain, issue_id), None),
