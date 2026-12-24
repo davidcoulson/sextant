@@ -512,7 +512,10 @@ class _FamilyEntries:
 
     async def async_unload(self, entry_id):
         self.calls.append(("unload", entry_id))
-        self._entry(entry_id).state = sextant.ConfigEntryState.NOT_LOADED
+        entry = self._entry(entry_id)
+        if entry.state is not sextant.ConfigEntryState.NOT_LOADED:
+            importlib.import_module(self.packages[entry.domain])   # as Home Assistant does, before it looks at the other states
+        entry.state = sextant.ConfigEntryState.NOT_LOADED
         return True
 
     async def async_setup(self, entry_id):
@@ -730,6 +733,36 @@ def test_a_stuck_add_on_blocks_only_itself(tmp_path, monkeypatch):
     with pytest.raises(sextant.HomeAssistantError, match="restart Home Assistant"):   # and does not lift the block
         house.call(integration=ADDON)
     assert sys.modules[PACKAGE] is house.module
+
+
+@pytest.mark.parametrize("state", ["SETUP_RETRY", "SETUP_ERROR"])
+def test_an_import_error_does_not_lock_out_an_add_on_that_was_waiting(tmp_path, monkeypatch, state):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    house.addon.state = sextant.ConfigEntryState[state]
+    before = dict(house.hass.data)
+    house.write("sub.py", "VALUE = no_such_name\n")
+    with pytest.raises(sextant.HomeAssistantError, match="no_such_name") as raised:
+        house.call(integration=ADDON)
+    assert "restart" not in str(raised.value)
+    assert f"{ADDON}_reload_blocked" not in house.hass.data
+    _core_untouched(house, before)
+    house.write("sub.py", "VALUE = 2\n")
+    house.call(integration=ADDON)
+    assert house.addon.state is sextant.ConfigEntryState.LOADED and house.addon.running == 2
+
+
+@pytest.mark.parametrize("state", ["LOADED", "FAILED_UNLOAD"])
+def test_an_add_on_that_may_be_partly_torn_down_is_blocked(tmp_path, monkeypatch, state):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    house.addon.state = sextant.ConfigEntryState[state]
+
+    async def fail(entry_id):
+        raise RuntimeError("not allowed")
+
+    house.entries.async_unload = fail
+    with pytest.raises(sextant.HomeAssistantError, match="not allowed; restart Home Assistant"):
+        house.call(integration=ADDON)
+    assert house.hass.data[f"{ADDON}_reload_blocked"] is True
 
 
 def test_an_add_on_waits_for_the_core_but_never_holds_it_up(tmp_path, monkeypatch):

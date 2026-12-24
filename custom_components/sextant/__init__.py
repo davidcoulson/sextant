@@ -11377,7 +11377,7 @@ async def _reload_code_once(hass, addon: str | None = None) -> None:
         raise HomeAssistantError(f"{addon} has no enabled config entry, so there is nothing to reload", translation_domain=DOMAIN, translation_key="addon_no_entry", translation_placeholders={"integration": addon})
     # For a rollback, which must not fail on a file: read before anything is unloaded.
     addon_platforms = await hass.async_add_executor_job(_entity_platforms, root) if addon else ()
-    if not hass.config_entries.async_loaded_entries(domain):
+    if not (loaded := hass.config_entries.async_loaded_entries(domain)):
         # Nothing is running, so an earlier reload failed: Home Assistant
         # imports the package to unload it, and a half-imported module
         # left in the caches would fail that again after the file is fixed.
@@ -11391,6 +11391,12 @@ async def _reload_code_once(hass, addon: str | None = None) -> None:
                 raise HomeAssistantError(f"{who}: {entry.title} did not unload and may be partly torn down")
             unloaded.append(entry)
     except Exception as err:
+        if addon and entry not in loaded and entry.state is not ConfigEntryState.FAILED_UNLOAD:
+            # It was only waiting (for Sextant, say), so nothing of it is torn down: Home Assistant imports the
+            # package to unload any entry, and the new code failed at that. A later call may try again.
+            down = await _set_up_entries(hass, unloaded)
+            note = f"; {down} did not set up again either" if down else ""
+            raise HomeAssistantError(f"{who}'s new code did not load ({err}){note}. Fix it and call sextant.reload_code again") from err
         # That entry may be partly torn down with entities still on this code, so a later call
         # (which drops the modules first when nothing is loaded) must not run before a restart.
         hass.data[blocked] = True
