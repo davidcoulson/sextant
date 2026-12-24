@@ -1,0 +1,448 @@
+"""The recording files (sextant/cycle_log.py): the encoding, the scrubber, the writer and the reader."""
+import gzip
+import json
+import math
+import re
+import stat
+import threading
+import types
+
+import pytest
+
+import sextant  # noqa: F401 - its import registers the readers
+from sextant import bermuda_source, cycle_log, world
+
+import test_bermuda_source as fake_bermuda
+
+# Made up: 16 bytes counting up, so no real device can have it.
+_DEVICE_ID = "".join(f"{n:02X}" for n in range(0xA0, 0xB0))
+_OTHER_ID = "".join(f"{n:02x}" for n in range(0xC0, 0xD0))
+_PAIRS = [_DEVICE_ID[i:i + 2] for i in range(0, 32, 2)]
+_START = 1_000_000.0
+
+
+def recording(tmp_path, *, secrets=(), until=_START + 86400, max_mb=100, on_close=None, header=None):
+    return cycle_log.Recording(
+        str(tmp_path / "rec"), {"format": 1, "started": _START, **(header or {})}, cycle_log.Scrubber(secrets),
+        until=until, max_mb=max_mb, on_close=on_close,
+    )
+
+
+def reader(tmp_path):
+    return cycle_log.Reader(str(tmp_path / "rec"))
+
+
+def all_text(tmp_path):
+    """Every file of the recording, unpacked."""
+    files = sorted(p for p in (tmp_path / "rec").rglob("*") if p.is_file())
+    return "\n".join((gzip.decompress(p.read_bytes()) if p.suffix == ".gz" else p.read_bytes()).decode() for p in files)
+
+
+def lines(tmp_path):
+    return [json.loads(line) for p in sorted((tmp_path / "rec").glob("*.gz")) for line in gzip.decompress(p.read_bytes()).splitlines()]
+
+
+def assert_absent(tmp_path, *ids):
+    bare = re.sub(r"[^0-9a-z]", "", all_text(tmp_path).lower())
+    for device_id in ids:
+        assert re.sub(r"[^0-9a-z]", "", device_id.lower()) not in bare
+
+
+def round_trip(value):
+    return cycle_log.decode(json.loads(json.dumps(cycle_log.encode(value))))
+
+
+# --- the encoding ------------------------------------------------------------ #
+
+
+def test_the_encoding_round_trips():
+    v = {("socks", "kitchen"): {"distance": 1.25, "age": float("inf")}, "set": {3, 1}, "t": (1, 2)}
+    assert round_trip(v) == v
+
+
+@pytest.mark.parametrize("value", [
+    {0: "a", 1: {"b": None}}, {1: "int", "1": "text"}, {None: 1, True: 2}, {}, (), set(), [(), [set()]],
+    {"__t": [1]}, {"__s": [1]}, {"__d": []}, {"same": True}, {("a", 1): {(2, 3)}},
+])
+def test_awkward_values_come_back_with_their_own_types(value):
+    back = round_trip(value)
+    assert back == value and type(back) is type(value)
+    if isinstance(value, dict):
+        assert [type(k) for k in back] == [type(k) for k in value]
+
+
+def test_a_live_object_is_refused():
+    with pytest.raises(TypeError, match="object"):
+        cycle_log.encode({"x": object()})
+
+
+def test_every_bermuda_answer_round_trips(monkeypatch):
+    mac = "aa:bb:cc:dd:ee:ff"
+    snap = fake_bermuda._snapshot()
+    snap["devices"][mac]["scanners"]["11:22:33:44:55:66"].update(
+        ref_power=-55.0, attenuation=3.0, rssi_offset=2, hist_rssi=(-70, -72), hist_stamp=(999.0, 998.0))
+    api = fake_bermuda._install_featureful_api(
+        monkeypatch, snap,
+        tracked={mac: {"name": "Phone", "slug": "phone", "unique_id": mac, "last_seen_age": 1.0}},
+        scanners={"11:22:33:44:55:66": {"slug": "probe", "name": "Probe", "last_seen_age": None}})
+    api.SNAPSHOT_FEATURES = frozenset(api.SNAPSHOT_FEATURES | {"rssi_history", "rssi_history_columns", "scanner_ranging", "device_management"})
+    api.async_get_scanner_ranging = lambda _hass, **_kw: {"stamp": 1.0, "scanners": {}}
+    api.async_get_findmy_accessories = lambda _hass: [{"address": mac, "name": "Keys", "current_source": None}]
+
+    async def dump(*_a, **_kw):
+        return {mac: {"last_seen": 5.0, "_is_scanner": True, "name": "Probe"}}
+
+    names = [name for name in world.READERS if name.startswith("bermuda.")]
+    assert len(names) >= 11
+    calls = {"bermuda.hold": (False,), "bermuda.async_get_readings": (True,), "bermuda.async_get_readings_by_address": (True,)}
+    empty = []
+    for name in names:
+        hass = types.SimpleNamespace(data={}, services=types.SimpleNamespace(async_call=dump))
+        value = world.READERS[name](hass, *calls.get(name, ()))
+        if hasattr(value, "__await__"):
+            value = fake_bermuda.run(value)
+        assert round_trip(value) == value, name
+        if not value:
+            empty.append(name)
+    assert empty == ["bermuda.hold"], "every other reader gave a real answer to try"
+
+
+# --- the scrubber ------------------------------------------------------------ #
+
+
+def test_no_form_of_a_device_id_reaches_the_disk(tmp_path):
+    rec = recording(tmp_path, secrets=[_DEVICE_ID], header={"note": _DEVICE_ID})
+    rec.read(1, "store.layout", (), {"thing_ids": {"socks": _DEVICE_ID}})
+    rec.read(1, "bermuda.unique_ids", (), {_DEVICE_ID.lower(): "socks", (1, _DEVICE_ID): 2})
+    rec.read(1, "state", ("sensor.x",), {"s": "on", "a": {"id": ":".join(_PAIRS), "b": "-".join(_PAIRS).lower()}})
+    rec.push(2, "exit_door", (f"{_DEVICE_ID}_tracker",), _START, 0.0)
+    rec.read(2, "tags.levels_now", (), {f"bermuda_{'_'.join(_PAIRS).lower()}": 80, "x" + "_".join(_DEVICE_ID) + "y": 1})
+    rec.layout(2, {"thing_colors": {f"bermuda_{_DEVICE_ID}": "red"}})
+    rec.published({"t": _START, "e": f"sensor.{_DEVICE_ID.lower()}_room", "s": "Kitchen", "a": {}})
+    rec.flush()
+    assert_absent(tmp_path, _DEVICE_ID)
+    assert len(lines(tmp_path)) == 7
+    assert len(set(re.findall(r"h_[0-9a-f]{16}", all_text(tmp_path)))) == 1, "one device, one stand-in name everywhere"
+
+
+def test_a_slug_keeps_what_stands_around_the_id():
+    slug = f"bermuda_{'_'.join(_PAIRS).lower()}_tracker"
+    assert re.fullmatch(r'"bermuda_h_[0-9a-f]{16}_tracker"', cycle_log.Scrubber([_DEVICE_ID]).scrub(json.dumps(slug)))
+
+
+def test_an_id_written_with_separators_is_found_without_them_and_in_a_slug():
+    scrubber = cycle_log.Scrubber([":".join(_PAIRS), "Ab+cd/ef.gh=="])
+    out = scrubber.scrub(json.dumps([_DEVICE_ID.lower(), "bermuda_ab_cd_ef_gh", "ab+cd/ef.gh=="]))
+    names = re.findall(r"h_[0-9a-f]{16}", out)
+    assert len(names) == 3 and names[1] == names[2] != names[0]
+
+
+@pytest.mark.parametrize("prefix", ["findmy_", "tile_"])
+def test_bermudas_own_prefix_does_not_hide_the_id_inside(prefix):
+    """Bermuda's address is findmy_<id>, but an accessory without a name is named by the bare id."""
+    out = cycle_log.Scrubber([prefix + _DEVICE_ID.lower()]).scrub(json.dumps([prefix + _DEVICE_ID, "-".join(_PAIRS)]))
+    assert _DEVICE_ID.lower() not in re.sub("[-_]", "", out.lower())
+    assert len(set(re.findall(r"h_[0-9a-f]{16}", out))) == 1
+
+
+def test_short_ids_are_left_alone_and_a_longer_id_goes_first():
+    scrubber = cycle_log.Scrubber(["kitchen", None, "a:b:c:d:e", _DEVICE_ID, _DEVICE_ID + "_1_2"])
+    assert scrubber.scrub('["kitchen","abcde"]') == '["kitchen","abcde"]'
+    assert re.fullmatch(r'"h_[0-9a-f]{16}"', scrubber.scrub(json.dumps(_DEVICE_ID + "_1_2")))
+
+
+def test_an_id_of_digits_inside_a_bare_number_is_replaced_and_the_line_stays_json():
+    out = json.loads(cycle_log.Scrubber(["123456789012"]).scrub('{"n":123456789012,"f":0.12345678901234,"s":"ok","t":1.5}'))
+    assert "123456789012" not in str(out) and list(out) == ["n", "f", "s", "t"] and out["s"] == "ok" and out["t"] == 1.5
+
+
+def test_a_match_that_starts_inside_an_escape_does_not_break_the_line():
+    value = {"s": "line\nabcdefgh", "id": "nabcdefgh"}
+    out = json.loads(cycle_log.Scrubber(["nabcdefgh"]).scrub(json.dumps(value)))
+    assert out["s"] == value["s"] and re.fullmatch(r"h_[0-9a-f]{16}", out["id"])
+
+
+def test_two_recordings_use_different_stand_ins():
+    a, b = (cycle_log.Scrubber([_DEVICE_ID]).scrub(json.dumps(_DEVICE_ID)) for _ in range(2))
+    assert a != b
+
+
+def test_an_id_learned_after_a_line_was_queued_is_still_replaced(tmp_path):
+    scrubber = cycle_log.Scrubber([])
+    rec = cycle_log.Recording(str(tmp_path / "rec"), {"started": _START}, scrubber, until=_START + 9, max_mb=1)
+    rec.read(1, "state", ("sensor.x",), {"s": _DEVICE_ID})
+    scrubber.add([_DEVICE_ID])
+    rec.flush()
+    assert len(lines(tmp_path)) == 1
+    assert_absent(tmp_path, _DEVICE_ID)
+
+
+_MAC = "aa:bb:cc:dd:ee:ff"
+
+
+@pytest.mark.parametrize("name, value", [
+    ("store.layout", {"thing_ids": {"socks": _DEVICE_ID, "fry": _OTHER_ID}}),
+    ("bermuda.async_get_tracked_devices", {
+        _DEVICE_ID.lower(): {"name": "Phone", "slug": "phone", "unique_id": None},
+        _MAC: {"name": "Watch", "slug": "watch", "unique_id": _OTHER_ID}}),
+    ("bermuda.async_get_findmy_accessories", [
+        {"address": f"findmy_{_DEVICE_ID.lower()}", "name": "Keys", "current_source": _OTHER_ID},
+        {"address": _MAC, "name": "Bag", "current_source": None}]),
+])
+def test_ids_are_learned_from_the_answers_themselves(tmp_path, name, value):
+    rec = recording(tmp_path)
+    rec.read(1, "state", ("sensor.x",), {"s": f"{_DEVICE_ID} {_OTHER_ID} {_MAC}"})   # queued before anything is known
+    rec.read(1, name, (), value)
+    rec.flush()
+    assert_absent(tmp_path, _DEVICE_ID, _OTHER_ID)
+    assert _MAC in all_text(tmp_path), "a plain MAC address is no secret by its shape alone"
+
+
+def test_a_unique_id_shaped_like_a_mac_is_learned_too(tmp_path):
+    rec = recording(tmp_path)
+    rec.read(1, "bermuda.async_get_tracked_devices", (), {_MAC: {"slug": "tag", "unique_id": _MAC}})
+    rec.flush()
+    assert_absent(tmp_path, _MAC)
+
+
+def test_ids_are_learned_from_a_layout_line(tmp_path):
+    rec = recording(tmp_path)
+    rec.layout(1, {"thing_ids": {"socks": _DEVICE_ID}, "floor": []})
+    rec.flush()
+    assert_absent(tmp_path, _DEVICE_ID)
+
+
+def test_no_answer_teaches_nothing_and_stops_nothing(tmp_path):
+    rec = recording(tmp_path)
+    for name, value in [("store.layout", None), ("store.layout", []), ("store.layout", {"thing_ids": None}),
+                        ("bermuda.async_get_tracked_devices", None), ("bermuda.async_get_findmy_accessories", None)]:
+        rec.read(1, name, (), value)
+    rec.layout(1, [])
+    assert rec.closed is None
+
+
+def test_after_a_new_id_an_unchanged_answer_is_written_whole_again(tmp_path):
+    """Its earlier line went out under the real name: "same" would point at a key the reader cannot find."""
+    scrubber = cycle_log.Scrubber([])
+    rec = cycle_log.Recording(str(tmp_path / "rec"), {"started": _START}, scrubber, until=_START + 9, max_mb=1)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.read(1, "state", (f"sensor.{_DEVICE_ID}",), {"s": "on"})
+    rec.flush()
+    scrubber.add([_DEVICE_ID])
+    rec.read(1, "state", (f"sensor.{_DEVICE_ID}",), {"s": "on"})
+    rec.flush()
+    assert [line["v"] for line in lines(tmp_path) if line["k"] == "read"] == [{"s": "on"}] * 2
+
+
+# --- the recording ----------------------------------------------------------- #
+
+
+def test_a_repeat_answer_is_written_as_same(tmp_path):
+    rec = recording(tmp_path)
+    value = {"s": "on"}
+    rec.read(1, "state", ("sensor.x",), value)
+    rec.read(2, "state", ("sensor.x",), value)
+    rec.read(2, "state", ("sensor.y",), value)
+    value["s"] = "off"   # the engine may change what it was given
+    rec.read(3, "state", ("sensor.x",), value)
+    rec.flush()
+    assert [line["v"] for line in lines(tmp_path)] == [{"s": "on"}, {"same": True}, {"s": "on"}, {"s": "off"}]
+
+
+def test_it_stops_at_its_time_limit(tmp_path):
+    reasons = []
+    rec = recording(tmp_path, until=_START + 10, on_close=reasons.append)
+    rec.tick(1, "cycle", _START + 9, 0.0)
+    rec.flush()
+    rec.push(2, "exit_door", (), _START + 10, 1.0)
+    rec.tick(3, "cycle", _START + 11, 2.0)
+    rec.read(3, "state", ("x",), object())   # not even looked at
+    rec.layout(3, {})
+    rec.published({"t": _START + 11})
+    rec.flush()
+    assert rec.closed == "time" and reasons == ["time"]
+    assert [line["i"] for line in lines(tmp_path)] == [1]
+
+
+def test_it_stops_at_its_size_limit(tmp_path):
+    reasons = []
+    rec = recording(tmp_path, max_mb=0, on_close=reasons.append)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.flush()
+    before = all_text(tmp_path)
+    rec.tick(2, "cycle", _START + 1, 1.0)
+    rec.flush()
+    assert rec.closed == "size" and reasons == ["size"] and all_text(tmp_path) == before
+
+
+def test_an_error_stops_it_without_reaching_the_caller(tmp_path, caplog):
+    reasons = []
+    rec = recording(tmp_path, on_close=reasons.append)
+    rec.read(1, "state", ("sensor.x",), object())
+    rec.read(1, "state", ("sensor.x",), object())
+    assert rec.closed == "error" and reasons == ["error"] and len(caplog.records) == 1
+
+
+def test_a_write_that_fails_stops_it(tmp_path, monkeypatch):
+    rec = recording(tmp_path)
+    rec.tick(1, "cycle", _START, 0.0)
+    monkeypatch.setattr(cycle_log.os, "open", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+    rec.flush()
+    assert rec.closed == "error"
+
+
+def test_stopping_it_writes_nothing_more_and_calls_nobody(tmp_path):
+    reasons = []
+    rec = recording(tmp_path, on_close=reasons.append)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.close()
+    rec.flush()
+    assert rec.closed == "stopped" and reasons == [] and lines(tmp_path) == []
+
+
+def test_files_are_private(tmp_path):
+    rec = recording(tmp_path / "root")
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.flush()
+    folder = tmp_path / "root" / "rec"
+    assert [stat.S_IMODE(p.stat().st_mode) for p in (folder.parent, folder)] == [0o700, 0o700]
+    assert {p.name: stat.S_IMODE(p.stat().st_mode) for p in folder.iterdir()} == {"header.json": 0o600, "0000.jsonl.gz": 0o600}
+
+
+def test_it_never_writes_into_an_older_recording(tmp_path):
+    recording(tmp_path)
+    with pytest.raises(FileExistsError):
+        recording(tmp_path)
+
+
+def test_an_hour_has_its_own_segment_and_the_clock_going_back_does_not_reorder(tmp_path):
+    rec = recording(tmp_path)
+    for i, t in enumerate([0, 3599, 3600, 3500, 7300], 1):
+        rec.tick(i, "cycle", _START + t, 0.0)
+        rec.flush()
+    assert sorted(p.name for p in (tmp_path / "rec").glob("*.gz")) == ["0000.jsonl.gz", "0001.jsonl.gz", "0002.jsonl.gz"]
+    assert [line["i"] for line in reader(tmp_path).ticks()] == [1, 2, 3, 4, 5]
+
+
+def test_flushing_from_two_threads_loses_and_reorders_nothing(tmp_path):
+    rec = recording(tmp_path)
+    done = threading.Event()
+
+    def flusher():
+        while not done.is_set():
+            rec.flush()
+
+    threads = [threading.Thread(target=flusher) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for i in range(5000):
+        rec.tick(i, "cycle", _START, 0.0)
+    done.set()
+    for thread in threads:
+        thread.join()
+    rec.flush()
+    assert rec.closed is None and [line["i"] for line in lines(tmp_path)] == list(range(5000))
+
+
+def test_a_second_flush_waits_for_a_slow_first_one(tmp_path):
+    slow, held = threading.Event(), threading.Event()
+
+    class Slow(cycle_log.Scrubber):
+        def scrub(self, line):
+            if '"i":1,' in line:
+                held.set()
+                slow.wait(5)
+            return line
+
+    rec = cycle_log.Recording(str(tmp_path / "rec"), {"started": _START}, Slow(), until=_START + 9, max_mb=1)
+    rec.tick(1, "cycle", _START, 0.0)
+    first = threading.Thread(target=rec.flush)
+    first.start()
+    assert held.wait(5)
+    rec.tick(2, "cycle", _START, 0.0)   # the loop is not held up by the flush
+    second = threading.Thread(target=rec.flush)
+    second.start()
+    second.join(0.1)
+    slow.set()
+    first.join()
+    second.join()
+    assert [line["i"] for line in lines(tmp_path)] == [1, 2]
+
+
+# --- the reader -------------------------------------------------------------- #
+
+
+def test_the_reader_gives_the_first_answer_of_the_tick_then_the_last_known_then_counts_a_miss(tmp_path):
+    rec = recording(tmp_path)
+    x, y = ("sensor.x",), ("sensor.y",)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.read(1, "state", x, {"n": 1})
+    rec.read(1, "state", x, {"n": 2})
+    rec.flush()
+    rec.push(2, "exit_door", ("lock.front", "on"), _START + 1, 1.0)
+    rec.tick(3, "cycle", _START + 3700, 2.0)
+    rec.read(3, "state", x, {"n": 2})   # "same", across a segment
+    rec.read(3, "state", x, {"n": 3})
+    rec.read(3, "state", y, None)
+    rec.flush()
+    r = reader(tmp_path)
+    assert r.header["started"] == _START
+    seen = []
+    for line in r.ticks():
+        i = line["i"]
+        seen.append((line["k"], line["n"], line.get("a"), line["t"], line["m"]))
+        if i == 1:
+            assert r.answer(1, "state", x, None) == {"n": 1}
+        elif i == 2:
+            assert r.answer(2, "state", x, None) == {"n": 2}
+            assert r.answer(2, "state", y, "default") == "default"   # only answered later
+        else:
+            assert r.answer(3, "state", x, None) == {"n": 2}
+            r.answer(3, "state", x, None)["n"] = 99   # the engine may change what it is given
+            assert r.answer(3, "state", x, None) == {"n": 2}
+            assert r.answer(3, "state", y, "default") is None
+    assert seen == [("tick", "cycle", None, _START, 0.0), ("push", "exit_door", ("lock.front", "on"), _START + 1, 1.0),
+                    ("tick", "cycle", None, _START + 3700, 2.0)]
+    assert dict(r.misses) == {("state", y): 1}
+
+
+def test_an_answer_in_a_later_segment_than_its_tick_is_known_to_later_ticks(tmp_path):
+    rec = recording(tmp_path)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.flush()
+    rec.tick(2, "cycle", _START + 3700, 1.0)
+    rec.read(1, "state", ("sensor.x",), "late")
+    rec.tick(3, "cycle", _START + 3701, 2.0)
+    rec.flush()
+    r = reader(tmp_path)
+    assert [r.answer(line["i"], "state", ("sensor.x",), None) for line in r.ticks()] == [None, None, "late"]
+
+
+def test_the_reader_gives_the_layout_of_a_tick_and_what_was_published(tmp_path):
+    rec = recording(tmp_path)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.layout(2, {"floor": [1]})
+    rec.layout(5, {"floor": [2]})
+    rec.published({"t": _START, "e": "sensor.socks", "s": "Kitchen", "a": {"xy": (1, 2)}})
+    rec.published({"t": _START, "ev": "sextant_moved", "d": {"to": "Office"}})
+    rec.flush()
+    r = reader(tmp_path)
+    assert [r.layout_at(i) for i in (5, 1, 2, 4, 9)] == [{"floor": [2]}, None, {"floor": [1]}, {"floor": [1]}, {"floor": [2]}]
+    assert list(r.published()) == [{"k": "pub", "t": _START, "e": "sensor.socks", "s": "Kitchen", "a": {"xy": (1, 2)}},
+                                   {"k": "pub", "t": _START, "ev": "sextant_moved", "d": {"to": "Office"}}]
+
+
+def test_a_segment_cut_short_gives_what_came_before_the_cut(tmp_path):
+    rec = recording(tmp_path)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.flush()
+    path = tmp_path / "rec" / "0000.jsonl.gz"
+    path.write_bytes(path.read_bytes() + gzip.compress(b'{"k":"tick","i":2}\n')[:-12])
+    assert [line["i"] for line in reader(tmp_path).ticks()] == [1]
+
+
+def test_the_folders_size(tmp_path):
+    assert cycle_log.folder_mb(str(tmp_path / "none")) == 0.0
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "f").write_bytes(b"x" * 1024 * 512)
+    assert math.isclose(cycle_log.folder_mb(str(tmp_path)), 0.5)
