@@ -15,6 +15,7 @@ import sextant
 from conftest import make_hass
 from sextant import bermuda_source, cycle_log, cycle_recorder, diagnostics, storage, world
 from test_bermuda_source import _install_bermuda_api
+from test_cycle_log import unpacked
 from test_setup import _Entry, _full_hass
 
 # Made up: bytes counting up, so no real device can have them.
@@ -133,9 +134,7 @@ def _folders(tmp_path):
 
 
 def _text(tmp_path):
-    import gzip
-    return "\n".join(gzip.decompress(p.read_bytes()).decode() if p.suffix == ".gz" else p.read_text()
-                     for folder in _folders(tmp_path) for p in sorted(folder.iterdir()))
+    return "\n".join(unpacked(p) for folder in _folders(tmp_path) for p in sorted(folder.iterdir()))
 
 
 def _lines(tmp_path):
@@ -560,7 +559,7 @@ def test_the_header(tmp_path):
         header = json.loads((_folders(tmp_path)[0] / "header.json").read_text())
         assert set(header) == {"format", "contract", "sextant", "python", "numpy", "shapely", "homeassistant",
                                "tz", "lat", "lon", "started", "until", "max_mb"}
-        assert header["format"] == 1 and header["contract"] == world.CONTRACT and header["sextant"] == "1.2.3"
+        assert header["format"] == (2 if cycle_log.zstd else 1) and header["contract"] == world.CONTRACT and header["sextant"] == "1.2.3"
         assert (header["tz"], header["lat"], header["lon"], header["max_mb"]) == ("UTC", 1.0, 2.0, 100)
 
     asyncio.run(scenario())
@@ -671,7 +670,7 @@ def test_an_error_in_the_recorder_never_reaches_the_engine(tmp_path, notes, berm
         if broken == "layout":
             monkeypatch.setattr(cycle_recorder, "get_layout_version", boom)
         elif broken == "flush":
-            monkeypatch.setattr(cycle_log.gzip, "compress", boom)
+            monkeypatch.setattr(cycle_log.Recording, "_pack", boom)
         else:
             monkeypatch.setattr(hass.data[cycle_recorder.DATA].recording, "published", boom)
             hass.bus.async_fire("sextant_person_left", {})
@@ -693,7 +692,7 @@ def test_a_slow_disk_never_holds_more_than_one_executor_thread(tmp_path, bermuda
         assert len(hass.held) == 1
         _run_held(hass)
         cycle(hass)
-        assert _run_held(hass) == 1 and len(_lines(tmp_path)) == 6
+        assert _run_held(hass) == 1 and len(_lines(tmp_path)) == (4 if cycle_log.zstd else 6)   # the two repeats have no line in format 2
 
     asyncio.run(scenario())
 

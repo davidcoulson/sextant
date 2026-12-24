@@ -1,7 +1,8 @@
 """The recording files: what the engine read through world.py, written down and read back.
 
-A recording is a folder with a header.json and one gzipped file of JSON lines an
-hour. Some of what the engine reads is an identity key: a phone's or a watch's
+A recording is a folder with a header.json and one packed file of JSON lines an
+hour: a zstd stream (format 2), or gzip where Python has no zstd (format 1).
+Some of what the engine reads is an identity key: a phone's or a watch's
 Bermuda device id follows that person anywhere. So no line is written before the
 scrubber has put a stand-in name in the place of every id it knows, and the ids
 are learned from the very answers that carry them.
@@ -23,10 +24,18 @@ import threading
 import zlib
 from collections import Counter, deque
 
+try:
+    from compression import zstd   # Python 3.14
+except ImportError:
+    zstd = None
+
 _LOGGER = logging.getLogger(__name__)
 
 _MB = 1024 * 1024
 _MAX_QUEUED = 256 * _MB   # characters waiting for the disk, before the recording gives up rather than eat the memory
+# shortcut: a guess at the characters of one entry of a Ready answer, so that queueing it need not look (Bermuda's, with
+# 96 samples each, have about 1,800); measure an entry if readers with much larger ones appear
+_READY_ENTRY = 2000
 _SAME = '{"same":true}'
 # A dictionary that looks like one of the format's own marks is written as pairs, or it would be read back as the mark.
 _MARKS = {"__t", "__s", "__d", "same"}
@@ -37,6 +46,16 @@ _MARKS = {"__t", "__s", "__d", "same"}
 
 class NotPlain(TypeError):
     """Its message names a type, never a value."""
+
+
+class Ready:
+    """An answer that needs no encoding: a dictionary with text for keys, whose values JSON can hold as they are (a tuple
+    becomes a list), and which nothing changes from here on. It is queued as it stands and written by the flush."""
+
+    __slots__ = ("mapping",)
+
+    def __init__(self, mapping: dict):
+        self.mapping = mapping
 
 
 def encode(value, as_text=False):
@@ -91,6 +110,14 @@ def _encode_answer(name: str, value):
 
 def _dumps(value) -> str:
     return json.dumps(value, separators=(",", ":"))
+
+
+def _entries(name: str, ready: Ready) -> list:
+    """Each entry as a line of JSON of its own: one call for a whole answer would hold up the loop's thread for its length."""
+    try:
+        return [_dumps({key: value}) for key, value in ready.mapping.items()]
+    except Exception as err:  # noqa: BLE001 - its text and its notes may quote the answer
+        raise TypeError(f"The answer of {name} cannot be recorded: {type(err).__name__}") from None
 
 
 # --- the scrubber ------------------------------------------------------------ #
@@ -250,7 +277,8 @@ _IDS_IN = {
 
 
 def _chars(line) -> int:
-    return sum(len(text) for text in line if isinstance(text, str))
+    return sum(len(part) if isinstance(part, str) else len(part.mapping) * _READY_ENTRY
+               for part in line if isinstance(part, (str, Ready)))
 
 
 def _open_private(path: str, flags: int):
@@ -298,21 +326,25 @@ class Recording:
         self._until = until
         self._max_bytes = max_mb * _MB
         self._on_close = on_close
-        # (time of the tick, line), or (time, tick number, name, arguments, answer) for a read. Not scrubbed yet, so never to be logged.
+        # (time of the tick, line), or (time, tick number, newest tick number, name, arguments, answer) for a read. Not scrubbed yet, so never to be logged.
         self._queue: deque = deque()
         self.queued = 0   # lines ever queued, and of those the ones taken by a flush
         self._taken = 0
         self._chars_queued = 0    # ever: counted on the loop, and the next by flush
         self._chars_written = 0
         self._held: dict[int, set] = {}   # of the latest ticks: the reads already queued, as (name, arguments)
-        self._last: dict[tuple, str] = {}   # name and arguments -> the last answer, all as written: flush's own
+        self._newest = 0   # the number of the latest tick or push: they count up
+        # Name and arguments -> the last answer, all as written, the newest tick at the time, and the last tick that
+        # needed no line for it: flush's own.
+        self._last: dict[tuple, tuple] = {}
         self._segment = 0
+        self._frame = None   # the compressor of the segment being written, in format 2
         self._writing = threading.Lock()
         self._ending = threading.Lock()
         os.makedirs(os.path.dirname(folder), mode=0o700, exist_ok=True)
         os.makedirs(folder, mode=0o700, exist_ok=True)
         os.chmod(folder, 0o700)
-        line = scrubber.scrub(_dumps(encode(header))).encode()
+        line = scrubber.scrub(_dumps(encode({**header, "format": 2 if zstd else 1}))).encode()
         with _open_private(os.path.join(folder, "header.json"), os.O_EXCL) as f:   # never into an older recording
             f.write(line)
         self._bytes = len(line)
@@ -329,7 +361,7 @@ class Recording:
         if line["t"] >= self._until:
             self._end("time")
             return
-        self._t = line["t"]
+        self._t, self._newest = line["t"], line["i"]
         self._put(_dumps(line))
 
     @_while_open
@@ -346,11 +378,11 @@ class Recording:
         try:
             if name == "store.layout":
                 value = self._without_ids(value)
-            line = (_dumps(name), _dumps(encode(args)), _dumps(_encode_answer(name, value)))
+            line = (_dumps(name), _dumps(encode(args)), value if isinstance(value, Ready) else _dumps(_encode_answer(name, value)))
         except Exception as err:  # noqa: BLE001 - its text may quote the answer
             why = str(err) if isinstance(err, NotPlain) else type(err).__name__
             raise TypeError(f"The answer of {name} cannot be recorded: {why}") from None
-        self._put(i, *line)
+        self._put(i, self._newest, *line)
 
     def skip(self, i, name, args) -> bool:
         """Whether this tick already has the answer to this: the reader gives the first one it finds, so a second is
@@ -380,16 +412,26 @@ class Recording:
         if self._chars_queued - self._chars_written > _MAX_QUEUED:
             self._end("overload")
 
-    def _written(self, last: dict, i, *read) -> str:
-        """The line of a read, scrubbed. Whether it is "same" is decided here, on what goes to disk: an id
-        learned since the last one was written has changed the name its answer would be found under.
-        `last` takes what is new: it counts only once this batch is on the disk."""
-        n, a, v = map(self._scrubber.scrub, read)
-        if last.get((n, a), self._last.get((n, a))) == v:
-            v = _SAME
-        else:
-            last[n, a] = v
-        return f'{{"k":"read","i":{_dumps(i)},"n":{n},"a":{a},"v":{v}}}'
+    def _written(self, last: dict, i, newest, n, a, v) -> str | None:
+        """The line of a read, scrubbed, or None when it needs none. Whether it is the same as the last is decided
+        here, on what goes to disk: an id learned since the last one was written has changed the name its answer
+        would be found under. `last` takes what is new: it counts only once this batch is on the disk."""
+        scrub = self._scrubber.scrub
+        n, a = scrub(n), scrub(a)
+        # Entry by entry, as they were made: no id reaches over the quotes between two of them.
+        v = scrub(v) if isinstance(v, str) else "{" + ",".join([scrub(entry)[1:-1] for entry in v]) + "}"
+        old, since, without = last.get((n, a)) or self._last.get((n, a)) or (None, 0, None)
+        start = f'{{"k":"read","i":{_dumps(i)},"n":{n},"a":{a},"v":'
+        if old != v:
+            last[n, a] = v, newest, None
+            if i is not None and without == i:   # this would be the tick's first line for it, and so taken for its first answer
+                return f"{start}{_SAME}}}\n{start}{v}}}"
+            return f"{start}{v}}}"
+        if zstd and (i is None or since < i):
+            last[n, a] = v, since, i
+            return None
+        # In format 2: it changed after tick `i` began, and the reader would give that tick the answer from before.
+        return f"{start}{_SAME}}}"
 
     @_guarded
     def flush(self, upto: int | None = None) -> None:
@@ -403,34 +445,64 @@ class Recording:
                 except IndexError:   # closed, and so emptied, since the check
                     break
                 self._taken += 1
-            if not taken or self._discard:
+            if self._discard:
                 return
             try:
-                self._write(taken)
+                if taken:
+                    self._write(taken)
+                # shortcut: checked after the write, so a recording ends up to one batch over its limit; check before it if that ever matters
+                full = bool(taken) and self._bytes >= self._max_bytes
+                if full or (self.closed and not self._queue):
+                    self._end_frame()
             except Exception:
                 self._discard = True   # part of it may be on the disk: a later batch would not fit after it
                 raise
-            # shortcut: checked after the write, so a recording ends up to one batch over its limit; check before it if that ever matters
-            if full := self._bytes >= self._max_bytes:
+            if full:
                 self._discard = True
         if full:
             self._end("size")
 
     def _write(self, taken: list) -> None:
+        batch = []
         for _t, *line in taken:   # a Bermuda that tells no ids, or a device gone before it was asked, still names itself
-            for text in line:
+            if isinstance(line[-1], Ready):
+                line[-1] = _entries(json.loads(line[-3]), line[-1])
+            for text in (*line[:-1], *line[-1]) if isinstance(line[-1], list) else line:
                 if isinstance(text, str) and (ids := _placeholder_ids(text)):
                     self._scrubber.add(ids)
+            batch.append(line)
         last: dict = {}
-        text = "".join((self._scrubber.scrub(*line) if len(line) == 1 else self._written(last, *line)) + "\n" for _t, *line in taken)
-        data = gzip.compress(text.encode(), 6)
+        written = [self._scrubber.scrub(*line) if len(line) == 1 else self._written(last, *line) for line in batch]
         # Never back to an earlier file when the clock is set back: the files are read in order.
-        self._segment = max(self._segment, int((taken[-1][0] - self._started) // 3600))
-        with _open_private(os.path.join(self._folder, f"{self._segment:04d}.jsonl.gz"), os.O_APPEND) as f:
-            f.write(data)
-        self._bytes += len(data)
+        segment = max(self._segment, int((taken[-1][0] - self._started) // 3600))
+        if segment != self._segment:
+            self._end_frame()
+            self._segment = segment
+        if text := "".join([line + "\n" for line in written if line is not None]):
+            self._append(self._pack(text.encode()))
         self._last.update(last)
         self._chars_written += sum(_chars(line) for _t, *line in taken)
+
+    def _pack(self, data: bytes) -> bytes:
+        """`data` compressed, whole: what a flush has written can be read whatever becomes of the next."""
+        if not zstd:
+            return gzip.compress(data, 6)
+        if self._frame is None:
+            # One stream a segment, with a window of 16 MB: an answer is mostly the one before it, and those are megabytes apart.
+            options = zstd.CompressionParameter
+            self._frame = zstd.ZstdCompressor(options={
+                options.compression_level: 3, options.enable_long_distance_matching: 1, options.window_log: 24})
+        return self._frame.compress(data, zstd.ZstdCompressor.FLUSH_BLOCK)
+
+    def _end_frame(self) -> None:
+        if self._frame is not None:
+            frame, self._frame = self._frame, None
+            self._append(frame.flush())
+
+    def _append(self, data: bytes) -> None:
+        with _open_private(os.path.join(self._folder, f"{self._segment:04d}.jsonl.{'zst' if zstd else 'gz'}"), os.O_APPEND) as f:
+            f.write(data)
+        self._bytes += len(data)
 
     def close(self, reason: str = "stopped") -> None:
         """Stop it from outside. The next flush still writes what is queued, unless the reason is "size", "overload" or "error"."""
@@ -453,6 +525,8 @@ class Recording:
 
 # --- the reader -------------------------------------------------------------- #
 
+_CUT_SHORT = (EOFError, zlib.error, gzip.BadGzipFile, ValueError) + ((zstd.ZstdError,) if zstd else ())
+
 
 class Reader:
     """The source of world.py in a replay: walk `ticks()`, and ask for the answers of the line it last gave."""
@@ -467,15 +541,22 @@ class Reader:
         self._layouts: list | None = None
 
     def _segments(self) -> list:
-        return sorted(n for n in os.listdir(self._folder) if n.endswith(".jsonl.gz"))
+        return sorted(n for n in os.listdir(self._folder) if n.endswith((".jsonl.gz", ".jsonl.zst")))
 
     def _lines(self, name: str) -> list:
         lines = []
+        packed = gzip
+        if name.endswith(".zst"):
+            if not zstd:
+                raise RuntimeError("This recording is in format 2: reading it needs Python 3.14 or later")
+            # Its limit on the window of a file is 128 MB as it comes, and ours is 16.
+            # shortcut: damage inside a file (not a cut) also loses up to 128 KB before it; feed smaller pieces if that ever happens
+            packed = zstd
         try:
-            with gzip.open(os.path.join(self._folder, name), "rt", encoding="utf-8") as f:
+            with packed.open(os.path.join(self._folder, name), "rt", encoding="utf-8") as f:
                 for line in f:
                     lines.append(json.loads(line))
-        except (EOFError, zlib.error, gzip.BadGzipFile, ValueError):
+        except _CUT_SHORT:
             _LOGGER.warning("%s was cut short: read up to the cut (%d lines)", name, len(lines))
         return lines
 

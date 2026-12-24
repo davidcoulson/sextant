@@ -284,6 +284,118 @@ def test_states_are_recorded_as_plain_data_and_replayed():
     assert run(world.last_state(Entity())) is None
 
 
+def _reads(sink):
+    return [(c[1], c[4] and c[4]["s"]) for c in sink.calls if c[0] == "read"]
+
+
+def test_a_state_that_is_the_same_object_reaches_the_sink_once():
+    by_id = {"sensor.x": _state("sensor.x", "1")}
+    hass = types.SimpleNamespace(states=types.SimpleNamespace(get=by_id.get))
+    cycle = world._numbered(lambda hass: (world.state(hass, "sensor.x"), world.state(hass, "sensor.gone")),
+                            lambda sink, i, args, t, m: sink.tick(i, "cycle", t, m))
+    cycle(hass)
+    assert not world._recorded   # off, nothing is remembered
+    sink = Sink()
+    world.record(sink)
+    assert cycle(hass)[0] is cycle(hass)[0] is by_id["sensor.x"]
+    first = sink.calls[0][1]
+    assert _reads(sink) == [(first, "1"), (first, None)]
+    by_id["sensor.x"] = _state("sensor.x", "1")   # equal, but another object
+    cycle(hass)
+    assert _reads(sink)[2:] == [(first + 2, "1")]
+    world.off()
+    assert not world._recorded
+    world.record(sink)
+    cycle(hass)
+    assert len(_reads(sink)) == 5   # a new recording knows nothing of the last one
+
+
+def test_the_same_goes_for_a_restored_state():
+    kept = _state("sensor.restored", "5")
+
+    class Entity:
+        entity_id = "sensor.restored"
+
+        async def async_get_last_state(self):
+            return kept
+
+    sink = Sink()
+    world.record(sink)
+    assert run(world.last_state(Entity())) is run(world.last_state(Entity())) is kept
+    assert _reads(sink) == [(None, "5")]
+
+
+def test_a_state_first_recorded_by_a_later_push_is_recorded_again_for_the_tick_it_interrupted():
+    """In a replay that tick looks before its own line, and the push's answer is after it."""
+    by_id = {"sensor.x": _state("sensor.x", "old")}
+    hass = types.SimpleNamespace(states=types.SimpleNamespace(get=by_id.get))
+
+    @world.pushes("seen")
+    def seen(hass):
+        world.state(hass, "sensor.x")
+
+    @world.tick("cycle")
+    def cycle(hass, new=None):
+        if new:
+            by_id["sensor.x"] = new
+            seen(hass)
+        world.state(hass, "sensor.x")
+        world.state(hass, "sensor.x")
+
+    sink = Sink()
+    world.record(sink)
+    cycle(hass)
+    cycle(hass, _state("sensor.x", "new"))
+    cycle(hass)
+    i = sink.calls[0][1]
+    assert _reads(sink) == [(i, "old"), (i + 2, "new"), (i + 1, "new")]
+
+
+def test_a_state_that_changes_in_a_tick_that_already_had_it_waits_for_the_next():
+    """The reader takes the tick's own line first: the new state there would replace the one the tick began with."""
+    by_id = {"sensor.x": _state("sensor.x", "1")}
+    hass = types.SimpleNamespace(states=types.SimpleNamespace(get=by_id.get))
+
+    @world.tick("cycle")
+    def cycle(hass, new=None):
+        world.state(hass, "sensor.x")
+        if new:
+            by_id["sensor.x"] = new
+            world.state(hass, "sensor.x")
+
+    sink = Sink()
+    world.record(sink)
+    cycle(hass)
+    cycle(hass, _state("sensor.x", "2"))
+    cycle(hass)
+    i = sink.calls[0][1]
+    assert _reads(sink) == [(i, "1"), (i + 2, "2")]
+
+
+def test_a_state_the_tick_did_not_record_is_not_taken_for_recorded():
+    """The sink takes the first answer of a tick only: the second must reach it in the next."""
+    by_id = {"sensor.x": _state("sensor.x", "1")}
+    hass = types.SimpleNamespace(states=types.SimpleNamespace(get=by_id.get))
+
+    class Once(Sink):
+        def skip(self, i, name, args):
+            return any(c[:4] == ("read", i, name, args) for c in self.calls)
+
+    @world.tick("cycle")
+    def cycle(hass, new=None):
+        world.state(hass, "sensor.x")
+        if new:
+            by_id["sensor.x"] = new
+            world.state(hass, "sensor.x")
+
+    sink = Once()
+    world.record(sink)
+    cycle(hass, _state("sensor.x", "2"))
+    cycle(hass)
+    i = sink.calls[0][1]
+    assert _reads(sink) == [(i, "1"), (i + 1, "2")]
+
+
 def test_a_recorded_state_reads_like_a_state():
     st = world.RecordedState("binary_sensor.door", {"s": "on", "a": {"friendly_name": "Door"}, "lc": 1766600000.0, "lu": 1766600005.0})
     assert st.state == "on" and st.attributes["friendly_name"] == "Door" and st.name == "Door"

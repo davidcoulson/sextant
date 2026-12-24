@@ -114,7 +114,7 @@ class Recorder:
         self._scrubber.add(cycle_log._layout_ids(layout))
         started = time.time()
         header = {
-            "format": 1, "contract": world.CONTRACT, "sextant": version, "python": platform.python_version(),
+            "contract": world.CONTRACT, "sextant": version, "python": platform.python_version(),
             "numpy": np.__version__, "shapely": shapely.__version__, "homeassistant": getattr(ha_const, "__version__", None),
             "tz": hass.config.time_zone, "lat": hass.config.latitude, "lon": hass.config.longitude,
             "started": started, "until": self.until, "max_mb": self._max_mb,

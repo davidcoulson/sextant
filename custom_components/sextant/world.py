@@ -15,6 +15,7 @@ import time
 import types
 from datetime import datetime, timezone
 
+from .cycle_log import Ready  # noqa: F401 - a reader's `plain` returns one for a big answer that is JSON as it stands
 from .wifi import ROUTER
 
 _LOGGER = logging.getLogger(__name__)
@@ -32,21 +33,31 @@ _sink = None
 _source = None
 _numbers = itertools.count(1)
 _warned = False   # of a read of every state, in this recording
+_newest = 0       # the last number given to a tick or a push
+# Of the readers marked `replaced`, while recording:
+_recorded: dict = {}   # (reader, arguments) -> the object last recorded for it, and _newest then
+_answered: dict[int, set] = {}   # of the latest ticks: the (reader, arguments) a replay already has an answer to
 
 
 def record(sink) -> None:
     global mode, _sink, _source, _warned
+    _recorded.clear()
+    _answered.clear()
     _sink, _source, mode, _warned = sink, None, "record", False
 
 
 def replay(source) -> None:
     global mode, _sink, _source
     _sink, _source, mode = None, source, "replay"
+    _recorded.clear()
+    _answered.clear()
 
 
 def off() -> None:
     global mode, _sink, _source
     _sink, _source, mode = None, None, "off"
+    _recorded.clear()
+    _answered.clear()
 
 
 def _tell(send) -> None:
@@ -77,8 +88,9 @@ def _args(args: tuple, kwargs: dict) -> tuple:
     return args + (tuple(sorted(kwargs.items())),) if kwargs else args
 
 
-def reads(name: str, *, default=None, plain=lambda value: value, back=lambda args, value: value):
+def reads(name: str, *, default=None, plain=lambda value: value, back=lambda args, value: value, replaced=False):
     """Tap f(hass, *args). `plain` makes its value recordable; `back` undoes that in replay.
+    `replaced` says that a changed answer is always another object, so the same one again is not looked at.
 
     A sink with a `skip(i, name, args)` that answers true already holds the answer to that question in that tick."""
     def deco(f):
@@ -87,9 +99,32 @@ def reads(name: str, *, default=None, plain=lambda value: value, back=lambda arg
         def answer(args):
             return back(args, _source.answer(current.get(), name, args, default))
 
+        def known(i, args, value) -> bool:
+            """Whether a replay of tick `i` needs nothing more: it has had an answer to this, or this very object was
+            recorded before it began. (One recorded by a push that came in later is written after the tick's line,
+            where the reader does not look.)"""
+            key = (name, args)
+            if i is not None and key in _answered.get(i, ()):
+                return True
+            last = _recorded.get(key)
+            if last is None or last[0] is not value or (i is not None and last[1] >= i):
+                return False
+            answered(i, key)
+            return True
+
+        def answered(i, key):
+            if i is not None:
+                _answered.setdefault(i, set()).add(key)
+                if len(_answered) > 64:   # far more than are ever under way at once
+                    del _answered[next(iter(_answered))]
+
         def note(args, value):
             def send(sink):
                 i = current.get()
+                # shortcut: an id learned meanwhile gives an entity named after it a new name, under which its state is
+                # missing until it changes; clear _recorded when the scrubber learns one if a replay ever misses that
+                if replaced and known(i, args, value):
+                    return
                 if hasattr(sink, "skip") and sink.skip(i, name, args):
                     return
                 try:
@@ -97,6 +132,9 @@ def reads(name: str, *, default=None, plain=lambda value: value, back=lambda arg
                 except Exception as err:  # noqa: BLE001 - its text may quote the value, so only its type is passed on
                     raise TypeError(f"The answer of {name} cannot be recorded ({type(err).__name__})") from None
                 sink.read(i, name, args, recordable)
+                if replaced:   # only now: an answer that was skipped is not in the recording
+                    _recorded[name, args] = (value, _newest)
+                    answered(i, (name, args))
             _tell(send)
 
         if inspect.iscoroutinefunction(f):
@@ -128,7 +166,8 @@ def reads(name: str, *, default=None, plain=lambda value: value, back=lambda arg
 def _numbered(f, announce):
     """While recording, run f under a new number that every read inside it (and in tasks it starts) carries."""
     def start(args, kwargs):
-        i = next(_numbers)
+        global _newest
+        i = _newest = next(_numbers)
         token = current.set(i)
         _tell(lambda sink: announce(sink, i, _args(args, kwargs), time.time(), time.monotonic()))
         return token
@@ -203,7 +242,9 @@ def _recorded_state(args: tuple, recorded: dict | None) -> RecordedState | None:
     return None if recorded is None else RecordedState(args[0], recorded)
 
 
-@reads("state", plain=_plain_state, back=_recorded_state)
+# Home Assistant makes a new State for every change of state or attributes; in the old one it moves only last_reported,
+# which is not recorded.
+@reads("state", plain=_plain_state, back=_recorded_state, replaced=True)
 def state(hass, entity_id: str):
     return hass.states.get(entity_id)
 
@@ -260,7 +301,8 @@ def device_trackers(hass) -> list:
 
 
 # The entity stands where hass does: it is what gets asked, and only its id is recorded.
-@reads("last_state", plain=_plain_state, back=_recorded_state)
+# The State kept from the last run is one object too, until the entity is removed.
+@reads("last_state", plain=_plain_state, back=_recorded_state, replaced=True)
 async def _last_state(entity, entity_id: str):
     return await entity.async_get_last_state()
 
