@@ -316,6 +316,12 @@ def test_the_engine_names_its_ticks(monkeypatch):
     sys.modules.pop("sextant.device_tracker")
     assert {"start", "start.layout", "cycle", "radar", "robot", "platform.sensor", "platform.binary_sensor",
             "platform.device_tracker", "platform.switch"} <= set(world.TICKS)
+    # On the right function too: one inserted under a decorator takes the tick for itself.
+    on = {name: (f.__module__, f.__qualname__) for name, f in world.TICKS.items()}
+    assert on == {
+        "start": ("sextant", "_start_engine"), "start.layout": ("sextant", "_start_layout"),
+        "cycle": ("sextant", "_cycle_once"), "radar": ("sextant", "_radar_once"), "robot": ("sextant", "_robot_once"),
+        **{f"platform.{p}": (f"sextant.{p}", "async_setup_entry") for p in ("sensor", "binary_sensor", "device_tracker", "switch")}}
 
 
 @pytest.mark.parametrize("already_waited, waits", [(True, 0), (None, 1)])
@@ -559,3 +565,11 @@ def test_the_unifi_answer_holds_only_the_asked_clients_and_the_fields_the_engine
     assert [c[3] for c in sink.calls] == [(("aa:bb:cc:00:04:91",),), (tuple(sorted(asked)),)]
     assert "made-up" not in repr(sink.calls)
     assert sextant._unifi_clients(types.SimpleNamespace(config_entries=types.SimpleNamespace(async_entries=lambda domain: []))) is None
+
+
+def test_a_bermuda_update_is_a_push_and_no_tick(monkeypatch):
+    monkeypatch.setattr(sensor.bermuda_source, "async_get_tracked_device_prefixes", lambda hass: {"phone"})
+    sink = Sink()
+    world.record(sink)
+    sensor._bermuda_updated(types.SimpleNamespace(data={"sextant_sensors": {}, "sextant_known_things": {"phone"}}))
+    assert [(c[0], c[2]) for c in sink.calls] == [("push", "bermuda_updated")]

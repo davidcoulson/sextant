@@ -750,7 +750,6 @@ def normalize_sextant_registry_entity_ids_from_cache(hass):
             expected_by_uid[uid] = expected_entity_id
     _rename_registry_entities(hass, expected_by_uid, "Post-add migration")
 
-@world.tick("platform.sensor")
 @world.pushes("bermuda_updated")
 def _bermuda_updated(hass):
     """Bermuda has new readings: give a newly tracked device its sensors."""
@@ -774,6 +773,7 @@ def _bermuda_updated(hass):
         normalize_sextant_registry_entity_ids_from_cache(hass)
 
 
+@world.tick("platform.sensor")
 async def async_setup_entry(hass, config_entry, async_add_entities):
     """Set dynamic sensors based on the filtered entities"""
     _LOGGER.info("async_setup_entry in sensor.py has been called")
