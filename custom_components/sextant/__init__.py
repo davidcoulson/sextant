@@ -11351,15 +11351,81 @@ async def reload_code(hass, context=None, domain=FAMILY[0]) -> None:
     try:
         await _reload_code_once(hass, addon)
     except Exception as err:
+        if addon:
+            fire = functools.partial(fire, version=getattr(err, "version", None))
         persistent_notification.async_create(hass, str(err), title=f"{who}'s code reload failed",
                                              notification_id=notice)
         fire(False, str(err))
         raise
     else:
         persistent_notification.async_dismiss(hass, notice)
+        if addon:
+            _note_waiting(hass, addon, notice)
         fire(True)
     finally:
         hass.data.pop(f"{prefix}_reloading", None)
+
+
+def _call_again(addon: str) -> str:
+    """How to call this action for an add-on: without the integration it reloads Sextant."""
+    return f"call sextant.reload_code again with integration: {addon}"
+
+
+def _note_waiting(hass, addon: str, notice: str) -> None:
+    """Say which of the add-on's entries were not ready yet: no failure, but nothing else would tell."""
+    if waiting := [f"{entry.title} was still waiting ({entry.reason or 'no reason given'})" for entry
+                   in hass.config_entries.async_entries(addon, include_ignore=False, include_disabled=False)
+                   if entry.state is ConfigEntryState.SETUP_RETRY]:
+        persistent_notification.async_create(
+            hass, f"The new code is loaded, but {'; '.join(waiting)}. Home Assistant tries again by itself",
+            title=f"{addon}'s code was reloaded", notification_id=notice)
+
+
+def _refuse_unsettled(hass, addon: str) -> None:
+    """Raise, with nothing touched, while an entry is halfway through a setup or unload, or cannot be reloaded at all.
+    Disabled entries count: one that was just disabled is still unloading."""
+    entries = hass.config_entries.async_entries(addon)
+    if stuck := [e.title for e in entries if e.state in (ConfigEntryState.MIGRATION_ERROR, ConfigEntryState.FAILED_UNLOAD)]:
+        titles = ", ".join(stuck)
+        raise HomeAssistantError(f"{addon} was not reloaded: {titles} failed to migrate or to unload earlier. Restart Home Assistant", translation_domain=DOMAIN, translation_key="addon_needs_restart", translation_placeholders={"integration": addon, "entries": titles})
+    if any(e.state in (ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS) for e in entries):
+        raise HomeAssistantError(f"{addon} is being set up or unloaded; try again in a moment", translation_domain=DOMAIN, translation_key="addon_busy", translation_placeholders={"integration": addon})
+
+
+async def _start_addon(hass, addon: str, entries) -> None:
+    """Reload an add-on none of whose entries is running: there is no working code to keep or to go back to."""
+    package, domain, root = _package_of(addon)
+    _forget_code(hass, package, domain)   # before any await: the caller has just checked the entries' states
+    version = await hass.async_add_executor_job(requires.read_manifest_version, root / "manifest.json")
+
+    def failed(text: str) -> HomeAssistantError:
+        error = HomeAssistantError(f"{addon} is not running{text}")
+        error.version = version   # for the hot_reload event: no running module tells it
+        return error
+
+    try:
+        await hass.async_add_import_executor_job(_import_code, package)
+    except Exception as err:
+        _LOGGER.exception("%s's new code did not load", addon)
+        raise failed(f": its new code did not load ({err}; the log has the cause). Fix it and {_call_again(addon)}") from err
+    broken = []
+    for entry in entries:
+        if entry.state is ConfigEntryState.LOADED:   # its own retry, or the reload of another entry, came first
+            continue
+        reason = None
+        try:
+            await hass.config_entries.async_reload(entry.entry_id)
+        except Exception as err:  # noqa: BLE001 - the other entries still get their turn
+            _LOGGER.exception("%s: %s did not reload", addon, entry.title)
+            reason = str(err) or repr(err)   # its retry is cancelled by now, whatever its state says
+        if reason or entry.state not in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY):
+            broken.append((entry, reason or entry.reason or "no reason given"))
+    if broken:
+        text = " for " + ", ".join(f"{entry.title} ({reason}; see the log)" for entry, reason in broken)
+        if any(entry.state in (ConfigEntryState.MIGRATION_ERROR, ConfigEntryState.FAILED_UNLOAD) for entry, _ in broken):
+            raise failed(f"{text}. Fix it and restart Home Assistant")
+        raise failed(f"{text}. Fix it and {_call_again(addon)}. A version that adds a platform (a new file such as "
+                     "button.py) loads only when Home Assistant restarts")
 
 
 async def _reload_code_once(hass, addon: str | None = None) -> None:
@@ -11370,6 +11436,8 @@ async def _reload_code_once(hass, addon: str | None = None) -> None:
         raise HomeAssistantError(f"{addon} is not installed", translation_domain=DOMAIN, translation_key="addon_not_installed", translation_placeholders={"integration": addon})
     # Checked before anything is unloaded, so a typo costs nothing.
     if problem := await hass.async_add_executor_job(_syntax_error, root):
+        if addon and not hass.config_entries.async_loaded_entries(domain):
+            raise HomeAssistantError(f"{addon} was not reloaded: {problem}. It was not running. Fix it and {_call_again(addon)}")
         raise HomeAssistantError(f"{who} was not reloaded: {problem}. The running code is unchanged")
     # Disabled and ignored entries are never set up, so they are not ours to reload.
     entries = hass.config_entries.async_entries(domain, include_ignore=False, include_disabled=False)
@@ -11377,6 +11445,11 @@ async def _reload_code_once(hass, addon: str | None = None) -> None:
         raise HomeAssistantError(f"{addon} has no enabled config entry, so there is nothing to reload", translation_domain=DOMAIN, translation_key="addon_no_entry", translation_placeholders={"integration": addon})
     # For a rollback, which must not fail on a file: read before anything is unloaded.
     addon_platforms = await hass.async_add_executor_job(_entity_platforms, root) if addon else ()
+    if addon:
+        _refuse_unsettled(hass, addon)
+        if not hass.config_entries.async_loaded_entries(domain):
+            await _start_addon(hass, addon, entries)
+            return
     if not (loaded := hass.config_entries.async_loaded_entries(domain)):
         # Nothing is running, so an earlier reload failed: Home Assistant
         # imports the package to unload it, and a half-imported module
@@ -11392,11 +11465,12 @@ async def _reload_code_once(hass, addon: str | None = None) -> None:
             unloaded.append(entry)
     except Exception as err:
         if addon and entry not in loaded and entry.state is not ConfigEntryState.FAILED_UNLOAD:
-            # It was only waiting (for Sextant, say), so nothing of it is torn down: Home Assistant imports the
-            # package to unload any entry, and the new code failed at that. A later call may try again.
+            # It was only waiting (for Sextant, say), so nothing of it is torn down, and the old code is still in
+            # place: it began to set up, say, while another entry was unloaded. A later call may try again.
             down = await _set_up_entries(hass, unloaded)
             note = f"; {down} did not set up again either" if down else ""
-            raise HomeAssistantError(f"{who}'s new code did not load ({err}){note}. Fix it and call sextant.reload_code again") from err
+            again = _call_again(addon)
+            raise HomeAssistantError(f"{addon} was not reloaded ({err}){note}. {again[0].upper()}{again[1:]}") from err
         # That entry may be partly torn down with entities still on this code, so a later call
         # (which drops the modules first when nothing is loaded) must not run before a restart.
         hass.data[blocked] = True
@@ -11412,6 +11486,9 @@ async def _reload_code_once(hass, addon: str | None = None) -> None:
     async def roll_back() -> None:
         """Put the code that ran before back and set the entries up on it."""
         if not previous:
+            if addon:
+                raise HomeAssistantError(f"{addon}'s new code failed and there was no previous code to go back to; "
+                                         f"fix it and {_call_again(addon)}, or restart Home Assistant")
             raise HomeAssistantError(f"{who}'s new code failed and there was no previous code to go back to; "
                                      "fix it and call sextant.reload_code again, or restart Home Assistant")
         # A retrying entry is cancelled and reset by its unload, so it needs setting up again.
@@ -11464,7 +11541,12 @@ async def _reload_code_once(hass, addon: str | None = None) -> None:
     try:
         await hass.async_add_import_executor_job(_import_code, package)
     except Exception as err:
+        if addon:
+            _LOGGER.exception("%s's new code did not load", addon)
         await roll_back()
+        if addon:
+            raise HomeAssistantError(f"{addon}'s new code did not load ({err}; the log has the cause), so the previous code "
+                                     f"is running again. Fix it and {_call_again(addon)}") from err
         raise HomeAssistantError(f"{who}'s new code did not load ({err}), so the previous code is running "
                                  "again. Fix it and call sextant.reload_code again") from err
     for entry in entries:
@@ -11491,13 +11573,14 @@ def _addon_version(hass, addon: str) -> str | None:
     return None if version is None else str(version)
 
 
-def _fire_hot_reload(hass, context, ok, error=None, addon=None, previous=None):
+def _fire_hot_reload(hass, context, ok, error=None, addon=None, previous=None, version=None):
     """The hot_reload event every integration with ha-hot-reload fires, so one automation can
     notify about all of them. The version is the code running now: this module is the new one
     after a reload, the old one after a rollback. The previous version is this function's own
-    module: the code that was running when the action was called. An add-on's is ``previous``."""
+    module: the code that was running when the action was called. An add-on's is ``previous``,
+    and ``version`` is the one on disk when a failed reload left none of its code running."""
     if addon:
-        running = _addon_version(hass, addon)
+        running = version or _addon_version(hass, addon)
     else:
         running, previous = getattr(sys.modules.get(__name__), "_CODE_VERSION", _CODE_VERSION), _CODE_VERSION
     data = {"domain": addon or DOMAIN, "ok": ok, "version": running, "previous_version": previous, "error": error}
@@ -11562,7 +11645,7 @@ def _forget_code(hass, package: str, domain: str) -> list:
     dropped = []
     for cache, root in ((sys.modules, package), (hass.data.get("components", {}), domain),
                         (hass.data.get("missing_platforms", {}), domain)):
-        for name in [n for n in cache if n == root or n.startswith(root + ".")]:
+        for name in [n for n in list(cache) if n == root or n.startswith(root + ".")]:
             dropped.append((cache, name, cache.pop(name)))
     importlib.invalidate_caches()  # or a file added since the last import may not be found
     return dropped

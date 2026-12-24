@@ -501,8 +501,8 @@ class _FamilyEntries:
     def __init__(self, packages):
         self.packages, self.entries, self.calls, self.forwarded = packages, [], [], []
 
-    def async_entries(self, domain, **_kw):
-        return [e for e in self.entries if e.domain == domain]
+    def async_entries(self, domain, include_ignore=True, include_disabled=True):
+        return [e for e in self.entries if e.domain == domain and (include_disabled or not getattr(e, "disabled_by", None))]
 
     def async_loaded_entries(self, domain):
         return [e for e in self.async_entries(domain) if e.state is sextant.ConfigEntryState.LOADED]
@@ -523,10 +523,18 @@ class _FamilyEntries:
         entry = self._entry(entry_id)
         try:
             entry.running = importlib.import_module(self.packages[entry.domain]).setup()
-            entry.state = sextant.ConfigEntryState.LOADED
-        except Exception:  # noqa: BLE001
-            entry.state = sextant.ConfigEntryState.SETUP_ERROR
+            entry.state, entry.reason = sextant.ConfigEntryState.LOADED, None
+        except Exception as err:  # noqa: BLE001
+            retry = type(err).__name__ == "ConfigEntryNotReady"
+            entry.state = sextant.ConfigEntryState.SETUP_RETRY if retry else sextant.ConfigEntryState.SETUP_ERROR
+            entry.reason = str(err) or None
         return entry.state is sextant.ConfigEntryState.LOADED
+
+    async def async_reload(self, entry_id):
+        """Unload what there is, then set up. As in Home Assistant, a package that does not import raises out of the
+        unload of an entry that failed or waits, whose state then stays as it was."""
+        await self.async_unload(entry_id)
+        return await self.async_setup(entry_id)
 
     async def async_forward_entry_unload(self, entry, platform):
         self.forwarded.append((entry.entry_id, platform))
@@ -751,10 +759,8 @@ def test_an_import_error_does_not_lock_out_an_add_on_that_was_waiting(tmp_path, 
     assert house.addon.state is sextant.ConfigEntryState.LOADED and house.addon.running == 2
 
 
-@pytest.mark.parametrize("state", ["LOADED", "FAILED_UNLOAD"])
-def test_an_add_on_that_may_be_partly_torn_down_is_blocked(tmp_path, monkeypatch, state):
+def test_an_add_on_that_may_be_partly_torn_down_is_blocked(tmp_path, monkeypatch):
     house = _addon_fixture(tmp_path, monkeypatch)
-    house.addon.state = sextant.ConfigEntryState[state]
 
     async def fail(entry_id):
         raise RuntimeError("not allowed")
@@ -763,6 +769,193 @@ def test_an_add_on_that_may_be_partly_torn_down_is_blocked(tmp_path, monkeypatch
     with pytest.raises(sextant.HomeAssistantError, match="not allowed; restart Home Assistant"):
         house.call(integration=ADDON)
     assert house.hass.data[f"{ADDON}_reload_blocked"] is True
+
+
+BUSY = f"^{ADDON} is being set up or unloaded; try again in a moment$"
+STUCK = f"^{ADDON} was not reloaded: Toybox failed to migrate or to unload earlier. Restart Home Assistant"
+
+
+@pytest.mark.parametrize("state, says", [("SETUP_IN_PROGRESS", BUSY), ("UNLOAD_IN_PROGRESS", BUSY),
+                                         ("MIGRATION_ERROR", STUCK), ("FAILED_UNLOAD", STUCK)])
+@pytest.mark.parametrize("disabled", [False, True])
+def test_an_add_on_mid_operation_or_stuck_is_refused_with_nothing_dropped(tmp_path, monkeypatch, state, says, disabled):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    entry = house.addon
+    if disabled:   # Home Assistant unloads an entry the user disables, and that takes a while too
+        entry = types.SimpleNamespace(entry_id="off", title="Toybox", domain=ADDON, disabled_by="user")
+        house.entries.entries.append(entry)
+    entry.state = sextant.ConfigEntryState[state]
+    before = dict(house.hass.data)
+    components = dict(house.hass.data["components"])
+    with pytest.raises(sextant.HomeAssistantError, match=says):
+        house.call(integration=ADDON)
+    assert house.entries.calls == [] and sys.modules[PACKAGE] is house.module
+    assert house.hass.data["components"] == components and f"{ADDON}_reload_blocked" not in house.hass.data
+    _core_untouched(house, before)
+    assert [d["ok"] for _e, d, _c in house.hass.events] == [False]
+
+
+IDLE = ["NOT_LOADED", "SETUP_ERROR", "SETUP_RETRY"]
+
+
+def _idle(tmp_path, monkeypatch, state):
+    """The add-on installed and enabled, but not running; its modules are the old version's."""
+    house = _addon_fixture(tmp_path, monkeypatch)
+    house.addon.state = sextant.ConfigEntryState[state]
+    house.write_version("1.1.0")
+    return house
+
+
+def _said(house):
+    (_event, data, _context), = house.hass.events
+    return data["ok"], data["previous_version"], data["version"]
+
+
+@pytest.mark.parametrize("state", IDLE)
+def test_an_add_on_that_was_not_running_starts_on_the_new_code(tmp_path, monkeypatch, state):
+    house = _idle(tmp_path, monkeypatch, state)
+    before = dict(house.hass.data)
+    house.write("sub.py", "VALUE = 2\n")
+    house.call(integration=ADDON)
+    assert house.addon.state is sextant.ConfigEntryState.LOADED and house.addon.running == 2
+    assert _said(house) == (True, "1.0.0", "1.1.0") and house.notes == {}
+    _core_untouched(house, before)
+
+
+@pytest.mark.parametrize("state", IDLE)
+def test_an_add_on_that_still_waits_is_no_failure(tmp_path, monkeypatch, state):
+    house = _idle(tmp_path, monkeypatch, state)
+    house.write("__init__.py", "class ConfigEntryNotReady(Exception):\n    pass\n\n\ndef setup():\n    raise ConfigEntryNotReady('no Sextant yet')\n")
+    house.call(integration=ADDON)
+    assert house.addon.state is sextant.ConfigEntryState.SETUP_RETRY
+    assert _said(house) == (True, "1.0.0", "1.1.0")
+    (_title, note), = house.notes.values()
+    assert "Toybox was still waiting (no Sextant yet)" in note and "tries again by itself" in note
+    assert f"{ADDON}_reload_blocked" not in house.hass.data
+
+
+@pytest.mark.parametrize("state", IDLE)
+@pytest.mark.parametrize("name, text, why", [
+    ("sub.py", "VALUE = no_such_name\n", "no_such_name"),
+    ("sensor.py", "import no_such_module\n", "no_such_module"),
+    ("__init__.py", "def setup():\n    raise RuntimeError('no board')\n", r"not running for Toybox \(no board; see the log\)"),
+    ("__init__.py", "def setup():\n    raise RuntimeError\n", r"not running for Toybox \(no reason given; see the log\)"),
+])
+def test_an_add_on_that_does_not_start_has_nothing_to_go_back_to(tmp_path, monkeypatch, caplog, state, name, text, why):
+    house = _idle(tmp_path, monkeypatch, state)
+    before = dict(house.hass.data)
+    old = house.root.joinpath(name).read_text()
+    house.write(name, text)
+    with pytest.raises(sextant.HomeAssistantError, match=why) as raised:
+        house.call(integration=ADDON)
+    said = str(raised.value)
+    assert said.startswith(f"{ADDON} is not running") and f"with integration: {ADDON}" in said
+    assert "previous code" not in said and "unchanged" not in said and house.entries.forwarded == []
+    if name != "__init__.py":
+        assert "the log has the cause" in said and any(r.exc_info for r in caplog.records)
+    assert sys.modules.get(PACKAGE) is not house.module   # the old code is not put back
+    assert _said(house) == (False, "1.0.0", "1.1.0")
+    assert f"{ADDON}_reload_blocked" not in house.hass.data
+    _core_untouched(house, before)
+    house.write(name, old)
+    house.call(integration=ADDON)
+    assert house.addon.state is sextant.ConfigEntryState.LOADED and house.notes == {}
+
+
+def test_a_typo_in_an_add_on_that_was_not_running_does_not_speak_of_running_code(tmp_path, monkeypatch):
+    house = _idle(tmp_path, monkeypatch, "SETUP_ERROR")
+    house.write("sub.py", "VALUE = (\n")
+    with pytest.raises(sextant.HomeAssistantError, match=f"It was not running. Fix it and .* with integration: {ADDON}$"):
+        house.call(integration=ADDON)
+    assert sys.modules[PACKAGE] is house.module and house.entries.calls == []
+
+
+def test_a_new_version_that_cannot_migrate_asks_for_a_restart_not_another_call(tmp_path, monkeypatch):
+    house = _idle(tmp_path, monkeypatch, "NOT_LOADED")
+
+    async def reload(entry_id):
+        house.addon.state = sextant.ConfigEntryState.MIGRATION_ERROR
+
+    house.entries.async_reload = reload
+    with pytest.raises(sextant.HomeAssistantError, match="not running for Toybox.*Fix it and restart Home Assistant") as raised:
+        house.call(integration=ADDON)
+    assert "reload_code" not in str(raised.value)
+
+
+def test_an_entry_home_assistant_would_not_reload_is_named_and_the_others_still_are(tmp_path, monkeypatch):
+    house = _idle(tmp_path, monkeypatch, "SETUP_RETRY")
+    second = types.SimpleNamespace(entry_id="toy2", title="Second", domain=ADDON, running=None,
+                                   state=sextant.ConfigEntryState.SETUP_RETRY)
+    house.entries.entries.append(second)
+    real = house.entries.async_reload
+
+    async def reload(entry_id):
+        if entry_id == "toy":
+            raise RuntimeError("not allowed")   # its retry was cancelled first: it no longer waits
+        return await real(entry_id)
+
+    house.entries.async_reload = reload
+    with pytest.raises(sextant.HomeAssistantError, match=r"not running for Toybox \(not allowed; see the log\)\."):
+        house.call(integration=ADDON)
+    assert second.state is sextant.ConfigEntryState.LOADED
+
+
+def test_a_waiting_entry_that_will_not_unload_beside_a_running_one(tmp_path, monkeypatch):
+    """It began to set up while the running one was unloaded. No new code was read, and nothing is torn down."""
+    house = _addon_fixture(tmp_path, monkeypatch)
+    second = types.SimpleNamespace(entry_id="toy2", title="Second", domain=ADDON, running=None,
+                                   state=sextant.ConfigEntryState.SETUP_RETRY)
+    house.entries.entries.append(second)
+    real = house.entries.async_unload
+
+    async def unload(entry_id):
+        if entry_id == "toy2":
+            raise RuntimeError("not allowed")
+        return await real(entry_id)
+
+    house.entries.async_unload = unload
+    with pytest.raises(sextant.HomeAssistantError) as raised:
+        house.call(integration=ADDON)
+    assert str(raised.value) == f"{ADDON} was not reloaded (not allowed). Call sextant.reload_code again with integration: {ADDON}"
+    assert house.addon.state is sextant.ConfigEntryState.LOADED and sys.modules[PACKAGE] is house.module
+    assert f"{ADDON}_reload_blocked" not in house.hass.data
+
+
+def test_the_new_codes_import_error_says_which_add_on_to_call_and_where_the_cause_is(tmp_path, monkeypatch, caplog):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    house.write("sub.py", "VALUE = no_such_name\n")
+    with pytest.raises(sextant.HomeAssistantError) as raised:
+        house.call(integration=ADDON)
+    assert str(raised.value) == (
+        f"{ADDON}'s new code did not load (name 'no_such_name' is not defined; the log has the cause), so the previous code "
+        f"is running again. Fix it and call sextant.reload_code again with integration: {ADDON}")
+    assert [r.exc_info[0] for r in caplog.records if r.exc_info] == [NameError]
+
+
+def test_the_cores_import_error_reads_as_before(tmp_path, monkeypatch):
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    write("sub.py", "VALUE = no_such_name\n")
+    with pytest.raises(sextant.HomeAssistantError) as raised:
+        reload()
+    assert str(raised.value) == ("Sextant's new code did not load (name 'no_such_name' is not defined), so the previous code is "
+                                 "running again. Fix it and call sextant.reload_code again")
+
+
+def test_an_import_in_another_thread_does_not_break_the_walk(monkeypatch):
+    class Busy(dict):
+        """A cache that another thread adds to while its names are looked at."""
+
+    cache = Busy({"reloadme": 1, "other": 2})
+
+    class Name(str):
+        def startswith(self, *a):
+            cache.setdefault("added", 3)
+            return super().startswith(*a)
+
+    cache[Name("watched")] = 4
+    hass = types.SimpleNamespace(data={"components": cache})
+    sextant._forget_code(hass, "no_such_package", "reloadme")
+    assert set(cache) == {"other", "watched", "added"}
 
 
 def test_an_add_on_waits_for_the_core_but_never_holds_it_up(tmp_path, monkeypatch):

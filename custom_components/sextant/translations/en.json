@@ -308,6 +308,12 @@
     "addon_no_entry": {
       "message": "{integration} has no enabled config entry, so there is nothing to reload"
     },
+    "addon_busy": {
+      "message": "{integration} is being set up or unloaded; try again in a moment"
+    },
+    "addon_needs_restart": {
+      "message": "{integration} was not reloaded: {entries} failed to migrate or to unload earlier. Restart Home Assistant"
+    },
     "unknown_tuning_key": {
       "message": "unknown tuning key {key}; known: {known}"
     },
