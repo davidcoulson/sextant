@@ -117,6 +117,7 @@ from . import person_log as person_log_mod
 from . import heat as heat_mod
 from . import rooms as rooms_mod
 from . import runtime as runtime_mod
+from . import world
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2669,193 +2670,198 @@ CYCLE_ERROR_REPEAT_EVERY = 40   # roughly every ten minutes at a 15 s cycle
 _thing_error_counts = {}
 
 
+@world.tick("cycle")
+async def _cycle_once(hass):
+    """One pass of the positioning loop. True: it already did its own waiting, so the next pass follows at once."""
+    global tracked_entities, new_global_data
+    # Receiver liveness and the self-localization accuracy sensor are
+    # receiver-side diagnostics, independent of how many beacons are being
+    # tracked — so they run on their own slow cadence at the TOP of the loop,
+    # BEFORE the "too few things" early-continues below (otherwise a fresh
+    # deploy, or any time nobody is home, would never publish them).
+    now_ts = time.time()
+    if now_ts - getattr(update_tracked_entities, "last_liveness", 0.0) >= RECEIVER_DUMP_INTERVAL:
+        update_tracked_entities.last_liveness = now_ts
+        try:
+            await update_receiver_liveness(hass)
+        except Exception as e:  # outside the cycle's try: raising here ended the loop for good
+            _LOGGER.warning("Sextant receiver liveness update failed: %s", e)
+
+    # Runs on the first tick too, so a fresh deploy shows a value quickly.
+    # The scipy solves run in the executor so the loop is never blocked; the
+    # calibration sample deques are snapshotted here on the loop thread first
+    # to avoid a "mutated during iteration" race with calibration's ingest.
+    # Skipped entirely while the accuracy sensor is not live in HA (the
+    # user disabled it, or it has not been added yet): a leave-one-out
+    # solve over every placed receiver is real work, and its only consumer
+    # here is that sensor. The /api/sextant/selftest endpoint computes on
+    # demand and is unaffected.
+    if (
+        now_ts - getattr(update_tracked_entities, "last_selftest", 0.0) >= SELFTEST_SENSOR_INTERVAL
+        and _sensor_is_live(hass, ACCURACY_ENTITY_ID)
+    ):
+        update_tracked_entities.last_selftest = now_ts
+        try:
+            samples = {k: list(v) for k, v in get_calibration_state(hass).get("samples", {}).items()}
+            result = await hass.async_add_executor_job(run_selftest, hass, samples)
+            state, attrs = _selftest_summary(result)
+            update_sextant_sensor_state(hass, ACCURACY_ENTITY_ID, state, attrs)
+        except Exception as e:  # never let the diagnostic sensor stall tracking
+            _LOGGER.warning("Sextant self-test sensor update failed: %s", e)
+
+    # Persist the position history at a slow cadence (and prune expired day
+    # segments hourly), so a restart does not lose the scrubback window.
+    if now_ts - getattr(update_tracked_entities, "last_history_flush", 0.0) >= HISTORY_FLUSH_INTERVAL:
+        update_tracked_entities.last_history_flush = now_ts
+        prune_due = now_ts - getattr(update_tracked_entities, "last_history_prune", 0.0) >= 3600
+        if prune_due:
+            update_tracked_entities.last_history_prune = now_ts
+        try:
+            await flush_position_history(hass, prune=prune_due)
+        except Exception as e:  # disk trouble must not stop tracking
+            _LOGGER.warning("Sextant position history flush failed: %s", e)
+
+    try:
+        # This used to render a Jinja template that selected every
+        # "sensor.*_distance_to_*" and then intersect it with the Bermuda
+        # ones. The intersection was provably the second list: both walk
+        # hass.states.async_all("sensor") and both require "_distance_to_"
+        # in the id, so the template only ever added look-alikes from other
+        # integrations for the next line to discard again. Rendering a
+        # template over every sensor state, once a second, to compute a
+        # superset of a list we already have was the single cost in this
+        # loop that grew with the size of the user's Home Assistant rather
+        # than with the number of beacons.
+        await prune_stale_positions(hass)
+
+        # Which devices to track, and how many usable readings exist.
+        #
+        # Both used to be derived from the distance entities, which meant
+        # "trackable" really meant "has entities enabled". Ask Bermuda what
+        # it is actually tracking instead: it creates those entities only
+        # for devices with create_sensor set, so the two agree - except the
+        # API answer still works when the entities are disabled.
+        _tag_beacons.clear()   # refilled below with Bermuda's devices; without them a row logs none, not last cycle's
+        _tag_activity.clear()
+        tracked_prefixes = bermuda_source.async_get_tracked_device_prefixes(hass)
+        if tracked_prefixes is not None:
+            # Bermuda's tracked set is authoritative: anything Sextant still
+            # carries for a device outside it (untracked while HA was down)
+            # is an orphan and goes. One set comparison per cycle.
+            from .sensor import prune_sensors_for_untracked  # noqa: PLC0415 - sensor imports this package
+            # A slug Bermuda reports now is tracked, even one the cached set has not caught up with.
+            devices = bermuda_source.async_get_tracked_devices(hass)
+            ids = bermuda_source.async_get_tracked_unique_ids(hass, devices)
+            # Robots are Sextant's own things, not Bermuda's: keep theirs.
+            full_tracked = set(tracked_prefixes) | set(robot_things(get_layout(hass))) | set(ids or ())
+            prune_sensors_for_untracked(hass, full_tracked)
+            # Before the guards below: a tag's battery needs no fix, only an advert.
+            from .sensor import publish_tag_batteries  # noqa: PLC0415 - sensor.py imports this package
+            publish_tag_batteries(hass, tag_battery.levels_now(hass, devices))
+            _tag_beacons.update(tag_battery.beacons_now(hass, devices))
+            # Each collar's activity once a cycle, before any thing can stop short of a fix (dark floor,
+            # too few readings): a shake on such a cycle still ends a still run (_collar_holds_floor).
+            for slug, beacon in _tag_beacons.items():
+                _tag_activity[slug] = act = _activity(slug, beacon)
+                _collar_seen(slug, act, time.time(), beacon.get("age"))
+            tag_battery.watch(devices)
+            # A device Bermuda renamed under a new slug: its settings
+            # follow it there, matched by the stable unique_id thing_ids
+            # remembers - before the sweep below could delete them.
+            if ids:
+                await carry_renamed_thing_settings(hass, full_tracked, ids)
+            # And what the sensors' reconcile cannot reach - the settings of
+            # a slug Bermuda has left for good - goes too, once the grace in
+            # sweep_untracked_things has run out.
+            await sweep_untracked_things(hass, full_tracked)
+            unique_values = sorted(tracked_prefixes)
+            # One snapshot for the whole cycle (bermuda_source.hold): released below.
+            bermuda_source.hold(hass, True)
+            # With the stamps when the stale rule is on, so presence drops a
+            # reading by the rule the solver uses, from the one snapshot.
+            # History when the solver will want it (update_receiver_radii's want_history),
+            # so one build serves the count and every thing.
+            cycle_tuning = get_layout(hass) or {}
+            readings = bermuda_source.async_get_readings(
+                hass, include_history=_tuning(cycle_tuning, "distance_estimator") == "median"
+                or bool(_tuning(cycle_tuning, "stale_interval_factor"))) or {}
+            # Count device<->scanner pairs with a live distance, which is
+            # what the entity count approximated before.
+            num_points = sum(
+                1
+                for (prefix, _slug), reading in readings.items()
+                if prefix in tracked_prefixes and reading.get("distance") is not None
+            )
+        else:
+            tracked_entities = _bermuda_distance_sensor_ids(hass)
+            num_points = len(tracked_entities)
+            unique_values = list(
+                {item.split("_distance_to_")[0].replace("sensor.", "") for item in tracked_entities}
+            )
+
+        if not unique_values:
+            _LOGGER.info("There are no devices present to track, sleep 10 seconds")
+            _update_people(hass)
+            _maintain_dead_issues(hass)
+            bermuda_source.hold(hass, False)   # not through the backoff
+            await asyncio.sleep(10)
+            return True  # Skip and start over
+        if num_points < 3:
+            _LOGGER.info("There are not enough things with available data to track, sleep 10 seconds")
+            # Too few readings to solve, but a thing one proxy still hears is here, not leaving.
+            heard_now = _heard_now(hass, readings if tracked_prefixes is not None else None, tracked_entities)
+            for ent in heard_now & set(unique_values):
+                _last_seen[ent] = {**(_last_seen.get(ent) or {}), "updated": time.time()}
+            _update_people(hass)
+            _maintain_dead_issues(hass)
+            bermuda_source.hold(hass, False)   # not through the backoff
+            await asyncio.sleep(10)
+            return True  # Skip and start over
+        # A thing added to Bermuda since setup has no sensors yet.
+        from .sensor import ensure_sensors_for_things  # sensor.py imports this package
+        ensure_sensors_for_things(hass, unique_values)
+        async with FRAME_LOCK:
+            # Use a separate copy per entity to avoid cross-entity mutation side effects.
+            layout, version = get_layout(hass), get_layout_version(hass)
+            epochs = dict(_frame_epoch)   # the frames this layout copy is in (sextant.import_layout's transform)
+            _refresh_fingerprint_references(hass, layout, now_ts)
+            new_global_data = [{"entity": ent, "data": _thing_layout(layout), "epochs": epochs} for ent in unique_values]
+
+            started = time.perf_counter()
+            await process_entities(hass, new_global_data, cycle=(layout, version))
+            _cycle_last.update(at=time.time(), ms=round((time.perf_counter() - started) * 1000.0))
+        async_dispatcher_send(hass, SIGNAL_BPS_UPDATE, _push_payload(hass))
+
+    except Exception as e:  # noqa: BLE001 - one bad cycle must not end the loop
+        # Loudly, and with the traceback. This used to log "Error executing
+        # Jinja code" at INFO, where the recorder's WARNING+ log file never
+        # showed it: a cycle that raised every fifteen seconds looked
+        # exactly like a cycle that ran, and a restore that crashed the
+        # elections was invisible for a day. Repeats of the same failure
+        # are counted rather than repeated, so a persistent one does not
+        # bury the log.
+        global _cycle_error_last, _cycle_error_count, _cycle_error_at, _cycle_error_where
+        message = f"{type(e).__name__}: {e}"
+        _cycle_error_at = time.time()
+        import traceback  # noqa: PLC0415 - only on a failure
+        ours = [f for f in traceback.extract_tb(e.__traceback__) if "/sextant/" in f.filename.replace("\\", "/")]
+        _cycle_error_where = f"{ours[-1].filename.replace(chr(92), '/').rsplit('/', 1)[-1]}:{ours[-1].lineno} in {ours[-1].name}" if ours else None
+        if message == _cycle_error_last:
+            _cycle_error_count += 1
+            if _cycle_error_count % CYCLE_ERROR_REPEAT_EVERY == 0:
+                _LOGGER.error("Positioning cycle still failing (%d times): %s", _cycle_error_count, message)
+        else:
+            _cycle_error_last, _cycle_error_count = message, 1
+            _LOGGER.exception("Positioning cycle failed: %s", message)
+    finally:
+        bermuda_source.hold(hass, False)
+
+
 async def update_tracked_entities(hass):
     """Update tracked_entities with the result of the Jinja code once per second."""
-    global tracked_entities, new_global_data
     while True:
-        # Receiver liveness and the self-localization accuracy sensor are
-        # receiver-side diagnostics, independent of how many beacons are being
-        # tracked — so they run on their own slow cadence at the TOP of the loop,
-        # BEFORE the "too few things" early-continues below (otherwise a fresh
-        # deploy, or any time nobody is home, would never publish them).
-        now_ts = time.time()
-        if now_ts - getattr(update_tracked_entities, "last_liveness", 0.0) >= RECEIVER_DUMP_INTERVAL:
-            update_tracked_entities.last_liveness = now_ts
-            try:
-                await update_receiver_liveness(hass)
-            except Exception as e:  # outside the cycle's try: raising here ended the loop for good
-                _LOGGER.warning("Sextant receiver liveness update failed: %s", e)
-
-        # Runs on the first tick too, so a fresh deploy shows a value quickly.
-        # The scipy solves run in the executor so the loop is never blocked; the
-        # calibration sample deques are snapshotted here on the loop thread first
-        # to avoid a "mutated during iteration" race with calibration's ingest.
-        # Skipped entirely while the accuracy sensor is not live in HA (the
-        # user disabled it, or it has not been added yet): a leave-one-out
-        # solve over every placed receiver is real work, and its only consumer
-        # here is that sensor. The /api/sextant/selftest endpoint computes on
-        # demand and is unaffected.
-        if (
-            now_ts - getattr(update_tracked_entities, "last_selftest", 0.0) >= SELFTEST_SENSOR_INTERVAL
-            and _sensor_is_live(hass, ACCURACY_ENTITY_ID)
-        ):
-            update_tracked_entities.last_selftest = now_ts
-            try:
-                samples = {k: list(v) for k, v in get_calibration_state(hass).get("samples", {}).items()}
-                result = await hass.async_add_executor_job(run_selftest, hass, samples)
-                state, attrs = _selftest_summary(result)
-                update_sextant_sensor_state(hass, ACCURACY_ENTITY_ID, state, attrs)
-            except Exception as e:  # never let the diagnostic sensor stall tracking
-                _LOGGER.warning("Sextant self-test sensor update failed: %s", e)
-
-        # Persist the position history at a slow cadence (and prune expired day
-        # segments hourly), so a restart does not lose the scrubback window.
-        if now_ts - getattr(update_tracked_entities, "last_history_flush", 0.0) >= HISTORY_FLUSH_INTERVAL:
-            update_tracked_entities.last_history_flush = now_ts
-            prune_due = now_ts - getattr(update_tracked_entities, "last_history_prune", 0.0) >= 3600
-            if prune_due:
-                update_tracked_entities.last_history_prune = now_ts
-            try:
-                await flush_position_history(hass, prune=prune_due)
-            except Exception as e:  # disk trouble must not stop tracking
-                _LOGGER.warning("Sextant position history flush failed: %s", e)
-
-        try:
-            # This used to render a Jinja template that selected every
-            # "sensor.*_distance_to_*" and then intersect it with the Bermuda
-            # ones. The intersection was provably the second list: both walk
-            # hass.states.async_all("sensor") and both require "_distance_to_"
-            # in the id, so the template only ever added look-alikes from other
-            # integrations for the next line to discard again. Rendering a
-            # template over every sensor state, once a second, to compute a
-            # superset of a list we already have was the single cost in this
-            # loop that grew with the size of the user's Home Assistant rather
-            # than with the number of beacons.
-            await prune_stale_positions(hass)
-
-            # Which devices to track, and how many usable readings exist.
-            #
-            # Both used to be derived from the distance entities, which meant
-            # "trackable" really meant "has entities enabled". Ask Bermuda what
-            # it is actually tracking instead: it creates those entities only
-            # for devices with create_sensor set, so the two agree - except the
-            # API answer still works when the entities are disabled.
-            _tag_beacons.clear()   # refilled below with Bermuda's devices; without them a row logs none, not last cycle's
-            _tag_activity.clear()
-            tracked_prefixes = bermuda_source.async_get_tracked_device_prefixes(hass)
-            if tracked_prefixes is not None:
-                # Bermuda's tracked set is authoritative: anything Sextant still
-                # carries for a device outside it (untracked while HA was down)
-                # is an orphan and goes. One set comparison per cycle.
-                from .sensor import prune_sensors_for_untracked  # noqa: PLC0415 - sensor imports this package
-                # A slug Bermuda reports now is tracked, even one the cached set has not caught up with.
-                devices = bermuda_source.async_get_tracked_devices(hass)
-                ids = bermuda_source.async_get_tracked_unique_ids(hass, devices)
-                # Robots are Sextant's own things, not Bermuda's: keep theirs.
-                full_tracked = set(tracked_prefixes) | set(robot_things(get_layout(hass))) | set(ids or ())
-                prune_sensors_for_untracked(hass, full_tracked)
-                # Before the guards below: a tag's battery needs no fix, only an advert.
-                from .sensor import publish_tag_batteries  # noqa: PLC0415 - sensor.py imports this package
-                publish_tag_batteries(hass, tag_battery.levels_now(hass, devices))
-                _tag_beacons.update(tag_battery.beacons_now(hass, devices))
-                # Each collar's activity once a cycle, before any thing can stop short of a fix (dark floor,
-                # too few readings): a shake on such a cycle still ends a still run (_collar_holds_floor).
-                for slug, beacon in _tag_beacons.items():
-                    _tag_activity[slug] = act = _activity(slug, beacon)
-                    _collar_seen(slug, act, time.time(), beacon.get("age"))
-                tag_battery.watch(devices)
-                # A device Bermuda renamed under a new slug: its settings
-                # follow it there, matched by the stable unique_id thing_ids
-                # remembers - before the sweep below could delete them.
-                if ids:
-                    await carry_renamed_thing_settings(hass, full_tracked, ids)
-                # And what the sensors' reconcile cannot reach - the settings of
-                # a slug Bermuda has left for good - goes too, once the grace in
-                # sweep_untracked_things has run out.
-                await sweep_untracked_things(hass, full_tracked)
-                unique_values = sorted(tracked_prefixes)
-                # One snapshot for the whole cycle (bermuda_source.hold): released below.
-                bermuda_source.hold(hass, True)
-                # With the stamps when the stale rule is on, so presence drops a
-                # reading by the rule the solver uses, from the one snapshot.
-                # History when the solver will want it (update_receiver_radii's want_history),
-                # so one build serves the count and every thing.
-                cycle_tuning = get_layout(hass) or {}
-                readings = bermuda_source.async_get_readings(
-                    hass, include_history=_tuning(cycle_tuning, "distance_estimator") == "median"
-                    or bool(_tuning(cycle_tuning, "stale_interval_factor"))) or {}
-                # Count device<->scanner pairs with a live distance, which is
-                # what the entity count approximated before.
-                num_points = sum(
-                    1
-                    for (prefix, _slug), reading in readings.items()
-                    if prefix in tracked_prefixes and reading.get("distance") is not None
-                )
-            else:
-                tracked_entities = _bermuda_distance_sensor_ids(hass)
-                num_points = len(tracked_entities)
-                unique_values = list(
-                    {item.split("_distance_to_")[0].replace("sensor.", "") for item in tracked_entities}
-                )
-
-            if not unique_values:
-                _LOGGER.info("There are no devices present to track, sleep 10 seconds")
-                _update_people(hass)
-                _maintain_dead_issues(hass)
-                bermuda_source.hold(hass, False)   # not through the backoff
-                await asyncio.sleep(10)
-                continue  # Skip and start over
-            if num_points < 3:
-                _LOGGER.info("There are not enough things with available data to track, sleep 10 seconds")
-                # Too few readings to solve, but a thing one proxy still hears is here, not leaving.
-                heard_now = _heard_now(hass, readings if tracked_prefixes is not None else None, tracked_entities)
-                for ent in heard_now & set(unique_values):
-                    _last_seen[ent] = {**(_last_seen.get(ent) or {}), "updated": time.time()}
-                _update_people(hass)
-                _maintain_dead_issues(hass)
-                bermuda_source.hold(hass, False)   # not through the backoff
-                await asyncio.sleep(10)
-                continue  # Skip and start over
-            # A thing added to Bermuda since setup has no sensors yet.
-            from .sensor import ensure_sensors_for_things  # sensor.py imports this package
-            ensure_sensors_for_things(hass, unique_values)
-            async with FRAME_LOCK:
-                # Use a separate copy per entity to avoid cross-entity mutation side effects.
-                layout, version = get_layout(hass), get_layout_version(hass)
-                epochs = dict(_frame_epoch)   # the frames this layout copy is in (sextant.import_layout's transform)
-                _refresh_fingerprint_references(hass, layout, now_ts)
-                new_global_data = [{"entity": ent, "data": _thing_layout(layout), "epochs": epochs} for ent in unique_values]
-
-                started = time.perf_counter()
-                await process_entities(hass, new_global_data, cycle=(layout, version))
-                _cycle_last.update(at=time.time(), ms=round((time.perf_counter() - started) * 1000.0))
-            async_dispatcher_send(hass, SIGNAL_BPS_UPDATE, _push_payload(hass))
-
-        except Exception as e:  # noqa: BLE001 - one bad cycle must not end the loop
-            # Loudly, and with the traceback. This used to log "Error executing
-            # Jinja code" at INFO, where the recorder's WARNING+ log file never
-            # showed it: a cycle that raised every fifteen seconds looked
-            # exactly like a cycle that ran, and a restore that crashed the
-            # elections was invisible for a day. Repeats of the same failure
-            # are counted rather than repeated, so a persistent one does not
-            # bury the log.
-            global _cycle_error_last, _cycle_error_count, _cycle_error_at, _cycle_error_where
-            message = f"{type(e).__name__}: {e}"
-            _cycle_error_at = time.time()
-            import traceback  # noqa: PLC0415 - only on a failure
-            ours = [f for f in traceback.extract_tb(e.__traceback__) if "/sextant/" in f.filename.replace("\\", "/")]
-            _cycle_error_where = f"{ours[-1].filename.replace(chr(92), '/').rsplit('/', 1)[-1]}:{ours[-1].lineno} in {ours[-1].name}" if ours else None
-            if message == _cycle_error_last:
-                _cycle_error_count += 1
-                if _cycle_error_count % CYCLE_ERROR_REPEAT_EVERY == 0:
-                    _LOGGER.error("Positioning cycle still failing (%d times): %s", _cycle_error_count, message)
-            else:
-                _cycle_error_last, _cycle_error_count = message, 1
-                _LOGGER.exception("Positioning cycle failed: %s", message)
-        finally:
-            bermuda_source.hold(hass, False)
-
-        await _wait_for_next_cycle()
+        if not await _cycle_once(hass):
+            await _wait_for_next_cycle()
 
 
 # State strings that mean "not working" when a status/availability entity is read.
@@ -5356,6 +5362,12 @@ def _merge_radar_targets(layout, targets):
     return out
 
 
+@world.tick("radar")
+async def _radar_once(hass):
+    """One pass of the radar loop."""
+    return await _radar_cycle(hass, get_layout(hass))
+
+
 async def _radar_loop(hass):
     """Read the radars on their own clock, every mmwave_tick_s: a person
     crossing a room is a different thing to watch than a phone's Bluetooth
@@ -5365,7 +5377,7 @@ async def _radar_loop(hass):
         layout = get_layout(hass)
         tick = _tuning(layout, "mmwave_tick_s")
         try:
-            placed = await _radar_cycle(hass, layout)
+            placed = await _radar_once(hass)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - a radar must never stop the loop
@@ -5672,6 +5684,12 @@ async def _robot_cycle(hass, layout):
         # A fix older than the position timeout is not published again as fresh.
         if rs["map"] is not None and rs["at"] is not None and now - rs["at"] <= _robot_timeout(layout):
             await _publish_robot(hass, layout, vac, cfg, rs["map"], rs["at"], state)
+
+
+@world.tick("robot")
+async def _robot_once(hass):
+    """One pass of the robot tick."""
+    await _robot_cycle(hass, get_layout(hass))
 
 
 async def _ecovacs_robot_cycle(hass, layout, vac, cfg):
@@ -11294,6 +11312,21 @@ def _forget_code(hass, package: str, domain: str) -> list:
     return dropped
 
 
+@world.tick("start.layout")
+async def _start_layout(hass):
+    """Load the layout and what is read against it, before the loops start."""
+    await load_layout(hass)
+    # One-time (and thereafter incremental) migration: identify placed
+    # receivers by scanner address rather than by slug alone.
+    try:
+        await async_resolve_receiver_addresses(hass)
+    except Exception as e:
+        _LOGGER.debug("Receiver identity migration deferred: %s", e)
+    # Layout is loaded, so the history settings are readable: bring the
+    # retained window back before the tracking loop starts appending.
+    await restore_position_history(hass)
+
+
 async def async_setup(hass, config):
     """Set up the Sextant integration."""
     _LOGGER.info("Sextant integration initierad.")
@@ -11431,16 +11464,7 @@ async def async_setup(hass, config):
         # a crash can no longer leave a 0-byte layout (issue #104).
         await migrate_from_bps(hass)
         await migrate_legacy(hass)
-        await load_layout(hass)
-        # One-time (and thereafter incremental) migration: identify placed
-        # receivers by scanner address rather than by slug alone.
-        try:
-            await async_resolve_receiver_addresses(hass)
-        except Exception as e:
-            _LOGGER.debug("Receiver identity migration deferred: %s", e)
-        # Layout is loaded, so the history settings are readable: bring the
-        # retained window back before the tracking loop starts appending.
-        await restore_position_history(hass)
+        await _start_layout(hass)
 
         old_task = hass.data.get("sextant_update_task")
         if old_task:
@@ -11596,9 +11620,9 @@ async def async_unload_entry(hass: HomeAssistant, entry):
     return True
 
 
-async def async_setup_entry(hass, entry):
-    """Set the integration from a configuration entry"""
-    _LOGGER.info("async_setup_entry called")
+@world.tick("start")
+async def _start_engine(hass):
+    """Restore the saved state, before the platforms and the first cycle."""
     # Truth marks double as fingerprint references; load them before the first cycle.
     try:
         store = await load_truth(hass)
@@ -11618,6 +11642,12 @@ async def async_setup_entry(hass, entry):
     except Exception:  # noqa: BLE001
         _local_tz = None
     await _restore_runtime(hass)
+
+
+async def async_setup_entry(hass, entry):
+    """Set the integration from a configuration entry"""
+    _LOGGER.info("async_setup_entry called")
+    await _start_engine(hass)
     # (the sensor platform removes legacy duplicated-name entities as it sets up)
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_update_options))
@@ -11644,7 +11674,7 @@ async def async_setup_entry(hass, entry):
                 return
             _robot_tick_busy.append(asyncio.current_task())
             try:
-                await _robot_cycle(hass, get_layout(hass))
+                await _robot_once(hass)
                 # Against what the last pass saw, so a row the positioning loop pruned in between is pushed too.
                 rows = sorted((r["ent"], _robot_position_signature(r)) for r in apitricords if r.get("robot"))
                 if rows != _robot_rows_pushed[:]:

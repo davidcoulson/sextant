@@ -11,6 +11,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from . import world
 from .assist import expose
 from .binary_sensor import UNIQUE_PREFIX
 from .rooms import ids_for, room_keys, switch_ids
@@ -106,6 +107,7 @@ def ensure_room_switches(hass, layout):
         add(new, update_before_add=False)
 
 
+@world.tick("platform.switch")
 async def async_setup_entry(hass, config_entry, async_add_entities):
     hass.data.setdefault("sextant_room_switches", {})
     hass.data["sextant_switch_add"] = async_add_entities

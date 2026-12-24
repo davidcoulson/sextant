@@ -10,7 +10,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import ACCURACY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, FIT_ATTRIBUTES, GLOBAL_ENTITY_IDS, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID  # single source of truth (shared with __init__)
-from . import bermuda_source
+from . import bermuda_source, world
 from .storage import get_layout
 
 _LOGGER = logging.getLogger(__name__)
@@ -750,6 +750,7 @@ def normalize_sextant_registry_entity_ids_from_cache(hass):
             expected_by_uid[uid] = expected_entity_id
     _rename_registry_entities(hass, expected_by_uid, "Post-add migration")
 
+@world.tick("platform.sensor")
 async def async_setup_entry(hass, config_entry, async_add_entities):
     """Set dynamic sensors based on the filtered entities"""
     _LOGGER.info("async_setup_entry in sensor.py has been called")

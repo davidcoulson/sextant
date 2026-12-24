@@ -15,6 +15,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 
+from . import world
 from .persons import device_model, owners, pet_persons
 from .storage import get_layout
 
@@ -125,6 +126,7 @@ def prune_person_trackers(hass, people):
             ent_reg.async_remove(entry.entity_id)
 
 
+@world.tick("platform.device_tracker")
 async def async_setup_entry(hass, config_entry, async_add_entities):
     hass.data.setdefault("sextant_trackers", {})
     hass.data["sextant_tracker_add"] = async_add_entities

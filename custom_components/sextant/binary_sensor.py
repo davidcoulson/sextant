@@ -21,6 +21,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from . import world
 from .assist import expose
 from .calibration import get_calibration_state
 from .rooms import (CLASS_PREFIX, CLASS_SENSORS, HOUSE_ID, class_ids, floor_ids, ids_for, people_aggregate_ids, people_ids,
@@ -424,6 +425,7 @@ def _device(hass, dev_reg, identifier):
     return dev_reg.async_get_device(identifiers={identifier})
 
 
+@world.tick("platform.binary_sensor")
 async def async_setup_entry(hass, config_entry, async_add_entities):
     hass.data.setdefault("sextant_room_sensors", {})
     hass.data.setdefault("sextant_room_people", {})

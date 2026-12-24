@@ -1,22 +1,28 @@
 """The one door for what the engine reads (sextant/world.py)."""
 import asyncio
+import importlib
+import sys
 import types
 from datetime import datetime, timezone
 
 import pytest
 
-from sextant import world
+import sextant
+from sextant import binary_sensor, sensor, switch, world  # noqa: F401 - a platform names its tick on import
 
 
 def run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 
 
+ENGINE_TICKS = world.TICKS   # as the engine's own imports filled it
+
+
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
-    # The registries are module-wide: give each test its own copy.
+    # The registries are module-wide: give each test its own, empty, so its made-up names cannot meet the engine's.
     for name in ("READERS", "TICKS", "PUSHES"):
-        monkeypatch.setattr(world, name, dict(getattr(world, name)))
+        monkeypatch.setattr(world, name, {})
     yield
     world.off()
 
@@ -281,3 +287,35 @@ def test_a_name_belongs_to_one_function():
         deco(name)(one)
         with pytest.raises(ValueError, match="'x'"):
             deco(name)(two)
+
+
+def test_the_engine_names_its_ticks(monkeypatch):
+    monkeypatch.setattr(world, "TICKS", dict(ENGINE_TICKS))
+    # Home Assistant's device_tracker is not in conftest: stubbed for this import alone, as test_device_tracker does.
+    monkeypatch.setitem(sys.modules, "homeassistant.components.device_tracker",
+                        types.SimpleNamespace(SourceType=None, TrackerEntity=object))
+    monkeypatch.setattr(sys.modules["homeassistant.helpers.device_registry"], "DeviceInfo", dict, raising=False)
+    monkeypatch.delitem(sys.modules, "sextant.device_tracker", raising=False)
+    importlib.import_module("sextant.device_tracker")
+    sys.modules.pop("sextant.device_tracker")
+    assert {"start", "start.layout", "cycle", "radar", "robot", "platform.sensor", "platform.binary_sensor",
+            "platform.device_tracker", "platform.switch"} <= set(world.TICKS)
+
+
+@pytest.mark.parametrize("already_waited, waits", [(True, 0), (None, 1)])
+def test_the_loop_waits_only_after_a_pass_that_did_not(monkeypatch, already_waited, waits):
+    passes, waited = [already_waited], []
+
+    async def once(hass):
+        if not passes:
+            raise asyncio.CancelledError
+        return passes.pop()
+
+    async def wait():
+        waited.append(1)
+
+    monkeypatch.setattr(sextant, "_cycle_once", once)
+    monkeypatch.setattr(sextant, "_wait_for_next_cycle", wait)
+    with pytest.raises(asyncio.CancelledError):
+        run(sextant.update_tracked_entities(None))
+    assert len(waited) == waits
