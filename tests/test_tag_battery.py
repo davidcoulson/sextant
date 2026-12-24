@@ -245,6 +245,7 @@ def test_a_two_byte_minor_gives_the_battery_and_the_slot(monkeypatch):
     assert tb.beacons_now(None, devices, now_mono=103.0)["nrf"] == {"minors": {"76": 0x5003}, "age": 1.0, "holy": True, "mg": 0xC5 * 32}
     # The frame's last byte is the motion peak, 32 mg a step: the newest packet's, from any proxy, for the log.
     assert tb.byte_peak({76: frame(0x5001, last=25)}) == 800 and tb.byte_peak({76: frame(0x5001, last=0)}) == 0
+    assert tb.byte_peak({76: frame(0x5001, last=255)}) == 8160   # the ceiling, about 8 g
     assert tb.byte_peak({76: frame(0x5001, 2322, last=25)}) is None and tb.byte_peak({65535: frame(0x5001)}) is None
     peak = lambda last, t: subs[tag](NS(address=tag, raw=raw(0x4C, frame(0x5000, last=last)), manufacturer_data={},
                                         service_data={}, time=t, source="p", rssi=-60))
