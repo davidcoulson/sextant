@@ -6,6 +6,7 @@ import re
 import stat
 import threading
 import types
+from datetime import datetime, timezone
 
 import pytest
 
@@ -291,13 +292,77 @@ def test_a_write_that_fails_stops_it(tmp_path, monkeypatch):
     assert rec.closed == "error"
 
 
-def test_stopping_it_writes_nothing_more_and_calls_nobody(tmp_path):
+def test_the_lines_before_the_time_limit_are_written_by_the_next_flush(tmp_path):
     reasons = []
-    rec = recording(tmp_path, on_close=reasons.append)
+    rec = recording(tmp_path, until=_START + 10, on_close=reasons.append)
+    rec.tick(1, "cycle", _START + 9, 0.0)
+    rec.read(1, "state", ("sensor.x",), {"s": "on"})
+    rec.tick(2, "cycle", _START + 10, 1.0)
+    assert rec.closed == "time" and lines(tmp_path) == []
+    rec.read(1, "state", ("sensor.y",), {"s": "late"})
+    rec.flush()
+    rec.flush()
+    assert [(line["k"], line["i"]) for line in lines(tmp_path)] == [("tick", 1), ("read", 1)] and reasons == ["time"]
+
+
+def test_closing_it_by_hand_keeps_the_queue_for_the_next_flush_and_takes_nothing_more(tmp_path):
+    reasons = []
+    rec = recording(tmp_path, secrets=[_DEVICE_ID], on_close=reasons.append)
+    rec.push(1, "exit_door", (_DEVICE_ID,), _START, 0.0)
+    rec.close()
+    assert rec.closed == "stopped"
+    rec.tick(2, "cycle", _START, 0.0)
+    rec.push(3, "exit_door", (), _START, 0.0)
+    rec.read(3, "state", ("x",), 1)
+    rec.layout(3, {})
+    rec.published({"t": _START})
+    rec.flush()
+    rec.flush()
+    assert [line["i"] for line in lines(tmp_path)] == [1] and len(list((tmp_path / "rec").glob("*.gz"))) == 1
+    assert_absent(tmp_path, _DEVICE_ID)
+    assert reasons == [], "whoever closed it knows"
+
+
+def test_nothing_queued_is_written_after_an_error(tmp_path):
+    rec = recording(tmp_path)
     rec.tick(1, "cycle", _START, 0.0)
+    rec.read(1, "tags.levels_now", (), object())
     rec.close()
     rec.flush()
-    assert rec.closed == "stopped" and reasons == [] and lines(tmp_path) == []
+    assert rec.closed == "error" and lines(tmp_path) == []
+
+
+class _Thing:
+    def __str__(self):
+        return f"thing {_DEVICE_ID}"
+
+
+_WHEN = datetime(2026, 12, 24, tzinfo=timezone.utc)
+_ATTRIBUTES = {"last": _WHEN, "deep": [{"x": _Thing()}, (1, _WHEN)], "set": {1, 2}, "by": {1: "a"}, "n": 1.5,
+               "key": bytes.fromhex(_DEVICE_ID)}
+_AS_TEXT = {"last": str(_WHEN), "deep": [{"x": "thing ID"}, (1, str(_WHEN))], "set": {1, 2}, "by": {1: "a"}, "n": 1.5, "key": "ID"}
+
+
+@pytest.mark.parametrize("name", ["state", "last_state", "states"])
+def test_state_attributes_that_are_not_plain_are_written_as_text(tmp_path, name):
+    rec = recording(tmp_path, secrets=[_DEVICE_ID])
+    st = {"s": "on", "a": _ATTRIBUTES, "lc": 1.0, "lu": 2.0}
+    rec.read(1, name, ("sensor.x",), [{"e": "sensor.x", **st}] if name == "states" else st)
+    rec.flush()
+    assert rec.closed is None
+    assert_absent(tmp_path, _DEVICE_ID)
+    v = cycle_log.decode(json.loads(re.sub(r"h_[0-9a-f]{16}", "ID", json.dumps(lines(tmp_path)[0]["v"]))))
+    want = {**st, "a": _AS_TEXT}
+    assert v == ([{"e": "sensor.x", **want}] if name == "states" else want)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("tags.levels_now", {"a": _WHEN}), ("states", [{"e": "x", "s": _WHEN, "a": {}}]), ("state", {"s": _WHEN, "a": {}}),
+])
+def test_a_date_anywhere_else_still_stops_it(tmp_path, name, value):
+    rec = recording(tmp_path)
+    rec.read(1, name, (), value)
+    assert rec.closed == "error"
 
 
 def test_files_are_private(tmp_path):

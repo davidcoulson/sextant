@@ -34,20 +34,24 @@ _MARKS = {"__t", "__s", "__d", "same"}
 # --- the encoding ------------------------------------------------------------ #
 
 
-def encode(value):
-    """`value` as plain JSON, with tuples, sets and keys that are not text marked so decode gives them back."""
+def encode(value, as_text=False):
+    """`value` as plain JSON, with tuples, sets and keys that are not text marked so decode gives them back.
+    Anything else is an error, or with `as_text` written as its text."""
     if value is None or isinstance(value, (str, int, float)):
         return value
     if isinstance(value, dict):
         if all(isinstance(k, str) for k in value) and not (len(value) == 1 and _MARKS & value.keys()):
-            return {k: encode(v) for k, v in value.items()}
-        return {"__d": [[encode(k), encode(v)] for k, v in value.items()]}
+            return {k: encode(v, as_text) for k, v in value.items()}
+        return {"__d": [[encode(k, as_text), encode(v, as_text)] for k, v in value.items()]}
     if isinstance(value, list):
-        return [encode(v) for v in value]
+        return [encode(v, as_text) for v in value]
     if isinstance(value, tuple):
-        return {"__t": [encode(v) for v in value]}
+        return {"__t": [encode(v, as_text) for v in value]}
     if isinstance(value, (set, frozenset)):
-        return {"__s": [encode(v) for v in sorted(value, key=repr)]}
+        return {"__s": [encode(v, as_text) for v in sorted(value, key=repr)]}
+    if as_text:
+        # Bytes as hex: their own text (b'\xa0...') would hide an id from the scrubber.
+        return value.hex() if isinstance(value, (bytes, bytearray)) else str(value)
     raise TypeError(f"A recording cannot hold a {type(value).__name__}")
 
 
@@ -65,6 +69,19 @@ def decode(value):
         if mark == "__d":
             return {decode(k): decode(v) for k, v in inner}
     return {k: decode(v) for k, v in value.items()}
+
+
+def _encode_state(st):
+    """A recorded state: other integrations put dates and objects in the attributes, and those must not stop a recording."""
+    return {k: encode(v, as_text=k == "a") for k, v in st.items()} if isinstance(st, dict) else encode(st)
+
+
+def _encode_answer(name: str, value):
+    if name in ("state", "last_state"):
+        return _encode_state(value)
+    if name == "states":
+        return [_encode_state(st) for st in value]
+    return encode(value)
 
 
 def _dumps(value) -> str:
@@ -102,6 +119,7 @@ class Scrubber:
 
     The names are keyed with random bytes that are never written down, so a recording
     cannot be searched for a known id, and two recordings cannot be matched by them.
+    It knows only the ids it is given: a FindMy accessory someone named after its serial number keeps that name.
     """
 
     def __init__(self, secrets=()):
@@ -205,12 +223,10 @@ def _open_private(path: str, flags: int):
     return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | flags, 0o600), "ab")
 
 
-def _while_open(method):
-    """Nothing once closed. An error stops the recording and never reaches the engine."""
+def _guarded(method):
+    """An error stops the recording and never reaches the engine."""
     @functools.wraps(method)
     def guarded(self, *args):
-        if self.closed:
-            return
         try:
             method(self, *args)
         except Exception:  # noqa: BLE001
@@ -219,15 +235,28 @@ def _while_open(method):
     return guarded
 
 
+def _while_open(method):
+    """Guarded, and ignored once the recording is closed."""
+    method = _guarded(method)
+
+    @functools.wraps(method)
+    def while_open(self, *args):
+        if not self.closed:
+            method(self, *args)
+    return while_open
+
+
 class Recording:
     """The sink of world.py. The loop queues lines; `flush`, in an executor thread, scrubs and writes them.
 
     Making one writes its header, so that too belongs in an executor thread. `on_close(reason)` is
     called when it stops by itself, from whichever thread noticed: the loop's for "time", flush's for "size".
+    After "time" or `close()`, one more `flush` writes what was queued; after "size" or "error" nothing is written.
     """
 
     def __init__(self, folder: str, header: dict, scrubber: Scrubber, *, until: float, max_mb: int, on_close=None):
         self.closed: str | None = None
+        self._discard = False   # closed for a reason that lets nothing more be written
         self._folder = folder
         self._scrubber = scrubber
         self._started = self._t = header["started"]
@@ -271,7 +300,7 @@ class Recording:
             # What was written under a name now replaced cannot be pointed back to: write every answer whole again.
             self._ids_known = len(self._scrubber)
             self._last.clear()
-        n, a, v = _dumps(name), _dumps(encode(args)), _dumps(encode(value))
+        n, a, v = _dumps(name), _dumps(encode(args)), _dumps(_encode_answer(name, value))
         if self._last.get(n + a) == v:
             v = _SAME
         else:
@@ -290,17 +319,17 @@ class Recording:
     def _put(self, line: str) -> None:
         self._queue.append((self._t, line))
 
-    @_while_open
+    @_guarded
     def flush(self) -> None:
         """Scrub and write what is queued. Blocking; safe to call from any thread, any number at a time."""
         with self._writing:
             taken = []
-            while self._queue and not self.closed:
+            while self._queue and not self._discard:
                 try:
                     taken.append(self._queue.popleft())   # one at a time: the loop may be adding
                 except IndexError:   # closed, and so emptied, since the check
                     break
-            if not taken or self.closed:
+            if not taken or self._discard:
                 return
             text = "".join(self._scrubber.scrub(line) + "\n" for _t, line in taken)
             data = gzip.compress(text.encode(), 6)
@@ -313,15 +342,17 @@ class Recording:
             self._end("size")
 
     def close(self) -> None:
-        """Stop it from outside. What is still queued is dropped: flush first to keep it."""
+        """Stop it from outside. The next flush still writes what is queued."""
         self._end("stopped")
 
     def _end(self, reason: str) -> None:
         with self._ending:
             if self.closed:
                 return
+            self._discard = reason in ("size", "error")
             self.closed = reason
-        self._queue.clear()
+        if self._discard:
+            self._queue.clear()
         self._last.clear()
         if reason != "stopped" and self._on_close is not None:
             try:
