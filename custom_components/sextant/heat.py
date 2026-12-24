@@ -237,24 +237,21 @@ def clean(data) -> dict:
     return out
 
 
-def wifi_mac_for_proxy(address, clients) -> str | None:
-    """The Wi-Fi MAC of the ESP32 a BLE proxy is, among ``clients`` (the
-    controller's wireless client MACs): an ESP32's Bluetooth address is its
-    Wi-Fi station address plus two, so that one first, then the address
-    itself (a proxy that reports its Wi-Fi MAC). None for an Ethernet proxy,
-    or anything not on the Wi-Fi."""
+def wifi_macs_of_proxy(address) -> list:
+    """The Wi-Fi MACs the ESP32 a BLE proxy is could have: an ESP32's Bluetooth
+    address is its Wi-Fi station address plus two, so that one first, then the
+    address itself (a proxy that reports its Wi-Fi MAC)."""
     text = str(address or "").strip().lower().replace("-", ":")
     try:
         value = int(text.replace(":", ""), 16)
     except ValueError:
-        return None
+        return []
     if len(text) != 17:
-        return None
-    for delta in (2, 0):
-        cand = value - delta
-        if cand < 0:
-            continue
-        mac = ":".join(f"{(cand >> s) & 0xFF:02x}" for s in range(40, -8, -8))
-        if mac in clients:
-            return mac
-    return None
+        return []
+    return [":".join(f"{(cand >> s) & 0xFF:02x}" for s in range(40, -8, -8)) for cand in (value - 2, value) if cand >= 0]
+
+
+def wifi_mac_for_proxy(address, clients) -> str | None:
+    """The one of wifi_macs_of_proxy among ``clients`` (the controller's wireless
+    client MACs). None for an Ethernet proxy, or anything not on the Wi-Fi."""
+    return next((mac for mac in wifi_macs_of_proxy(address) if mac in clients), None)

@@ -439,7 +439,7 @@ def test_the_last_charge_is_asked_of_the_recorder_once_and_again_after_a_failure
     world.record(sink)
     sextant._ask_last_charge(hass, "watch", "sensor.w", 1e9)
     assert sextant._last_charging == {"watch": 50.0} and sextant._charging_asked == {("watch", "sensor.w")}
-    assert sink.calls == [("read", None, "history.last_charge", ("sensor.w",), (50.0, False))]
+    assert sink.calls == [("read", None, "history.last_charge", ("sensor.w",), (50.0, None, True))]
 
     sextant._charging_asked.clear()
     recorder.get_instance = lambda h: 1 / 0
@@ -453,8 +453,9 @@ def test_unifi_trackers_say_which_are_the_networks_own(monkeypatch):
         "device_tracker.ap": _entry("device_tracker.ap", "unifi", "d2"),
         "device_tracker.other": _entry("device_tracker.other", "ping", "d1"),
     }, {"d1": types.SimpleNamespace(manufacturer="Apple"), "d2": types.SimpleNamespace(manufacturer="Ubiquiti Networks")})
-    trackers = ["device_tracker.phone", "device_tracker.ap", "device_tracker.other", "device_tracker.unknown"]
-    assert sextant._unifi_trackers((None, trackers)) == {"device_tracker.phone": False, "device_tracker.ap": True}
+    states = [(e, "home", {"source_type": "router"}) for e in ("device_tracker.phone", "device_tracker.ap", "device_tracker.other", "device_tracker.unknown")]
+    states.append(("device_tracker.phone", "home", {"source_type": "gps"}))
+    assert sextant._unifi_trackers((None, states)) == {"device_tracker.phone": False, "device_tracker.ap": True}
 
 
 def test_a_companion_phone_s_notifier_and_network_sensors(monkeypatch):
@@ -490,3 +491,71 @@ def test_only_an_outside_door_s_own_change_is_a_push(monkeypatch):
     [push] = sink.calls
     assert push[0] == "push" and push[2:4] == ("exit_door", ("binary_sensor.front", "on"))
     assert "binary_sensor.front" in sextant._exit_door_opened
+
+
+# With the recorder off, an error reaches the handler it always reached.
+
+def test_no_entity_registry_still_raises_out_of_the_location_request(monkeypatch):
+    def gone(_hass):
+        raise KeyError("entity_registry")
+    monkeypatch.setattr(sextant.er, "async_get", gone)
+    monkeypatch.setattr(sextant.persons_mod, "gps_sources", lambda layout, person: ["device_tracker.phone"])
+    with pytest.raises(KeyError, match="entity_registry"):
+        sextant._ask_phones_for_location(_no_hass(), {}, "person.a")
+
+
+def test_a_layout_error_after_the_charge_history_is_still_a_history_failure(monkeypatch, caplog):
+    async def executor(f):
+        return f()
+    recorder = types.SimpleNamespace(
+        get_instance=lambda h: types.SimpleNamespace(async_add_executor_job=executor),
+        history=types.SimpleNamespace(state_changes_during_period=lambda *a, **k: {}))
+    monkeypatch.setitem(sys.modules, "homeassistant.components.recorder", recorder)
+    monkeypatch.setattr(sextant.persons_mod, "last_charge_began", lambda states: 50.0)
+    monkeypatch.setattr(sextant, "_charging_asked", set())
+    monkeypatch.setattr(sextant, "_last_charging", {})
+
+    def broken(_hass):
+        raise RuntimeError("no layout")
+    monkeypatch.setattr(sextant, "get_layout", broken)
+    hass = types.SimpleNamespace(config=types.SimpleNamespace(components={"recorder"}), async_create_task=run)
+    with caplog.at_level("DEBUG"):
+        sextant._ask_last_charge(hass, "watch", "sensor.w", 1e9)
+    assert "Charge history for sensor.w not read: no layout" in caplog.text
+    assert sextant._charging_asked == set() and sextant._last_charging == {}
+
+
+def test_a_trackers_unreadable_mac_does_not_stop_the_wifi_view(monkeypatch):
+    class Unreadable:
+        def __str__(self):
+            raise RuntimeError("no text")
+    _registries(monkeypatch, {"device_tracker.odd": _entry("device_tracker.odd", "unifi", "d1")}, {"d1": types.SimpleNamespace(manufacturer="Apple")})
+    monkeypatch.setitem(sextant._wifi_store, "clients", {})
+    st = _state("device_tracker.odd", "home")
+    st.attributes = {"source_type": "router", "mac": Unreadable()}
+    assert sextant._wifi_cycle(_hass(st), {}, {})["candidates"] == {}
+
+
+def _unifi_hass(*raws):
+    clients = {i: types.SimpleNamespace(raw=raw) for i, raw in enumerate(raws)}
+    entry = types.SimpleNamespace(runtime_data=types.SimpleNamespace(api=types.SimpleNamespace(clients=clients)))
+    return types.SimpleNamespace(config_entries=types.SimpleNamespace(async_entries=lambda domain: [entry]))
+
+
+def test_the_unifi_answer_holds_only_the_asked_clients_and_the_fields_the_engine_reads(monkeypatch):
+    phone = {"ap_mac": "aa:bb:cc:00:01:01", "signal": -61, "last_seen": 1000.0, "radio": "na", "channel": 36, "idletime": 3, "uptime": 60}
+    hass = _unifi_hass({"mac": "AA-BB-CC-00-04-91", "hostname": "made-up-phone", "ip": "192.0.2.1", "tx_bytes": 5, **phone},
+                       {"mac": "aa:bb:cc:00:05:b4", "hostname": "made-up-visitor", **phone},
+                       {"mac": "aa:bb:cc:00:06:c1", "is_wired": True, **phone},
+                       {"mac": "aa:bb:cc:00:02:78", "signal": -48})
+    monkeypatch.setattr(sextant, "_wifi_now", {
+        "assigned": {"person.a": [{"entity": "device_tracker.phone"}]},
+        "candidates": {"device_tracker.phone": {"mac": "aa:bb:cc:00:04:91"}, "device_tracker.visitor": {"mac": "aa:bb:cc:00:05:b4"}}})
+    sink = Sink()
+    world.record(sink)
+    assert sextant._unifi_clients(hass) == {"aa:bb:cc:00:04:91": phone}   # the ones matched to people
+    asked = {"aa:bb:cc:00:04:91", "aa:bb:cc:00:02:78", "aa:bb:cc:00:06:c1"}
+    assert sextant._unifi_clients(hass, asked) == {"aa:bb:cc:00:04:91": phone, "aa:bb:cc:00:02:78": {"signal": -48}}
+    assert [c[3] for c in sink.calls] == [(("aa:bb:cc:00:04:91",),), (tuple(sorted(asked)),)]
+    assert "made-up" not in repr(sink.calls)
+    assert sextant._unifi_clients(types.SimpleNamespace(config_entries=types.SimpleNamespace(async_entries=lambda domain: []))) is None
