@@ -8,6 +8,7 @@ import logging
 from collections.abc import Callable
 from importlib import import_module
 
+from . import world
 from .activity import FAST_WEIGHT
 from .const import DOMAIN
 from .storage import get_layout
@@ -22,6 +23,14 @@ AFTER_CYCLE = "sextant_after_cycle"
 def _core():
     """The integration module (sextant/__init__), imported lazily: it imports us."""
     return import_module(__package__)
+
+
+@world.reads("entries.addon", default=False)
+def addon_owns(hass, domain: str) -> bool:
+    """Whether an add-on has taken over its sensors: it has a config entry, disabled or not, that is not being removed."""
+    entries = getattr(getattr(hass, "config_entries", None), "async_entries", None)
+    gone = hass.data.get(DOMAIN, {}).get("addons_gone", ())
+    return entries is not None and any(entry.entry_id not in gone for entry in entries(domain))
 
 
 class SextantApi:
@@ -54,6 +63,24 @@ class SextantApi:
             callbacks.pop(key, None)
 
         return remove
+
+    async def release_entities(self, entity_ids) -> None:
+        """Unload these of the core's sensors, so an add-on can take them over. Their registry entries stay."""
+        sensors = self._hass.data.get("sextant_sensors") or {}
+        for entity_id in entity_ids:
+            entity = sensors.pop(entity_id, None)
+            # One disabled in the registry was never added to Home Assistant: there is nothing to unload.
+            if getattr(entity, "hass", None) is not None:
+                await entity.async_remove()
+
+    def addon_gone(self, domain: str) -> None:
+        """An add-on's entry is being removed: set the core up again, with the sensors the add-on had."""
+        entries = self._hass.config_entries
+        # The entries, not the domain: the add-on added again later has a new one, and owns its sensors.
+        gone = self._hass.data.setdefault(DOMAIN, {}).setdefault("addons_gone", set())
+        gone.update(entry.entry_id for entry in entries.async_entries(domain))
+        for entry in entries.async_entries(DOMAIN):
+            entries.async_schedule_reload(entry.entry_id)
 
 
 def get(hass) -> SextantApi | None:

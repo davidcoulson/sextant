@@ -98,7 +98,7 @@ from .storage import (
     save_layout,
 )
 from .const import BERMUDA_FEATURES, BERMUDA_URL, MIN_BERMUDA_FORK
-from .const import ACCURACY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
+from .const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
 from . import history as history_mod
 from . import habits as habits_mod
 from . import bermuda_source
@@ -7854,8 +7854,10 @@ def _maintain_rooms(hass):
 def _update_room_sensors(hass):
     """Who is in each room (rooms.py), and how many people are home, after the
     things and the people have been placed this cycle."""
+    toybox = api_mod.addon_owns(hass, ADDON_TOYBOX)   # then the holiday and the cat board are its to publish
     # First, so a failure below cannot hold the cards' holiday pictures back.
-    update_sextant_sensor_state(hass, HOLIDAY_ENTITY_ID, holiday(datetime.fromtimestamp(time.time(), _local_tz)))
+    if not toybox:
+        update_sextant_sensor_state(hass, HOLIDAY_ENTITY_ID, holiday(datetime.fromtimestamp(time.time(), _local_tz)))
     layout = get_layout(hass)
     layout = layout if isinstance(layout, dict) else {}
     from . import binary_sensor as rooms_platform  # noqa: PLC0415 - the platform imports this module
@@ -7936,7 +7938,8 @@ def _update_room_sensors(hass):
                **{k: p[k] for k in ("things", "classes") if p.get(k)}} for p in habits_mod.running_pauses(layout, time.time())]
     update_sextant_sensor_state(hass, HABIT_PAUSES_ENTITY_ID, len(pauses),
                                 {"pauses": pauses, "until": pauses[-1]["until"] if pauses else None})
-    update_sextant_sensor_state(hass, CAT_ACTIVITY_ENTITY_ID, *_cat_board(hass, layout, now))
+    if not toybox:
+        update_sextant_sensor_state(hass, CAT_ACTIVITY_ENTITY_ID, *_cat_board(hass, layout, now))
 
 
 def holiday(day):

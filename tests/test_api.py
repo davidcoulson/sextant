@@ -1,12 +1,14 @@
 """hass.data["sextant"]["api"], what an add-on integration gets of Sextant (api.py)."""
 import asyncio
 import json
+import types
 
 import pytest
 
 import sextant
 import cycle_house as house
 from sextant import api, cycle_recorder
+from sextant.const import ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID
 from conftest import make_hass
 from test_cycle_recorder import _always_off  # noqa: F401 - the fixture is used by being here
 from test_setup import _Entry, _full_hass
@@ -151,3 +153,86 @@ def test_a_pass_calls_them_after_its_push_and_a_quiet_pass_does_not(tmp_path, mo
         await cycle_recorder.async_close(hass)
 
     asyncio.run(scenario())
+
+
+class _Entries:
+    """hass.config_entries with one core entry and the add-on's."""
+
+    def __init__(self, *addon):
+        self.by_domain = {"sextant": [types.SimpleNamespace(entry_id="core")], ADDON_TOYBOX: list(addon)}
+        self.reloads = []
+
+    def async_entries(self, domain):
+        return list(self.by_domain.get(domain, ()))
+
+    def async_schedule_reload(self, entry_id):
+        self.reloads.append(entry_id)
+
+
+def _toybox(entry_id="toybox"):
+    return types.SimpleNamespace(entry_id=entry_id)
+
+
+@pytest.mark.parametrize("addon", [False, True])
+def test_a_cycle_publishes_the_two_sensors_only_without_a_toybox_entry(tmp_path, monkeypatch, addon):
+    async def scenario():
+        hass, _bermuda, asked = await house.open_house(tmp_path, monkeypatch)
+        await house.start(hass)   # no add-on yet, so the core has made both
+        sensors = hass.data["sextant_sensors"]
+        assert {CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID} <= set(sensors)
+        hass.config_entries = _Entries(*([_toybox()] if addon else []))
+        monkeypatch.setattr(sextant, "holiday", lambda day: "christmas")
+        boards = []
+        monkeypatch.setattr(sextant, "_cat_board", lambda *a: boards.append(a) or ("Leela", {"day": [], "week": []}))
+        before = [sensors[e]._state for e in (HOLIDAY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID)]
+        asked.reads.clear()
+        assert not await sextant._cycle_once(hass)
+        after = [sensors[e]._state for e in (HOLIDAY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID)]
+        assert after == (before if addon else ["christmas", "Leela"])
+        assert len(boards) == (0 if addon else 1)
+        # Through the door, once a cycle.
+        assert [args for _i, name, args in asked.reads if name == "entries.addon"] == [(ADDON_TOYBOX,)]
+        await cycle_recorder.async_close(hass)
+
+    asyncio.run(scenario())
+
+
+def test_release_entities_unloads_the_two_sensors(tmp_path):
+    hass = _with_layout(tmp_path, {})
+    removed = []
+
+    def sensor(name, added=True):
+        async def async_remove():
+            assert name not in hass.data["sextant_sensors"]   # a cycle meanwhile no longer finds it
+            removed.append(name)
+
+        return types.SimpleNamespace(hass=hass if added else None, async_remove=async_remove)
+
+    ids = [CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID]
+    hass.data["sextant_sensors"] = {e: sensor(e) for e in (*ids, "sensor.other")}
+    asyncio.run(api.get(hass).release_entities([*ids, "sensor.unknown"]))
+    assert removed == ids and set(hass.data["sextant_sensors"]) == {"sensor.other"}
+    asyncio.run(api.get(hass).release_entities(ids))   # again: nothing left to do
+    assert removed == ids
+
+    # Disabled by the user, it was never added to Home Assistant, whose async_remove would raise.
+    hass.data["sextant_sensors"][HOLIDAY_ENTITY_ID] = sensor(HOLIDAY_ENTITY_ID, added=False)
+    asyncio.run(api.get(hass).release_entities(ids))
+    assert removed == ids and set(hass.data["sextant_sensors"]) == {"sensor.other"}
+
+    del hass.data["sextant_sensors"]   # the platform is not set up
+    asyncio.run(api.get(hass).release_entities(ids))
+
+
+def test_addon_gone_gives_the_sensors_back_at_the_next_setup(tmp_path):
+    hass = _with_layout(tmp_path, {})
+    hass.config_entries = entries = _Entries(_toybox())
+    assert api.addon_owns(hass, ADDON_TOYBOX) is True
+    api.get(hass).addon_gone(ADDON_TOYBOX)   # its entry is still listed while it is being removed
+    assert api.addon_owns(hass, ADDON_TOYBOX) is False
+    assert entries.reloads == ["core"]
+
+    entries.by_domain[ADDON_TOYBOX] = []
+    assert api.addon_owns(hass, ADDON_TOYBOX) is False
+    entries.by_domain[ADDON_TOYBOX] = [_toybox("added again")]   # with no restart between
+    assert api.addon_owns(hass, ADDON_TOYBOX) is True
