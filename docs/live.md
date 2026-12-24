@@ -90,8 +90,9 @@ a scan response, so at least one proxy must scan actively), any tag with
 the standard Battery Service (0x180F), and a tag whose iBeacon frame has a
 UUID starting `ca77a600`, major 10770 and the level in the top byte of its
 minor (the low byte is then its motion slot: 1 still, 2 shake, 3 fall, as on
-the collars; 0 says nothing; the frame's last byte is its motion peak, 8 mg a
-step, which only the election log keeps). The sensor appears the first time a
+the collars; 0 says nothing; the frame's last byte is its motion peak, which only
+the election log keeps: 32 mg a step when the UUID's last byte, the tag's
+layout version, is 2 or more, and 8 mg a step before that). The sensor appears the first time a
 level is read and keeps its last value while the tag is out of range. A
 Battery sensor set on the thing wins while it has a number to give; when it
 goes unavailable, Sextant's own is used.
