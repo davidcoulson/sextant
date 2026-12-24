@@ -4663,11 +4663,13 @@ def _robot_timeout(layout):
     return max(_position_timeout(layout), 3 * ROBOT_TICK_SECS, _tuning(layout, "robot_poll_secs") + 2 * ROBOT_TICK_SECS)
 
 
-async def prune_stale_positions(hass):
+async def prune_stale_positions(hass, left=()):
     """Drop things not detected by any receiver for the timeout period.
 
     Without this, a person who left home stayed on the map at their last
     position forever, and the zone/floor sensors kept the stale values.
+    ``left`` names things known to have left already (a robot that has
+    another of its maps selected): they are dropped without the wait.
     """
     global apitricords
     layout = get_layout(hass)
@@ -4686,6 +4688,7 @@ async def prune_stale_positions(hass):
         ent for ent in restored
         if now - ((_last_seen.get(ent) or {}).get("updated") or 0) > timeout
     }
+    stale_ents |= set(left)
     if not stale_ents:
         return
     if live & stale_ents:
@@ -4706,7 +4709,8 @@ async def prune_stale_positions(hass):
         _forget_thing_state(ent, keep_sighting=True)
         if shut is not None:
             _shut_in[ent] = shut
-        _LOGGER.info("Thing %s not seen for %ss; clearing its position", ent, timeout)
+        _LOGGER.info("Thing %s %s; clearing its position", ent,
+                     "is known to be elsewhere" if ent in left else f"not seen for {timeout}s")
         gone = _presence_attrs((_last_seen.get(ent) or {}).get("updated"), now, layout if isinstance(layout, dict) else {})
         _presence_published[ent] = gone["presence"]
         loc_state, loc_attrs = _location_state("unknown", "unknown", "unknown", "unknown")
@@ -5612,6 +5616,24 @@ def robot_things(layout):
     return [t for t, _v in robot_vacuums(layout)]
 
 
+def _robot_other_map(hass, vac, cfg):
+    """The map a Roborock has selected when it is not the one it was lined up
+    on (robots.other_map), else None. Read from the Roborock integration's
+    "selected map" select on the vacuum's device; a robot without one is
+    placed as before."""
+    try:
+        reg = er.async_get(hass)
+        device_id = getattr(reg.async_get(vac), "device_id", None)
+        for e in er.async_entries_for_device(reg, device_id) if device_id else ():
+            if (e.platform == "roborock" and e.entity_id.startswith("select.")
+                    and str(e.unique_id or "").startswith("selected_map_")):
+                st = hass.states.get(e.entity_id)
+                return robots_mod.other_map(cfg, st.state, st.attributes.get("options")) if st is not None else None
+    except Exception as e:  # noqa: BLE001 - not knowing the map must never stop the placing
+        _LOGGER.debug("Robot %s: selected map not read: %s", vac, e)
+    return None
+
+
 async def _robot_cycle(hass, layout):
     """Place every lined-up robot: at its dock while docked, else where it last
     said it was, asking again every robot_poll_secs (in the background, so a
@@ -5629,6 +5651,16 @@ async def _robot_cycle(hass, layout):
         st = hass.states.get(vac)
         state = st.state if st is not None else None
         rs = _robot_state.setdefault(vac, _new_robot_state())
+        rs["other_map"] = _robot_other_map(hass, vac, cfg)
+        if rs["other_map"]:
+            # Its millimetres, and its dock, are another floor's now: nothing
+            # is placed, what was read before is not shown again on return, and
+            # the row it had goes now instead of at the position timeout.
+            rs.update(map=None, at=None)
+            thing = robot_thing(vac)
+            if any(r.get("ent") == thing for r in apitricords):
+                await prune_stale_positions(hass, left={thing})
+            continue
         if state == "docked" and cfg.get("dock_map"):
             await _publish_robot(hass, layout, vac, cfg, cfg["dock_map"], now, state)
             continue
@@ -6046,6 +6078,8 @@ async def _robot_poll(hass, vac):
         )
         pos = (resp or {}).get(vac) if isinstance(resp, dict) else None
         if isinstance(pos, dict) and isinstance(pos.get("x"), (int, float)) and isinstance(pos.get("y"), (int, float)):
+            if _robot_other_map(hass, vac, _robots(get_layout(hass)).get(vac) or {}):
+                return  # the map changed while this read was out: its millimetres and trail may be the other map's
             rs["map"], rs["at"], rs["fails"] = (float(pos["x"]), float(pos["y"])), time.time(), 0
             rs["reads_ok"] = rs.get("reads_ok", 0) + 1
             # The same map carries the path drawn since the task began: draw it

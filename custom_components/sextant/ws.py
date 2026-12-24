@@ -2248,6 +2248,8 @@ def _robot_public(hass, vac, cfg):
         "fit": cfg.get("fit"),
         "dock_marked": bool(cfg.get("dock_plan")),
         "map_name": cfg.get("map_name"),
+        # A Roborock with another of its maps selected is not placed (robots.other_map).
+        "other_map": rs.get("other_map"),
         "map_id": cfg.get("map_id"),
         "rooms": [{"id": r.get("id"), "name": r.get("name")} for r in (cfg.get("map_rooms") or [])],
         "room_overrides": cfg.get("room_overrides") or {},
@@ -2367,6 +2369,7 @@ async def _robot_align(hass, vac, floor_name, dock_plan=None, map_entity=None, r
             "fit": result,
             "dock_map": dock_map,
             "map_name": data.get("map_name"),
+            "map_flag": data.get("map_flag"),  # names a map that has no name (robots.other_map)
             "unmatched": {
                 "robot": [r.get("name") or f"segment {r.get('segment_id')}" for r in data["rooms"] if r.get("name") not in matched],
                 "plan": [n for n, _a, _c in robots_mod.plan_rooms(floor) if n not in plan_matched],

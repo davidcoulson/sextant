@@ -176,3 +176,22 @@ def fit(matches, px_per_m, dock=None):
         "dropped": dropped,
         "scale_ratio": round(plan_spread / map_spread, 3) if map_spread > 0 else None,
     }
+
+
+def other_map(cfg, selected, options):
+    """The map a robot has selected, when it is known not to be the one this
+    fit was made on; else None.
+
+    A Roborock keeps a map per floor and reports millimetres in whichever is
+    selected, so a position read while another map is selected would be put
+    through this floor's fit. ``selected`` and ``options`` are the state and
+    the options of the Roborock integration's "selected map" select, which
+    shows a map by its name, or as "Map <number>" when it has none. Not
+    knowing is not "another": unless both the selected map and the lined-up
+    one are among the robot's maps (the select is unavailable, or the
+    lined-up map was renamed), the robot is placed as before."""
+    lined_up = cfg.get("map_name") or (f"Map {cfg['map_flag']}" if cfg.get("map_flag") is not None else None)
+    options = options or ()
+    if selected in ("unknown", "unavailable") or lined_up not in options or selected not in options:
+        return None
+    return selected if selected != lined_up else None
