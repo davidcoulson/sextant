@@ -10,6 +10,7 @@
  */
 import { activityOf } from "./sextant-occupancy-data.js";
 import { PRONOUNS } from "./sextant-pronouns.js";
+import { pictureFrom } from "./sextant-addons.js";
 
 // Confidence bands, as on the Occupancy page.
 export function confLevel(conf) {
@@ -123,8 +124,9 @@ export function whereRows(states, entries, now) {
       // The entry's resting_picture while the collar says still, its moving_picture while fast (or plain moving from a
       // collar that cannot tell fast), else the person's photo: a pet walking about keeps her own face (David, 2026-12-01).
       // Its holiday pictures (new_year_picture, christmas_picture) beat them all; away, its away_picture beats all
-      // but the New Year one.
-      picture: holidayPicture(states?.[HOLIDAY]?.state, away ? null : heardSpot(st), e.new_year_picture, e.christmas_picture, away && isAway(st) ? e.away_picture : null)
+      // but the New Year one. An add-on's picture resolver is asked before any of these.
+      picture: pictureFrom(e, { states, st, away: away && isAway(st), spot: (away ? null : heardSpot(st)) ?? null })
+        || holidayPicture(states?.[HOLIDAY]?.state, away ? null : heardSpot(st), e.new_year_picture, e.christmas_picture, away && isAway(st) ? e.away_picture : null)
         || (activity &&(activity.key === "still" ? e.resting_picture : activity.key === "shake" ? null : e.moving_picture))
         || person?.attributes?.entity_picture || null,
       where, room: away || !st || st.state === "unavailable" ? null : outside ? "Outside" : room, spot: away || !st || st.state === "unavailable" ? null : (a.spot || null),

@@ -1,7 +1,8 @@
 // The "where is everyone" card's model, on the shapes Sextant's sensors really have.
-import { test } from "node:test";
+import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { confLevel, fmtStay, whereRows, groupRooms, roomMode, stripChips, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, spotIn, joinNames, companyBadges, dropState, fmtDistance, balancedCols, floorColor } from "../../custom_components/sextant/frontend/sextant-where.js";
+import { addons, pictureEntities } from "../../custom_components/sextant/frontend/sextant-addons.js";
 import { entityOptions } from "../../custom_components/sextant/frontend/sextant-ha-editors.js";
 
 const NOW = 1795775000;
@@ -498,4 +499,46 @@ test("daySpans: a dash indoors across two floors between trips out is still one 
   const spans = daySpans(loc, floor, m(40), m(0));
   assert.deepEqual(spans.map((s) => s.kind), ["in", "out", "in"]);
   assert.equal(dayTrips(spans, m(0)).out.n, 1);
+});
+
+// Picture resolvers: what an add-on registers to answer a row's picture.
+afterEach(() => { delete globalThis.sextantAddons; });
+const addonCfg = [{ entity: "sensor.socks_sextant_pet_location", person: "person.socks" }];
+const addonStates = (state, attributes) => ({ "person.socks": loc("home", { entity_picture: "/person.jpg" }), "sensor.socks_sextant_pet_location": loc(state, attributes) });
+const atHome = addonStates("Couch", { kind: "spot", room: "Great Room", spot: "Couch" });
+const resolve = (...pictures) => { globalThis.sextantAddons = { interface: 1, pictures }; };
+const pictureOf = (states) => whereRows(states, addonCfg, NOW)[0].picture;
+
+test("a picture resolver is asked before the built-in pictures", () => {
+  const seen = [];
+  resolve({ id: "t", picture: (e, c) => { seen.push([e.entity, c.away, c.spot, c.st.state]); return c.away ? "/away.jpg" : null; } });
+  assert.equal(pictureOf(addonStates("away", { presence: "away" })), "/away.jpg");
+  assert.equal(pictureOf(atHome), "/person.jpg", "a resolver that answers null leaves today's choice");
+  assert.deepEqual(seen, [["sensor.socks_sextant_pet_location", true, null, "away"], ["sensor.socks_sextant_pet_location", false, "Couch", "Couch"]]);
+});
+
+test("a resolver that throws does not cost the row its picture", () => {
+  resolve({ id: "bad", picture: () => { throw new Error("x"); } }, { id: "none" }, { id: "number", picture: () => 7 });
+  assert.equal(pictureOf(atHome), "/person.jpg");
+  addons().pictures.push({ id: "good", picture: () => "/good.jpg" });
+  assert.equal(pictureOf(atHome), "/good.jpg", "the ones after a bad one are still asked");
+});
+
+test("resolvers name the extra entities Strimmer must send", () => {
+  resolve({ id: "bad", entities: () => { throw new Error("x"); } }, { id: "none" }, { id: "text", entities: () => "sensor.x" },
+    { id: "t", entities: () => ["sensor.sextant_holiday"] });
+  assert.deepEqual(pictureEntities({ entity: "sensor.x" }), ["sensor.sextant_holiday"]);
+});
+
+test("a resolver registered after the first call is used on the next one", () => {
+  assert.equal(pictureOf(atHome), "/person.jpg");
+  addons().pictures.push({ id: "late", picture: () => "/late.jpg" });
+  assert.equal(pictureOf(atHome), "/late.jpg");
+});
+
+test("an add-on's global made first is not replaced", () => {
+  const made = { interface: 1, pictures: [{ id: "first", picture: () => "/first.jpg" }] };
+  globalThis.sextantAddons = made;
+  assert.equal(pictureOf(atHome), "/first.jpg");
+  assert.equal(addons(), made);
 });
