@@ -15,6 +15,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 
+from . import world
 from .persons import device_model, owners, pet_persons
 from .storage import get_layout
 
@@ -76,7 +77,7 @@ class SextantPersonTracker(TrackerEntity):
 
     def _zone_states(self):
         hass = getattr(self, "hass", None)
-        return hass.states.async_all("zone") if hass is not None else []
+        return world.zones(hass) if hass is not None else []
 
     @callback
     def set_fix(self, fix):
@@ -101,7 +102,7 @@ def ensure_person_trackers(hass, people, pets=()):
         slug = person.split(".", 1)[1]
         if slug in cache:
             continue
-        state = hass.states.get(person)
+        state = world.state(hass, person)
         name = (state.attributes.get("friendly_name") if state else None) or slug
         cache[slug] = SextantPersonTracker(name, slug, person in pets)
         new.append(cache[slug])
@@ -125,6 +126,7 @@ def prune_person_trackers(hass, people):
             ent_reg.async_remove(entry.entity_id)
 
 
+@world.tick("platform.device_tracker")
 async def async_setup_entry(hass, config_entry, async_add_entities):
     hass.data.setdefault("sextant_trackers", {})
     hass.data["sextant_tracker_add"] = async_add_entities

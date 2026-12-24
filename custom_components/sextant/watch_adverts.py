@@ -24,7 +24,7 @@ held for a few days, keeping the parsers and worn_now."""
 import logging
 import time
 
-from . import person_log as person_log_mod
+from . import person_log as person_log_mod, world
 
 _LOGGER = logging.getLogger(__name__)
 LOG_DIRNAME = "sextant_watch_log"
@@ -166,6 +166,7 @@ def _from_scanners(bluetooth, hass, addr: str):
     return best
 
 
+@world.reads("adverts.worn_now")
 def worn_now(hass, ent: str, max_age: float):
     """Whether the watch ``device_tracker.<ent>`` is worn and unlocked; None when unknown."""
     data = _latest(hass, ent, max_age)
@@ -175,6 +176,13 @@ def worn_now(hass, ent: str, max_age: float):
 def in_use_now(hass, ent: str, max_age: float, irk=None):
     """Whether the iPhone, iPad or Mac ``device_tracker.<ent>`` is in use; None when unknown.
     ``irk`` (the thing's id) finds the tracker of a thing not named after it."""
+    return _in_use_now((hass, irk), ent, max_age)
+
+
+# The id stands beside hass, not in the key: a recording never holds one.
+@world.reads("adverts.in_use_now")
+def _in_use_now(asked, ent: str, max_age: float):
+    hass, irk = asked
     data = _latest(hass, ent, max_age, irk)
     return None if data is None else in_use(data)
 

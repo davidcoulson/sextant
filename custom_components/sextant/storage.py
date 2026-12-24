@@ -9,9 +9,10 @@ Being under ``www/`` also made them readable unauthenticated via ``/local/``.
 Both now live in Home Assistant's ``Store`` (``config/.storage/``):
 ``Store.async_save`` writes atomically (temp file + ``os.replace`` — the live
 file is never truncated), and ``.storage`` is not web-served. This module is
-the single owner of that data and imports nothing from the rest of the package
-(so both ``__init__`` and ``calibration`` can import it without a cycle).
+the single owner of that data and imports only ``world`` and ``const`` from the
+package (so both ``__init__`` and ``calibration`` can import it without a cycle).
 """
+from . import world
 from .const import DOMAIN
 import asyncio
 import sys
@@ -240,9 +241,14 @@ async def load_layout(hass):
         return await _load_layout_locked(hass)
 
 
+@world.reads("store.layout")
+async def _read_layout(hass):
+    return await _layout_store(hass).async_load()
+
+
 async def _load_layout_locked(hass):
     try:
-        data = await _layout_store(hass).async_load()
+        data = await _read_layout(hass)
     except Exception as e:
         _LOGGER.error("Could not load layout from storage; starting empty: %s", e)
         data = None
@@ -403,12 +409,17 @@ def _truth_store(hass) -> Store:
     return store
 
 
+@world.reads("store.truth")
+async def _read_truth(hass):
+    return await _truth_store(hass).async_load()
+
+
 async def load_truth(hass, strict=False) -> dict:
     """``{"marks": [...], "next_id": int}``; empty when none. Marks carry their samples,
     so they stay re-evaluable after a restart (see truth.py). ``strict`` raises
     when the file cannot be read instead of answering empty."""
     try:
-        data = await _truth_store(hass).async_load()
+        data = await _read_truth(hass)
     except Exception as e:
         if strict:
             raise
@@ -436,10 +447,15 @@ def _fp_gain_store(hass) -> Store:
     return store
 
 
+@world.reads("store.fp_gains")
+async def _read_fp_gains(hass):
+    return await _fp_gain_store(hass).async_load()
+
+
 async def load_fp_gains(hass) -> dict:
     """``{"learned_gain": float, "thing_gain": {entity: float}, "range_scale": {entity: float}}``; empty when none."""
     try:
-        data = await _fp_gain_store(hass).async_load()
+        data = await _read_fp_gains(hass)
     except Exception as e:
         _LOGGER.warning("Could not load fingerprint gains: %s", e)
         return {}
@@ -459,6 +475,7 @@ def _fp_ref_store(hass) -> Store:
     return store
 
 
+@world.reads("store.fp_refs")
 async def load_fp_refs(hass):
     """The saved fingerprint reference samples (fingerprint.build_snapshot): ``{}`` when
     there are none, None when the file could not be read (so nothing may overwrite it)."""
@@ -486,6 +503,7 @@ def _wifi_heat_store(hass) -> Store:
     return store
 
 
+@world.reads("store.wifi_heat")
 async def load_wifi_heat(hass):
     """The stored signal map as written, or None when there is none or it
     cannot be read (heat.clean makes it safe to use)."""
@@ -508,6 +526,7 @@ def _habits_store(hass) -> Store:
     return store
 
 
+@world.reads("store.habits")
 async def load_habits(hass):
     """The stored habits table, or None (habits.clean makes it safe)."""
     try:
@@ -531,10 +550,15 @@ def _runtime_store(hass) -> Store:
     return store
 
 
+@world.reads("store.runtime")
+async def _read_runtime(hass):
+    return await _runtime_store(hass).async_load()
+
+
 async def load_runtime(hass) -> dict:
     """The last snapshot, or empty. A restart that cannot read it just starts cold."""
     try:
-        data = await _runtime_store(hass).async_load()
+        data = await _read_runtime(hass)
     except Exception as e:
         _LOGGER.warning("Could not load the saved runtime state: %s", e)
         return {}

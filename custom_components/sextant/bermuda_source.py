@@ -36,6 +36,8 @@ from __future__ import annotations
 import logging
 import time
 
+from . import world
+
 _LOGGER = logging.getLogger(__name__)
 
 # The positioning loop calls in once per tracked device per cycle, and building
@@ -87,6 +89,7 @@ def _cache_for(hass) -> dict | None:
     return cache
 
 
+@world.reads("bermuda.hold")
 def hold(hass, on: bool) -> None:
     """While on, what was built since the hold began (or within a TTL before) serves every caller whatever its age.
 
@@ -149,6 +152,7 @@ def _features(api) -> frozenset:
         return frozenset()
 
 
+@world.reads("bermuda.async_api_available")
 def async_api_available(hass) -> bool:
     """Whether the direct Bermuda API can be used right now."""
     api = _bermuda_api()
@@ -174,6 +178,7 @@ def async_subscribe(hass, callback_) -> object | None:
     return coordinator.async_add_listener(callback_)
 
 
+@world.reads("bermuda.async_get_snapshot_distance_pairs")
 def async_get_snapshot_distance_pairs(hass) -> list[str] | None:
     """
     Synthetic ``sensor.<device>_distance_to_<scanner>`` id strings for every
@@ -207,6 +212,7 @@ def async_get_snapshot_distance_pairs(hass) -> list[str] | None:
     return ids
 
 
+@world.reads("bermuda.async_get_tracked_device_prefixes")
 def async_get_tracked_device_prefixes(hass) -> set[str] | None:
     """
     Current slugs of the devices Bermuda is configured to TRACK.
@@ -259,6 +265,7 @@ def async_get_tracked_device_prefixes(hass) -> set[str] | None:
     return prefixes
 
 
+@world.reads("bermuda.async_get_scanner_ages")
 def async_get_scanner_ages(hass) -> dict[str, float] | None:
     """
     Seconds since each scanner last relayed ANY advert, keyed by scanner slug.
@@ -443,6 +450,7 @@ def _index_snapshot(snapshot):
     return devices
 
 
+@world.reads("bermuda.async_get_readings")
 def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dict] | None:
     """
     Current distances keyed by ``(device_prefix, scanner_slug)``.
@@ -509,6 +517,7 @@ def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dic
 # --- scanner-to-scanner ranging (fingerprint references) ----------------------
 
 
+@world.reads("bermuda.async_get_scanner_ranging")
 def async_get_scanner_ranging(hass, max_age=None) -> dict | None:
     """
     How every scanner hears every other scanner's own advert (see fingerprint.py).
@@ -548,6 +557,7 @@ def async_get_device_candidates(hass, max_age=None) -> list | None:
     return api.async_get_device_candidates(hass, **kwargs)
 
 
+@world.reads("bermuda.async_get_tracked_devices")
 def async_get_tracked_devices(hass) -> dict | None:
     api = _bermuda_api()
     if api is None or "tracked_devices" not in _features(api):
@@ -638,6 +648,7 @@ async def async_set_tracked_devices(hass, add=(), remove=()) -> list | None:
     return result
 
 
+@world.reads("bermuda.async_get_findmy_accessories")
 def async_get_findmy_accessories(hass) -> list | None:
     api = _mgmt_api()
     return None if api is None else api.async_get_findmy_accessories(hass)
@@ -721,6 +732,7 @@ def async_get_scanner_addresses_by_slug(hass) -> dict[str, str] | None:
 # --- receivers identified by scanner ADDRESS --------------------------------
 
 
+@world.reads("bermuda.async_get_scanner_directory")
 def async_get_scanner_directory(hass) -> dict[str, dict] | None:
     """
     ``{scanner address: {"slug", "name", "unique_id", "address_wifi_mac",
@@ -754,6 +766,7 @@ def async_get_scanner_directory(hass) -> dict[str, dict] | None:
     return out
 
 
+@world.reads("bermuda.async_get_readings_by_address")
 def async_get_readings_by_address(hass, include_history=False) -> dict[tuple[str, str], dict] | None:
     """
     Current distances keyed by ``(device_prefix, scanner_address)``.

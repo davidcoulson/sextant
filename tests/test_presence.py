@@ -257,7 +257,7 @@ def test_a_quiet_house_still_tells_people_they_left(monkeypatch):
     assert hass.data["sextant_sensors"][f"sensor.{ent}_sextant_location"]._attrs["presence"] == "away"
     assert called == ["people", "rooms"]
     import inspect
-    src = inspect.getsource(sextant.update_tracked_entities)
+    src = inspect.getsource(sextant._cycle_once)
     assert src.count("_update_people(hass)") == 2, "both too-few-readings branches publish people"
 
 

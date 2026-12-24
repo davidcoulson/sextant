@@ -251,6 +251,24 @@
       "name": "Reload the code",
       "description": "For development. Unloads Sextant, imports its Python files from disk again and sets it up, so a code change takes effect in seconds without restarting Home Assistant. Reload open Sextant pages afterwards. The /api/sextant HTTP endpoints, the config flow and manifest changes (version, requirements) still need a restart."
     },
+    "record_cycles": {
+      "name": "Record cycles",
+      "description": "Write down everything Sextant's positioning reads, for a set time, so a change can be tried on it later. Reloads Sextant's code from disk to start, so an installed update is loaded too. The files hold where people were: do not share them.",
+      "fields": {
+        "hours": {
+          "name": "Hours",
+          "description": "How long to record. It then stops by itself."
+        },
+        "max_mb": {
+          "name": "Size limit",
+          "description": "Stop early once one recording holds this many megabytes."
+        },
+        "stop": {
+          "name": "Stop",
+          "description": "End the recording now. The other fields are ignored."
+        }
+      }
+    },
     "release": {
       "name": "Release a thing",
       "description": "Let a thing go from a room or floor it is wrongly held in: a stationary room lock, or shut in behind a door whose opening Sextant never saw. The next update places it afresh. Its last sighting, history and settings stay. Each thing's device also has a Release button that does the same.",
@@ -310,6 +328,15 @@
     },
     "unknown_thing": {
       "message": "sextant.release: Sextant does not track a thing called {thing}"
+    },
+    "recordings_full": {
+      "message": "sextant.record_cycles: {folder} already holds {size} MB; delete old recordings first"
+    },
+    "already_recording": {
+      "message": "sextant.record_cycles: already recording, until {until}"
+    },
+    "recording_needs_reload": {
+      "message": "sextant.record_cycles: Sextant cannot reload now; try again in a minute, or restart Home Assistant"
     }
   }
 }

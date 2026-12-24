@@ -1,0 +1,543 @@
+"""The recording files: what the engine read through world.py, written down and read back.
+
+A recording is a folder with a header.json and one gzipped file of JSON lines an
+hour. Some of what the engine reads is an identity key: a phone's or a watch's
+Bermuda device id follows that person anywhere. So no line is written before the
+scrubber has put a stand-in name in the place of every id it knows, and the ids
+are learned from the very answers that carry them.
+
+This module imports nothing from the rest of the package, nor Home Assistant.
+"""
+from __future__ import annotations
+
+import functools
+import gzip
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets as random_keys
+import threading
+import zlib
+from collections import Counter, deque
+
+_LOGGER = logging.getLogger(__name__)
+
+_MB = 1024 * 1024
+_MAX_QUEUED = 256 * _MB   # characters waiting for the disk, before the recording gives up rather than eat the memory
+_SAME = '{"same":true}'
+# A dictionary that looks like one of the format's own marks is written as pairs, or it would be read back as the mark.
+_MARKS = {"__t", "__s", "__d", "same"}
+
+
+# --- the encoding ------------------------------------------------------------ #
+
+
+class NotPlain(TypeError):
+    """Its message names a type, never a value."""
+
+
+def encode(value, as_text=False):
+    """`value` as plain JSON, with tuples, sets and keys that are not text marked so decode gives them back.
+    Anything else is an error, or with `as_text` written as its text."""
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    if isinstance(value, dict):
+        if all(isinstance(k, str) for k in value) and not (len(value) == 1 and _MARKS & value.keys()):
+            return {k: encode(v, as_text) for k, v in value.items()}
+        return {"__d": [[encode(k, as_text), encode(v, as_text)] for k, v in value.items()]}
+    if isinstance(value, list):
+        return [encode(v, as_text) for v in value]
+    if isinstance(value, tuple):
+        return {"__t": [encode(v, as_text) for v in value]}
+    if isinstance(value, (set, frozenset)):
+        return {"__s": [encode(v, as_text) for v in sorted(value, key=repr)]}
+    if as_text:
+        # Bytes as hex: their own text (b'\xa0...') would hide an id from the scrubber.
+        return value.hex() if isinstance(value, (bytes, bytearray)) else str(value)
+    raise NotPlain(f"A recording cannot hold a {type(value).__name__}")
+
+
+def decode(value):
+    if isinstance(value, list):
+        return [decode(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    if len(value) == 1:
+        (mark, inner), = value.items()
+        if mark == "__t":
+            return tuple(decode(v) for v in inner)
+        if mark == "__s":
+            return {decode(v) for v in inner}
+        if mark == "__d":
+            return {decode(k): decode(v) for k, v in inner}
+    return {k: decode(v) for k, v in value.items()}
+
+
+def _encode_state(st):
+    """A recorded state: other integrations put dates and objects in the attributes, and those must not stop a recording."""
+    return {k: encode(v, as_text=k == "a") for k, v in st.items()} if isinstance(st, dict) else encode(st)
+
+
+def _encode_answer(name: str, value):
+    if name in ("state", "last_state"):
+        return _encode_state(value)
+    if name == "states":
+        return [_encode_state(st) for st in value]
+    return encode(value, as_text=name == "device_trackers")   # another integration's attributes too
+
+
+def _dumps(value) -> str:
+    return json.dumps(value, separators=(",", ":"))
+
+
+# --- the scrubber ------------------------------------------------------------ #
+
+_MIN_ID = 8   # shorter than this is a word, not an id
+_BETWEEN = r'[^0-9a-zA-Z"\\]{0,3}'   # what may stand between two characters of an id; never what ends or escapes a JSON string
+_NO_SEPARATORS = {n: None for n in range(0x20, 0x7F) if not chr(n).isalnum() and chr(n) not in '"\\'}
+# Bermuda's own prefix on an address. The id is what follows: an accessory without a name is called by it alone.
+_PREFIX = re.compile(r"^(?:findmy|tile)_")
+# The slug Bermuda gives a device without a name, which is its id.
+_PLACEHOLDER = re.compile(r"bermuda_((?:_?[0-9a-f]){12,})")
+
+
+def _bare(text: str) -> str:
+    return re.sub(r"[^0-9a-z]", "", text)
+
+
+def _canonical(secret) -> str:
+    """The id in lower case, without Bermuda's prefix and without what stands around it."""
+    low = str(secret).lower()
+    if len(_bare(_PREFIX.sub("", low))) >= _MIN_ID:
+        low = _PREFIX.sub("", low)
+    return re.sub(r"^[^0-9a-z]+|[^0-9a-z]+$", "", low)
+
+
+def _pattern(low: str) -> re.Pattern:
+    """`low` in any letter case, with up to three other characters between any two of its own. Characters of its
+    own that are no letter or digit (a base64 id's + or /) match as they are, as JSON escapes them, or as those."""
+    out, last = [], ""
+    for part in re.findall(r"[0-9a-z]|[^0-9a-z]+", low):
+        if _bare(part):
+            out.append(_BETWEEN + part if _bare(last) else part)
+        elif re.fullmatch(_BETWEEN, part) and part.isascii():
+            out.append(_BETWEEN)
+        else:
+            out.append(f"(?:{re.escape(part)}|{re.escape(json.dumps(part)[1:-1])}|{_BETWEEN})")
+        last = part
+    return re.compile("".join(out), re.IGNORECASE)
+
+
+def _probe(low: str) -> str:
+    """The longest piece of the id that reads the same in a line of JSON once the separators are squeezed out of both."""
+    return max((_bare(piece) for piece in re.split(r'["\\]|[^\x20-\x7e]', low)), key=len)
+
+
+def _placeholder_ids(text: str) -> set:
+    """The ids in Bermuda's placeholder names. Where the hex digits end is a guess (the name may go on with a suffix
+    of its own), so each place they may end is taken."""
+    low, out = text.lower(), set()
+    for found in _PLACEHOLDER.finditer(low):
+        groups = found[1].strip("_").split("_")
+        if low[found.end():found.end() + 1].isalnum():
+            groups.pop()   # the start of a word: the "be" of _bermuda_tracker
+        out |= {"_".join(groups[:n]) for n in range(1, len(groups) + 1) if len("".join(groups[:n])) >= 12}
+    return out
+
+
+class Scrubber:
+    """Puts one stand-in name in the place of each secret id, however the id is written.
+
+    The names are keyed with random bytes that are never written down, so a recording
+    cannot be searched for a known id, and two recordings cannot be matched by them.
+    It knows only the ids it is given: a FindMy accessory someone named after its serial number keeps that name.
+    """
+
+    def __init__(self, secrets=()):
+        self._key = random_keys.token_bytes(32)
+        self._lock = threading.Lock()
+        self._known: dict[str, tuple] = {}   # id -> (text to look for first, pattern, stand-in)
+        self._longest_first: list[tuple] = []
+        self.add(secrets)
+
+    def add(self, secrets) -> None:
+        with self._lock:
+            before = len(self._known)
+            for secret in secrets:
+                low = "" if secret is None else _canonical(secret)
+                if low in self._known or len(_bare(low)) < _MIN_ID:
+                    continue
+                self._known[low] = (_probe(low), _pattern(low), self.stand_in(secret))
+            if len(self._known) != before:
+                # Longest first: an id that holds a shorter one must go whole.
+                self._longest_first = [self._known[k] for k in sorted(self._known, key=lambda k: -len(_bare(k)))]
+
+    def stand_in(self, secret) -> str:
+        """The name of one id, whatever its length."""
+        text = _bare(_canonical(secret)) or str(secret)
+        return "h_" + hmac.new(self._key, text.encode(), hashlib.sha256).hexdigest()[:16]
+
+    def scrub(self, line: str) -> str:
+        """The line of JSON with every known id replaced, in keys and values alike."""
+        # A plain search per id, some 100 times faster than its pattern; most lines hold no id.
+        squeezed = line.lower().translate(_NO_SEPARATORS)
+        found = [(pattern, name) for probe, pattern, name in self._longest_first if probe in squeezed]
+
+        def sub(text: str) -> str:
+            for pattern, name in found:
+                text = pattern.sub(name, text)
+            return text
+
+        out = sub(line)
+        if out == line:
+            return line
+        try:
+            json.loads(out)
+            return out
+        except ValueError:
+            pass
+        # An id of digits alone can sit in a bare number, or one can start inside an escape such as \n:
+        # replacing there breaks the line, so do it value by value.
+        try:
+            value = json.loads(line)
+        except ValueError:
+            return out   # was no JSON to begin with
+
+        def walk(v):
+            if isinstance(v, str):
+                return sub(v)
+            if isinstance(v, dict):
+                return {sub(k): walk(w) for k, w in v.items()}
+            if isinstance(v, list):
+                return [walk(w) for w in v]
+            text = json.dumps(v)
+            return v if sub(text) == text else sub(text)
+
+        return _dumps(walk(value))
+
+
+# --- the recording ----------------------------------------------------------- #
+
+_MAC = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}", re.IGNORECASE)
+
+
+def _not_macs(addresses) -> list:
+    """Bermuda's address of a plain device is its MAC; that of a phone or a FindMy tag is its id."""
+    return [a for a in addresses if a and not _MAC.fullmatch(str(a))]
+
+
+def _layout_ids(layout) -> list:
+    return list((layout.get("thing_ids") or {}).values()) if isinstance(layout, dict) else []
+
+
+def _tracked_ids(devices) -> list:
+    return _not_macs(devices or ()) + [dev.get("unique_id") for dev in (devices or {}).values()]
+
+
+def _findmy_ids(accessories) -> list:
+    return _not_macs(acc.get(field) for acc in accessories or () for field in ("address", "current_source"))
+
+
+# The answers that carry device ids, and where in them.
+_IDS_IN = {
+    "store.layout": _layout_ids,
+    "bermuda.async_get_tracked_devices": _tracked_ids,
+    "bermuda.async_get_findmy_accessories": _findmy_ids,
+}
+
+
+def _chars(line) -> int:
+    return sum(len(text) for text in line if isinstance(text, str))
+
+
+def _open_private(path: str, flags: int):
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | flags, 0o600), "ab")
+
+
+def _guarded(method):
+    """An error stops the recording and never reaches the engine."""
+    @functools.wraps(method)
+    def guarded(self, *args):
+        try:
+            method(self, *args)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("The recording failed and has stopped")
+            self._end("error")
+    return guarded
+
+
+def _while_open(method):
+    """Guarded, and ignored once the recording is closed."""
+    method = _guarded(method)
+
+    @functools.wraps(method)
+    def while_open(self, *args):
+        if not self.closed:
+            method(self, *args)
+    return while_open
+
+
+class Recording:
+    """The sink of world.py. The loop queues lines; `flush`, in an executor thread, scrubs and writes them.
+
+    Making one writes its header, so that too belongs in an executor thread. `on_close(reason)` is
+    called when it stops by itself, from whichever thread noticed: the loop's for "time", flush's for "size".
+    After "time" or `close()`, one more `flush` writes what was queued; after "size", "overload" (the disk does
+    not keep up) or "error" nothing is written.
+    """
+
+    def __init__(self, folder: str, header: dict, scrubber: Scrubber, *, until: float, max_mb: int, on_close=None):
+        self.closed: str | None = None
+        self._discard = False   # nothing more may be written, whatever it was closed for
+        self._folder = folder
+        self._scrubber = scrubber
+        self._started = self._t = header["started"]
+        self._until = until
+        self._max_bytes = max_mb * _MB
+        self._on_close = on_close
+        # (time of the tick, line), or (time, tick number, name, arguments, answer) for a read. Not scrubbed yet, so never to be logged.
+        self._queue: deque = deque()
+        self.queued = 0   # lines ever queued, and of those the ones taken by a flush
+        self._taken = 0
+        self._chars_queued = 0    # ever: counted on the loop, and the next by flush
+        self._chars_written = 0
+        self._held: dict[int, set] = {}   # of the latest ticks: the reads already queued, as (name, arguments)
+        self._last: dict[tuple, str] = {}   # name and arguments -> the last answer, all as written: flush's own
+        self._segment = 0
+        self._writing = threading.Lock()
+        self._ending = threading.Lock()
+        os.makedirs(os.path.dirname(folder), mode=0o700, exist_ok=True)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        os.chmod(folder, 0o700)
+        line = scrubber.scrub(_dumps(encode(header))).encode()
+        with _open_private(os.path.join(folder, "header.json"), os.O_EXCL) as f:   # never into an older recording
+            f.write(line)
+        self._bytes = len(line)
+
+    @_while_open
+    def tick(self, i, name, t, m) -> None:
+        self._start({"k": "tick", "i": i, "n": name, "t": t, "m": m})
+
+    @_while_open
+    def push(self, i, name, args, t, m) -> None:
+        self._start({"k": "push", "i": i, "n": name, "a": encode(args), "t": t, "m": m})
+
+    def _start(self, line: dict) -> None:
+        if line["t"] >= self._until:
+            self._end("time")
+            return
+        self._t = line["t"]
+        self._put(_dumps(line))
+
+    @_while_open
+    def read(self, i, name, args, value) -> None:
+        if name in _IDS_IN:
+            self._scrubber.add(_IDS_IN[name](value))   # before the line is queued: a flush may be running
+        if i is not None:
+            held = self._held.setdefault(i, set())
+            if len(self._held) > 64:   # far more than are ever under way at once
+                del self._held[next(iter(self._held))]
+            if name in _IDS_IN and (name, repr(args)) in held:   # see skip()
+                return
+            held.add((name, repr(args)))
+        try:
+            if name == "store.layout":
+                value = self._without_ids(value)
+            line = (_dumps(name), _dumps(encode(args)), _dumps(_encode_answer(name, value)))
+        except Exception as err:  # noqa: BLE001 - its text may quote the answer
+            why = str(err) if isinstance(err, NotPlain) else type(err).__name__
+            raise TypeError(f"The answer of {name} cannot be recorded: {why}") from None
+        self._put(i, *line)
+
+    def skip(self, i, name, args) -> bool:
+        """Whether this tick already has the answer to this: the reader gives the first one it finds, so a second is
+        never needed. Not of the answers that carry ids: `read` learns from each before it drops it."""
+        return name not in _IDS_IN and (name, repr(args)) in self._held.get(i, ())
+
+    def _without_ids(self, layout):
+        """The layout with a stand-in for each of its device ids, those too short for the scrubber included."""
+        if not isinstance(layout, dict) or not isinstance(ids := layout.get("thing_ids"), dict):
+            return layout
+        return {**layout, "thing_ids": {slug: i and self._scrubber.stand_in(i) for slug, i in ids.items()}}
+
+    @_while_open
+    def layout(self, i, layout) -> None:
+        self._scrubber.add(_layout_ids(layout))
+        self._put(_dumps({"k": "layout", "i": i, "v": encode(self._without_ids(layout))}))
+
+    @_while_open
+    def published(self, line: dict) -> None:
+        # As text what is not plain: only the report reads these, and an attribute must not stop a recording.
+        self._put(_dumps({"k": "pub", **{k: encode(v, as_text=True) for k, v in line.items()}}))
+
+    def _put(self, *line) -> None:
+        self._queue.append((self._t, *line))
+        self.queued += 1
+        self._chars_queued += _chars(line)
+        if self._chars_queued - self._chars_written > _MAX_QUEUED:
+            self._end("overload")
+
+    def _written(self, last: dict, i, *read) -> str:
+        """The line of a read, scrubbed. Whether it is "same" is decided here, on what goes to disk: an id
+        learned since the last one was written has changed the name its answer would be found under.
+        `last` takes what is new: it counts only once this batch is on the disk."""
+        n, a, v = map(self._scrubber.scrub, read)
+        if last.get((n, a), self._last.get((n, a))) == v:
+            v = _SAME
+        else:
+            last[n, a] = v
+        return f'{{"k":"read","i":{_dumps(i)},"n":{n},"a":{a},"v":{v}}}'
+
+    @_guarded
+    def flush(self, upto: int | None = None) -> None:
+        """Scrub and write what is queued, or only the lines up to a value `queued` had: a line queued
+        since may hold an id not yet known. Blocking; safe to call from any thread, any number at a time."""
+        with self._writing:
+            taken = []
+            while self._queue and not self._discard and (upto is None or self._taken < upto):
+                try:
+                    taken.append(self._queue.popleft())   # one at a time: the loop may be adding
+                except IndexError:   # closed, and so emptied, since the check
+                    break
+                self._taken += 1
+            if not taken or self._discard:
+                return
+            try:
+                self._write(taken)
+            except Exception:
+                self._discard = True   # part of it may be on the disk: a later batch would not fit after it
+                raise
+            # shortcut: checked after the write, so a recording ends up to one batch over its limit; check before it if that ever matters
+            if full := self._bytes >= self._max_bytes:
+                self._discard = True
+        if full:
+            self._end("size")
+
+    def _write(self, taken: list) -> None:
+        for _t, *line in taken:   # a Bermuda that tells no ids, or a device gone before it was asked, still names itself
+            for text in line:
+                if isinstance(text, str) and (ids := _placeholder_ids(text)):
+                    self._scrubber.add(ids)
+        last: dict = {}
+        text = "".join((self._scrubber.scrub(*line) if len(line) == 1 else self._written(last, *line)) + "\n" for _t, *line in taken)
+        data = gzip.compress(text.encode(), 6)
+        # Never back to an earlier file when the clock is set back: the files are read in order.
+        self._segment = max(self._segment, int((taken[-1][0] - self._started) // 3600))
+        with _open_private(os.path.join(self._folder, f"{self._segment:04d}.jsonl.gz"), os.O_APPEND) as f:
+            f.write(data)
+        self._bytes += len(data)
+        self._last.update(last)
+        self._chars_written += sum(_chars(line) for _t, *line in taken)
+
+    def close(self, reason: str = "stopped") -> None:
+        """Stop it from outside. The next flush still writes what is queued, unless the reason is "size", "overload" or "error"."""
+        self._end(reason)
+
+    def _end(self, reason: str) -> None:
+        with self._ending:
+            if reason in ("size", "overload", "error"):
+                self._discard = True
+                self._queue.clear()
+            if self.closed:
+                return
+            self.closed = reason
+        if reason != "stopped" and self._on_close is not None:
+            try:
+                self._on_close(reason)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("The recording has stopped, but could not say so")
+
+
+# --- the reader -------------------------------------------------------------- #
+
+
+class Reader:
+    """The source of world.py in a replay: walk `ticks()`, and ask for the answers of the line it last gave."""
+
+    def __init__(self, folder: str):
+        self._folder = folder
+        with open(os.path.join(folder, "header.json"), encoding="utf-8") as f:
+            self.header = decode(json.load(f))
+        self.misses: Counter = Counter()
+        self._inside: dict = {}   # (i, name and arguments) -> the first answer in this segment
+        self._before: dict = {}   # name and arguments -> the latest answer on a line before the current tick's
+        self._layouts: list | None = None
+
+    def _segments(self) -> list:
+        return sorted(n for n in os.listdir(self._folder) if n.endswith(".jsonl.gz"))
+
+    def _lines(self, name: str) -> list:
+        lines = []
+        try:
+            with gzip.open(os.path.join(self._folder, name), "rt", encoding="utf-8") as f:
+                for line in f:
+                    lines.append(json.loads(line))
+        except (EOFError, zlib.error, gzip.BadGzipFile, ValueError):
+            _LOGGER.warning("%s was cut short: read up to the cut (%d lines)", name, len(lines))
+        return lines
+
+    def ticks(self):
+        """The tick and push lines, in the order they were written."""
+        self._before = {}
+        written: dict = {}   # what a "same" line points at
+        for name in self._segments():
+            self._inside = {}
+            yield from self._ticks_of(name, written)
+
+    # An hour of lines is large. Each segment is walked in a frame of its own, so it is let go before the next is loaded.
+    def _ticks_of(self, name: str, written: dict):
+        lines = self._lines(name)
+        for line in lines:
+            if line["k"] == "read":
+                key = line["key"] = _dumps([line["n"], line["a"]])
+                if line["v"] == {"same": True}:
+                    if key not in written:
+                        line["k"] = "lost"   # its answer is not in the recording: a miss, and the rest is still good
+                        self._miss(line["n"], decode(line["a"]))
+                        continue
+                    line["v"] = written[key]
+                written[key] = line["v"]
+                self._inside.setdefault((line["i"], key), line["v"])
+        for line in lines:
+            if line["k"] == "read":
+                self._before[line["key"]] = line["v"]
+            elif line["k"] == "tick":
+                yield line
+            elif line["k"] == "push":
+                yield {**line, "a": decode(line["a"])}
+
+    def _miss(self, name, args) -> None:
+        try:
+            self.misses[name, args] += 1
+        except TypeError:   # a list among the arguments cannot be a key
+            self.misses[name, repr(args)] += 1
+
+    def answer(self, i, name, args, default):
+        key = _dumps([name, encode(args)])
+        if (i, key) in self._inside:
+            return decode(self._inside[i, key])   # decoded each time: the engine may change what it is given
+        if key in self._before:
+            return decode(self._before[key])
+        self._miss(name, args)
+        return default
+
+    def layout_at(self, i) -> dict | None:
+        """The layout as it stood at the start of tick `i`."""
+        if self._layouts is None:
+            # shortcut: every layout of the recording in memory, look them up per segment if it is edited all day long
+            self._layouts = []
+            for name in self._segments():
+                self._layouts += [(line["i"], line["v"]) for line in self._lines(name) if line["k"] == "layout"]
+        return next((decode(v) for at, v in reversed(self._layouts) if at <= i), None)
+
+    def published(self):
+        for name in self._segments():
+            yield from ({k: decode(v) for k, v in line.items()} for line in self._lines(name) if line["k"] == "pub")
+
+
+def folder_mb(root: str) -> float:
+    """How much the files under `root` hold, 0 when there is no such folder."""
+    return sum(os.path.getsize(os.path.join(at, name)) for at, _dirs, names in os.walk(root) for name in names) / _MB
