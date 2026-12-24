@@ -27,10 +27,11 @@ def _core():
 
 @world.reads("entries.addon", default=False)
 def addon_owns(hass, domain: str) -> bool:
-    """Whether an add-on has taken over its sensors: it has a config entry, disabled or not, that is not being removed."""
+    """Whether an add-on has taken over its sensors: it has a config entry, disabled or not.
+
+    When that is removed the core reloads itself and makes the sensors again (async_setup_entry)."""
     entries = getattr(getattr(hass, "config_entries", None), "async_entries", None)
-    gone = hass.data.get(DOMAIN, {}).get("addons_gone", ())
-    return entries is not None and any(entry.entry_id not in gone for entry in entries(domain))
+    return entries is not None and bool(entries(domain))
 
 
 class SextantApi:
@@ -46,7 +47,9 @@ class SextantApi:
         """Each classed thing's class, owner and activity points by hour, as copies.
 
         No things until the layout is loaded, which at a restart is when Home Assistant has started."""
-        layout = get_layout(self._hass) or {}
+        layout = get_layout(self._hass)
+        if not isinstance(layout, dict):   # a fresh install's is an empty list
+            layout = {}
         owners = layout.get("thing_owners") or {}
         activity = _core()._cat_activity
         return {"fast_weight": FAST_WEIGHT,
@@ -54,7 +57,12 @@ class SextantApi:
                            for slug, cls in (layout.get("thing_classes") or {}).items()}}
 
     def after_cycle(self, callback: Callable[[], None]) -> Callable[[], None]:
-        """Call ``callback`` after each positioning cycle, across code reloads too, until the returned remover is called."""
+        """Call ``callback`` after each positioning cycle, until the returned remover is called.
+
+        It is a plain function and a quick one: it runs inside the positioning pass, which waits for it, and an
+        ``async def`` would never run. It stays registered across a reload of Sextant, so in it fetch
+        hass.data["sextant"]["api"] each time (it is always there then) rather than keep the object, and call
+        the remover when your config entry unloads: ``entry.async_on_unload(api.after_cycle(callback))``."""
         callbacks = self._hass.data.setdefault(AFTER_CYCLE, {})
         key = object()   # its own, so a remover called twice cannot take out another registration of the same function
         callbacks[key] = callback
@@ -65,22 +73,22 @@ class SextantApi:
         return remove
 
     async def release_entities(self, entity_ids) -> None:
-        """Unload these of the core's sensors, so an add-on can take them over. Their registry entries stay."""
+        """Unload these of the core's sensors, so an add-on can take them over. Their registry entries stay.
+
+        Each is tried; then the first error is raised, and a second call finds the ones that failed."""
         sensors = self._hass.data.get("sextant_sensors") or {}
+        error = None
         for entity_id in entity_ids:
             entity = sensors.pop(entity_id, None)
             # One disabled in the registry was never added to Home Assistant: there is nothing to unload.
             if getattr(entity, "hass", None) is not None:
-                await entity.async_remove()
-
-    def addon_gone(self, domain: str) -> None:
-        """An add-on's entry is being removed: set the core up again, with the sensors the add-on had."""
-        entries = self._hass.config_entries
-        # The entries, not the domain: the add-on added again later has a new one, and owns its sensors.
-        gone = self._hass.data.setdefault(DOMAIN, {}).setdefault("addons_gone", set())
-        gone.update(entry.entry_id for entry in entries.async_entries(domain))
-        for entry in entries.async_entries(DOMAIN):
-            entries.async_schedule_reload(entry.entry_id)
+                try:
+                    await entity.async_remove()
+                except Exception as err:  # noqa: BLE001 - raised below, once the others have gone
+                    sensors[entity_id] = entity
+                    error = error or err
+        if error is not None:
+            raise error
 
 
 def get(hass) -> SextantApi | None:
@@ -90,8 +98,10 @@ def get(hass) -> SextantApi | None:
 
 def run_after_cycle(hass) -> None:
     """Call the add-ons' callbacks. Nothing one does reaches the positioning cycle."""
+    if get(hass) is None:   # the first pass after a reload can come before the core is all set up
+        return
     for callback in list(hass.data.get(AFTER_CYCLE, {}).values()):
         try:
             callback()
-        except (Exception, asyncio.CancelledError) as e:  # noqa: BLE001 - nothing is awaited here, so a cancel is the add-on's own
-            _LOGGER.debug("An add-on's after-cycle callback failed: %r", e)
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001 - nothing is awaited here, so a cancel is the add-on's own
+            _LOGGER.debug("An add-on's after-cycle callback %r failed", callback, exc_info=True)

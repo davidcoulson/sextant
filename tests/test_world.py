@@ -343,7 +343,7 @@ def test_the_loop_waits_only_after_a_pass_that_did_not(monkeypatch, already_wait
     assert len(waited) == waits
 
 
-ENGINE = ["__init__.py", "sensor.py", "binary_sensor.py", "device_tracker.py", "switch.py",
+ENGINE = ["__init__.py", "api.py", "sensor.py", "binary_sensor.py", "device_tracker.py", "switch.py",
           "persons.py", "radars.py", "robots.py", "rooms.py", "wifi.py"]
 
 

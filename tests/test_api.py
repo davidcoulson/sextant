@@ -7,6 +7,7 @@ import pytest
 
 import sextant
 import cycle_house as house
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange, ConfigEntryState
 from sextant import api, cycle_recorder
 from sextant.const import ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID
 from conftest import make_hass
@@ -63,7 +64,7 @@ def test_pet_activity_is_a_copy_joined_with_class_and_owner(tmp_path, monkeypatc
     assert sextant._cat_activity == {"socks": {"3600": 2.5}, "forgotten": {"3600": 1.0}}
 
 
-@pytest.mark.parametrize("layout", [[], {}])
+@pytest.mark.parametrize("layout", [[], {}, [{"name": "a floor"}]])
 def test_pet_activity_before_there_is_a_layout(tmp_path, layout):
     assert api.get(_with_layout(tmp_path, layout)).pet_activity()["things"] == {}
 
@@ -93,6 +94,8 @@ def test_after_cycle_callbacks_survive_a_core_reload_and_one_that_raises_is_cont
 
     asyncio.run(sextant._reset_runtime_state(hass))   # what reload_code clears between the old code and the new
     assert api.get(hass) is None
+    api.run_after_cycle(hass)   # the first pass after a reload can come before the core is all set up
+    assert calls == ["good"]
     hass.data["sextant"] = {"api": api.SextantApi(hass)}
     api.run_after_cycle(hass)
     assert calls == ["good", "good"]
@@ -100,6 +103,19 @@ def test_after_cycle_callbacks_survive_a_core_reload_and_one_that_raises_is_cont
     remove()   # the remover from before the reload
     api.run_after_cycle(hass)
     assert calls == ["good", "good"]
+
+
+def test_a_failing_callback_is_named_in_the_log_with_its_traceback(tmp_path, caplog):
+    hass = _with_layout(tmp_path, {})
+
+    def board_of_the_day():
+        raise ValueError("an add-on's bug")
+
+    api.get(hass).after_cycle(board_of_the_day)
+    with caplog.at_level("DEBUG", logger=api.__name__):
+        api.run_after_cycle(hass)
+    assert "board_of_the_day" in caplog.records[-1].getMessage()
+    assert caplog.records[-1].levelname == "DEBUG" and caplog.records[-1].exc_info[0] is ValueError
 
 
 def test_a_remover_takes_out_only_its_own_registration(tmp_path):
@@ -134,8 +150,9 @@ def test_a_pass_calls_them_after_its_push_and_a_quiet_pass_does_not(tmp_path, mo
             raise ValueError("an add-on's bug")
 
         sextant.async_dispatcher_connect(hass, sextant.SIGNAL_BPS_UPDATE, lambda _payload: order.append("push"))
-        api.SextantApi(hass).after_cycle(bad)
-        api.SextantApi(hass).after_cycle(lambda: order.append("good"))
+        hass.data["sextant"]["api"] = api.SextantApi(hass)
+        api.get(hass).after_cycle(bad)
+        api.get(hass).after_cycle(lambda: order.append("good"))
         errors = sextant._cycle_error_at
         assert not await sextant._cycle_once(hass)
         assert order == ["push", "bad", "good"] and sextant._cycle_error_at == errors
@@ -160,13 +177,9 @@ class _Entries:
 
     def __init__(self, *addon):
         self.by_domain = {"sextant": [types.SimpleNamespace(entry_id="core")], ADDON_TOYBOX: list(addon)}
-        self.reloads = []
 
     def async_entries(self, domain):
         return list(self.by_domain.get(domain, ()))
-
-    def async_schedule_reload(self, entry_id):
-        self.reloads.append(entry_id)
 
 
 def _toybox(entry_id="toybox"):
@@ -224,15 +237,62 @@ def test_release_entities_unloads_the_two_sensors(tmp_path):
     asyncio.run(api.get(hass).release_entities(ids))
 
 
-def test_addon_gone_gives_the_sensors_back_at_the_next_setup(tmp_path):
+def test_release_entities_keeps_the_one_that_would_not_go(tmp_path):
     hass = _with_layout(tmp_path, {})
-    hass.config_entries = entries = _Entries(_toybox())
-    assert api.addon_owns(hass, ADDON_TOYBOX) is True
-    api.get(hass).addon_gone(ADDON_TOYBOX)   # its entry is still listed while it is being removed
-    assert api.addon_owns(hass, ADDON_TOYBOX) is False
-    assert entries.reloads == ["core"]
+    tried = []
 
-    entries.by_domain[ADDON_TOYBOX] = []
+    def sensor(name, failures=0):
+        async def async_remove():
+            tried.append(name)
+            if tried.count(name) <= failures:
+                raise RuntimeError(f"{name} {tried.count(name)}")
+
+        return types.SimpleNamespace(hass=hass, async_remove=async_remove)
+
+    hass.data["sextant_sensors"] = {"a": sensor("a", failures=1), "b": sensor("b", failures=2), "c": sensor("c")}
+    with pytest.raises(RuntimeError, match="a 1"):   # the first error, after every one was tried
+        asyncio.run(api.get(hass).release_entities(["a", "b", "c"]))
+    assert tried == ["a", "b", "c"] and set(hass.data["sextant_sensors"]) == {"a", "b"}
+    with pytest.raises(RuntimeError, match="b 2"):
+        asyncio.run(api.get(hass).release_entities(["a", "b", "c"]))
+    assert tried == ["a", "b", "c", "a", "b"] and set(hass.data["sextant_sensors"]) == {"b"}
+
+
+def test_an_add_on_owns_its_sensors_while_it_has_an_entry(tmp_path):
+    hass = _with_layout(tmp_path, {})
+    hass.config_entries = entries = _Entries()
     assert api.addon_owns(hass, ADDON_TOYBOX) is False
-    entries.by_domain[ADDON_TOYBOX] = [_toybox("added again")]   # with no restart between
+    entries.by_domain[ADDON_TOYBOX] = [_toybox()]
     assert api.addon_owns(hass, ADDON_TOYBOX) is True
+    entries.by_domain[ADDON_TOYBOX] = []   # Home Assistant unlists an entry before it calls async_remove_entry
+    assert api.addon_owns(hass, ADDON_TOYBOX) is False
+
+
+def test_the_core_takes_the_sensors_back_when_an_add_ons_entry_is_removed(tmp_path, monkeypatch):
+    async def register_panel(_hass, **_kw):
+        pass
+
+    monkeypatch.setattr(sextant.panel_custom, "async_register_panel", register_panel)
+    entry = _Entry()
+    hass = _full_hass(tmp_path, entry)
+    reloads = []
+    hass.config_entries.async_schedule_reload = reloads.append
+
+    def changed(change, domain, state="NOT_LOADED"):
+        sextant.async_dispatcher_send(hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange[change],
+                                      types.SimpleNamespace(entry_id="toybox", domain=domain, state=ConfigEntryState[state]))
+
+    asyncio.run(sextant.async_setup_entry(hass, entry))
+    for state in ("UNLOAD_IN_PROGRESS", "NOT_LOADED", "SETUP_IN_PROGRESS", "LOADED"):   # a reload; a disable stops halfway
+        changed("UPDATED", ADDON_TOYBOX, state)
+    changed("ADDED", ADDON_TOYBOX)
+    changed("REMOVED", "light")
+    changed("REMOVED", "sextant")
+    assert reloads == []
+    changed("REMOVED", ADDON_TOYBOX)
+    assert reloads == ["entry-1"]
+    asyncio.run(sextant.async_unload_entry(hass, entry))
+    for stop in entry.on_unload:
+        stop()
+    changed("REMOVED", ADDON_TOYBOX)
+    assert reloads == ["entry-1"]
