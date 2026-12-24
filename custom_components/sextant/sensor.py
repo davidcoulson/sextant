@@ -9,8 +9,9 @@ import logging
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import ACCURACY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, FIT_ATTRIBUTES, GLOBAL_ENTITY_IDS, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID  # single source of truth (shared with __init__)
+from .const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, FIT_ATTRIBUTES, GLOBAL_ENTITY_IDS, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID  # single source of truth (shared with __init__)
 from . import bermuda_source, world
+from .api import addon_owns
 from .storage import get_layout
 
 _LOGGER = logging.getLogger(__name__)
@@ -848,11 +849,12 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         pauses = SextantHabitPausesSensor()
         hass.data["sextant_sensors"][HABIT_PAUSES_ENTITY_ID] = pauses
         new_sensors.append(pauses)
-    if CAT_ACTIVITY_ENTITY_ID not in hass.data["sextant_sensors"]:
+    toybox = addon_owns(hass, ADDON_TOYBOX)   # then these two are its to make
+    if not toybox and CAT_ACTIVITY_ENTITY_ID not in hass.data["sextant_sensors"]:
         cats = SextantCatActivitySensor()
         hass.data["sextant_sensors"][CAT_ACTIVITY_ENTITY_ID] = cats
         new_sensors.append(cats)
-    if HOLIDAY_ENTITY_ID not in hass.data["sextant_sensors"]:
+    if not toybox and HOLIDAY_ENTITY_ID not in hass.data["sextant_sensors"]:
         holiday = SextantHolidaySensor()
         hass.data["sextant_sensors"][HOLIDAY_ENTITY_ID] = holiday
         new_sensors.append(holiday)

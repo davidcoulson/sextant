@@ -425,6 +425,16 @@ reload_code:
     restarting Home Assistant. Reload open Sextant pages afterwards. The
     /api/sextant HTTP endpoints, the config flow and manifest changes
     (version, requirements) still need a restart.
+  fields:
+    integration:
+      name: Integration
+      description: Which one to reload. Leave it out for Sextant itself; an add-on reloads without touching Sextant.
+      required: false
+      selector:
+        select:
+          options:
+            - sextant
+            - sextant_pets_toybox
 
 record_cycles:
   name: Record cycles

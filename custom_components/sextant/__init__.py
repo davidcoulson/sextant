@@ -31,7 +31,7 @@ from .solver_numpy import fit_point
 import voluptuous as vol
 from homeassistant.core import ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryChange, ConfigEntryState
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.loader import DATA_CUSTOM_COMPONENTS, DATA_INTEGRATIONS, async_get_custom_components
 from homeassistant.helpers import config_validation as cv
@@ -57,7 +57,7 @@ except ImportError:  # very old shapely
 from asyncio import wait_for, TimeoutError
 
 from .const import INVALID_RANGE_M
-from .const import DOMAIN, DEFAULT_UPDATE_INTERVAL, FIT_ATTRIBUTES, OPTION_SHOW_SIDEBAR_PANEL, OPTION_UPDATE_INTERVAL
+from .const import DOMAIN, DEFAULT_UPDATE_INTERVAL, FAMILY, FIT_ATTRIBUTES, OPTION_SHOW_SIDEBAR_PANEL, OPTION_UPDATE_INTERVAL
 from .calibration import (
     DUMP_DEVICES_TIMEOUT_S,
     _scanner_token,
@@ -98,12 +98,14 @@ from .storage import (
     migrate_legacy,
     save_layout,
 )
-from .const import ACCURACY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
+from .const import BERMUDA_FEATURES, BERMUDA_URL, MIN_BERMUDA_FORK
+from .const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
 from . import history as history_mod
 from . import habits as habits_mod
 from . import bermuda_source
 from . import tag_battery
 from . import activity as activity_mod
+from . import api as api_mod
 from . import layout_check
 from . import election_log
 from . import robots as robots_mod
@@ -112,6 +114,7 @@ from . import radars as radars_mod
 from . import fingerprint
 from . import floor_field
 from . import registration
+from . import requires
 from . import truth as truth_mod
 from . import persons as persons_mod
 from . import kpi
@@ -2835,6 +2838,7 @@ async def _cycle_once(hass):
             await process_entities(hass, new_global_data, cycle=(layout, version))
             _cycle_last.update(at=time.time(), ms=round((time.perf_counter() - started) * 1000.0))
         async_dispatcher_send(hass, SIGNAL_BPS_UPDATE, _push_payload(hass))
+        api_mod.run_after_cycle(hass)
 
     except Exception as e:  # noqa: BLE001 - one bad cycle must not end the loop
         # Loudly, and with the traceback. This used to log "Error executing
@@ -7851,8 +7855,10 @@ def _maintain_rooms(hass):
 def _update_room_sensors(hass):
     """Who is in each room (rooms.py), and how many people are home, after the
     things and the people have been placed this cycle."""
+    toybox = api_mod.addon_owns(hass, ADDON_TOYBOX)   # then the holiday and the cat board are its to publish
     # First, so a failure below cannot hold the cards' holiday pictures back.
-    update_sextant_sensor_state(hass, HOLIDAY_ENTITY_ID, holiday(datetime.fromtimestamp(time.time(), _local_tz)))
+    if not toybox:
+        update_sextant_sensor_state(hass, HOLIDAY_ENTITY_ID, holiday(datetime.fromtimestamp(time.time(), _local_tz)))
     layout = get_layout(hass)
     layout = layout if isinstance(layout, dict) else {}
     from . import binary_sensor as rooms_platform  # noqa: PLC0415 - the platform imports this module
@@ -7933,7 +7939,8 @@ def _update_room_sensors(hass):
                **{k: p[k] for k in ("things", "classes") if p.get(k)}} for p in habits_mod.running_pauses(layout, time.time())]
     update_sextant_sensor_state(hass, HABIT_PAUSES_ENTITY_ID, len(pauses),
                                 {"pauses": pauses, "until": pauses[-1]["until"] if pauses else None})
-    update_sextant_sensor_state(hass, CAT_ACTIVITY_ENTITY_ID, *_cat_board(hass, layout, now))
+    if not toybox:
+        update_sextant_sensor_state(hass, CAT_ACTIVITY_ENTITY_ID, *_cat_board(hass, layout, now))
 
 
 def holiday(day):
@@ -11218,9 +11225,10 @@ def _register_calibration_services(hass) -> None:
     )
 
     async def _reload_code(call: ServiceCall) -> None:
-        await reload_code(hass, call.context)
+        await reload_code(hass, call.context, call.data.get("integration", FAMILY[0]))
 
-    async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code, schema=vol.Schema({}))
+    async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code,
+                                 schema=vol.Schema({vol.Optional("integration"): cv.string}))
 
     async def _record_cycles(call: ServiceCall) -> None:
         await cycle_recorder.async_request(hass, call.data, lambda: reload_code(hass, call.context))
@@ -11238,9 +11246,30 @@ def _register_calibration_services(hass) -> None:
     async_register_admin_service(hass, DOMAIN, "release", _release, schema=vol.Schema({vol.Required("thing"): cv.string}))
 
 
-def _syntax_error() -> str | None:
+def _addon_of(integration: str) -> str | None:
+    """The add-on a reload_code call names, None for Sextant itself. It is the constant from FAMILY,
+    never the caller's text: a package name and a path are made from it."""
+    for name in FAMILY:
+        if name == integration:
+            return None if name == FAMILY[0] else name
+    raise HomeAssistantError(f"{integration} is not a Sextant integration", translation_domain=DOMAIN, translation_key="unknown_integration", translation_placeholders={"integration": integration})
+
+
+def _package_of(addon: str | None) -> tuple:
+    """(package name, integration domain, folder) of an add-on, or of Sextant itself for None."""
+    here = Path(__file__).parent
+    return (f"custom_components.{addon}", addon, here.parent / addon) if addon else (__name__, DOMAIN, here)
+
+
+def _entity_platforms(root: Path) -> tuple:
+    """The entity platforms an add-on has a file for, whatever it calls its own list of them (blocking)."""
+    from homeassistant.const import Platform  # noqa: PLC0415  (the test stubs have none)
+    files = {path.stem for path in root.iterdir()}
+    return tuple(platform.value for platform in Platform if platform.value in files)
+
+
+def _syntax_error(root: Path) -> str | None:
     """The first .py file of the package that does not compile, as "file line N: message" (blocking)."""
-    root = Path(__file__).parent
     for path in sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts):
         try:
             compile(path.read_bytes(), str(path), "exec")
@@ -11249,14 +11278,14 @@ def _syntax_error() -> str | None:
     return None
 
 
-def _restore_code(hass, dropped: list) -> None:
+def _restore_code(hass, dropped: list, package: str, domain: str) -> None:
     """Swap the new modules out and the ones _forget_code dropped back in."""
-    _forget_code(hass, __name__, DOMAIN)
+    _forget_code(hass, package, domain)
     for cache, name, module in dropped:
         cache[name] = module
     # `from custom_components import sextant` reads the parent's attribute, not sys.modules
-    if (parent := sys.modules.get(__name__.rpartition(".")[0])) is not None and __name__ in sys.modules:
-        setattr(parent, DOMAIN, sys.modules[__name__])
+    if (parent := sys.modules.get(package.rpartition(".")[0])) is not None and package in sys.modules:
+        setattr(parent, domain, sys.modules[package])
 
 
 async def _reset_runtime_state(hass, forget: bool = False) -> list:
@@ -11264,7 +11293,8 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
 
     The HTTP views and stop listeners cannot be registered twice, so their
     flags stay: the views run the old code until a restart. With ``forget``,
-    also drops the loaded modules and returns them.
+    also drops the loaded modules and returns them. An add-on stays loaded,
+    so what it keeps under its own domain is left to it.
     """
     from .storage import LAYOUT_LOCK  # noqa: PLC0415
     await cycle_recorder.async_close(hass)   # a setup that failed was never unloaded, and its recording is still open
@@ -11274,7 +11304,9 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
         for key in [k for k in hass.data if str(k).startswith("sextant_")
                     and k not in ("sextant_views_registered", "sextant_stop_listeners", "sextant_reloading",
                                   "sextant_reload_blocked", cycle_recorder.LOCK, cycle_recorder.STOPS,
-                                  "sextant_started_requirements")]:  # installed only at a restart
+                                  api_mod.AFTER_CYCLE,  # the add-ons stay loaded and register once
+                                  "sextant_started_requirements")  # installed only at a restart
+                    and not any(k == addon or str(k).startswith(f"{addon}_") for addon in FAMILY[1:])]:
             hass.data.pop(key, None)
         hass.data.pop(DOMAIN, None)
         return _forget_code(hass, __name__, DOMAIN) if forget else []
@@ -11297,7 +11329,6 @@ except ImportError:  # Home Assistant before 2026.11
 
 
 RELOAD_NOTICE = "sextant_reload_code"
-_BLOCKED_MESSAGE = "Sextant's last rollback left the new code running; restart Home Assistant"
 
 
 async def _set_up_entries(hass, entries) -> list:
@@ -11312,81 +11343,189 @@ async def _set_up_entries(hass, entries) -> list:
     return down
 
 
-async def reload_code(hass, context=None) -> None:
-    """sextant.reload_code. A failure also goes to Home Assistant's notifications: the caller (an
-    automation, a script, a call that did not wait) may never show its error."""
+async def reload_code(hass, context=None, domain=FAMILY[0]) -> None:
+    """sextant.reload_code, for Sextant itself or the add-on ``domain`` names. A failure also goes to Home
+    Assistant's notifications: the caller (an automation, a script, a call that did not wait) may never show its error."""
+    addon = _addon_of(domain)
+    who = addon or "Sextant"
+    # An add-on has flags and a notice of its own. Sextant's reload never waits for an add-on's: a cycle
+    # recording starts with it, and takes "sextant_reloading" to mean that Sextant is about to start again.
+    prefix = addon or "sextant"
+    notice = f"{addon}_reload_code" if addon else RELOAD_NOTICE
+    fire = functools.partial(_fire_hot_reload, hass, context, addon=addon,
+                             previous=_addon_version(hass, addon) if addon else None)
     # One at a time: a second call would see the entries already unloaded
-    # and purge under the first one's setup.
-    if hass.data.get("sextant_reloading"):
-        busy = HomeAssistantError("Sextant is already reloading its code")
-        _fire_hot_reload(hass, context, False, str(busy))
+    # and purge under the first one's setup. An add-on also waits for Sextant, which it needs to set up.
+    if (sextant_busy := hass.data.get("sextant_reloading")) or hass.data.get(f"{prefix}_reloading"):
+        busy = HomeAssistantError(f"{'Sextant' if sextant_busy else who} is already reloading its code")
+        fire(False, str(busy))
         raise busy
-    if hass.data.get("sextant_reload_blocked"):  # a rollback left the new code running
-        blocked = HomeAssistantError(_BLOCKED_MESSAGE)
-        _fire_hot_reload(hass, context, False, str(blocked))
+    if hass.data.get(f"{prefix}_reload_blocked"):  # a rollback left the new code running
+        blocked = HomeAssistantError(f"{who}'s last rollback left the new code running; restart Home Assistant")
+        fire(False, str(blocked))
         raise blocked
-    hass.data["sextant_reloading"] = True
+    hass.data[f"{prefix}_reloading"] = True
     try:
-        await _reload_code_once(hass)
+        await _reload_code_once(hass, addon)
     except Exception as err:
-        persistent_notification.async_create(hass, str(err), title="Sextant's code reload failed",
-                                             notification_id=RELOAD_NOTICE)
-        _fire_hot_reload(hass, context, False, str(err))
+        if addon:
+            fire = functools.partial(fire, version=getattr(err, "version", None))
+        persistent_notification.async_create(hass, str(err), title=f"{who}'s code reload failed",
+                                             notification_id=notice)
+        fire(False, str(err))
         raise
     else:
-        persistent_notification.async_dismiss(hass, RELOAD_NOTICE)
-        _fire_hot_reload(hass, context, True)
+        persistent_notification.async_dismiss(hass, notice)
+        if addon:
+            _note_waiting(hass, addon, notice)
+        fire(True)
     finally:
-        hass.data.pop("sextant_reloading", None)
+        hass.data.pop(f"{prefix}_reloading", None)
 
 
-async def _reload_code_once(hass) -> None:
+def _call_again(addon: str) -> str:
+    """How to call this action for an add-on: without the integration it reloads Sextant."""
+    return f"call sextant.reload_code again with integration: {addon}"
+
+
+def _note_waiting(hass, addon: str, notice: str) -> None:
+    """Say which of the add-on's entries were not ready yet: no failure, but nothing else would tell."""
+    if waiting := [f"{entry.title} was still waiting ({entry.reason or 'no reason given'})" for entry
+                   in hass.config_entries.async_entries(addon, include_ignore=False, include_disabled=False)
+                   if entry.state is ConfigEntryState.SETUP_RETRY]:
+        persistent_notification.async_create(
+            hass, f"The new code is loaded, but {'; '.join(waiting)}. Home Assistant tries again by itself",
+            title=f"{addon}'s code was reloaded", notification_id=notice)
+
+
+def _refuse_unsettled(hass, addon: str) -> None:
+    """Raise, with nothing touched, without an enabled entry, or while an entry is halfway through a setup or unload,
+    or cannot be reloaded at all. Disabled entries count for those: one that was just disabled is still unloading."""
+    if not hass.config_entries.async_entries(addon, include_ignore=False, include_disabled=False):
+        raise HomeAssistantError(f"{addon} has no enabled config entry, so there is nothing to reload", translation_domain=DOMAIN, translation_key="addon_no_entry", translation_placeholders={"integration": addon})
+    entries = hass.config_entries.async_entries(addon)
+    if stuck := [e.title for e in entries if e.state in (ConfigEntryState.MIGRATION_ERROR, ConfigEntryState.FAILED_UNLOAD)]:
+        titles = ", ".join(stuck)
+        raise HomeAssistantError(f"{addon} was not reloaded: {titles} failed to migrate or to unload earlier. Restart Home Assistant", translation_domain=DOMAIN, translation_key="addon_needs_restart", translation_placeholders={"integration": addon, "entries": titles})
+    if any(e.state in (ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS) for e in entries):
+        raise HomeAssistantError(f"{addon} is being set up or unloaded; try again in a moment", translation_domain=DOMAIN, translation_key="addon_busy", translation_placeholders={"integration": addon})
+
+
+async def _start_addon(hass, addon: str, entries, integration) -> None:
+    """Reload an add-on none of whose entries is running: there is no working code to keep or to go back to."""
+    package, domain, root = _package_of(addon)
+    _forget_code(hass, package, domain)   # before any await: the caller has just checked the entries' states
+    hass.data[DATA_INTEGRATIONS][domain] = integration   # as in _reload_code_once, but with no old one to put back
+    async_invalidate_translations(hass, {domain})
+    version = await hass.async_add_executor_job(requires.read_manifest_version, root / "manifest.json")
+
+    def failed(text: str) -> HomeAssistantError:
+        error = HomeAssistantError(f"{addon} is not running{text}")
+        error.version = version   # for the hot_reload event: no running module tells it
+        return error
+
+    try:
+        await hass.async_add_import_executor_job(_import_code, package)
+    except Exception as err:
+        _LOGGER.exception("%s's new code did not load", addon)
+        raise failed(f": its new code did not load ({err}; the log has the cause). Fix it and {_call_again(addon)}") from err
+    broken = []
+    for entry in entries:
+        if entry.state is ConfigEntryState.LOADED:   # its own retry, or the reload of another entry, came first
+            continue
+        reason = None
+        try:
+            await hass.config_entries.async_reload(entry.entry_id)
+        except Exception as err:  # noqa: BLE001 - the other entries still get their turn
+            _LOGGER.exception("%s: %s did not reload", addon, entry.title)
+            reason = str(err) or repr(err)   # its retry is cancelled by now, whatever its state says
+        if reason or entry.state not in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY):
+            broken.append((entry, reason or entry.reason or "no reason given"))
+    if broken:
+        text = " for " + ", ".join(f"{entry.title} ({reason}; see the log)" for entry, reason in broken)
+        if any(entry.state in (ConfigEntryState.MIGRATION_ERROR, ConfigEntryState.FAILED_UNLOAD) for entry, _ in broken):
+            raise failed(f"{text}. Fix it and restart Home Assistant")
+        raise failed(f"{text}. Fix it and {_call_again(addon)}. A version that adds a platform (a new file such as "
+                     "button.py) loads only when Home Assistant restarts")
+
+
+async def _reload_code_once(hass, addon: str | None = None) -> None:
+    package, domain, root = _package_of(addon)
+    who = addon or "Sextant"
+    blocked = f"{addon or 'sextant'}_reload_blocked"
+    if addon and not await hass.async_add_executor_job((root / "__init__.py").is_file):
+        raise HomeAssistantError(f"{addon} is not installed", translation_domain=DOMAIN, translation_key="addon_not_installed", translation_placeholders={"integration": addon})
     # Checked before anything is unloaded, so a typo costs nothing.
-    if problem := await hass.async_add_executor_job(_syntax_error):
-        raise HomeAssistantError(f"Sextant was not reloaded: {problem}. The running code is unchanged")
+    if problem := await hass.async_add_executor_job(_syntax_error, root):
+        if addon and not hass.config_entries.async_loaded_entries(domain):
+            raise HomeAssistantError(f"{addon} was not reloaded: {problem}. It was not running. Fix it and {_call_again(addon)}")
+        raise HomeAssistantError(f"{who} was not reloaded: {problem}. The running code is unchanged")
+    if addon:
+        _refuse_unsettled(hass, addon)   # before the rescan, so a refused call leaves Home Assistant's caches alone
+    # For a rollback, which must not fail on a file: read before anything is unloaded.
+    addon_platforms = await hass.async_add_executor_job(_entity_platforms, root) if addon else ()
     hass.data.pop(DATA_CUSTOM_COMPONENTS, None)  # so the next line scans the folder again
-    integration = (await async_get_custom_components(hass)).get(DOMAIN)
+    integration = (await async_get_custom_components(hass)).get(domain)
     if integration is None:
-        raise HomeAssistantError("Sextant was not reloaded: Home Assistant does not accept the files on disk; "
+        if addon and not hass.config_entries.async_loaded_entries(domain):
+            raise HomeAssistantError(f"{addon} was not reloaded: Home Assistant does not accept the files on disk; "
+                                     f"see the log. It was not running. Fix it and {_call_again(addon)}")
+        raise HomeAssistantError(f"{who} was not reloaded: Home Assistant does not accept the files on disk; "
                                  "see the log. The running code is unchanged")
     # Disabled and ignored entries are never set up, so they are not ours to reload.
-    entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False, include_disabled=False)
-    if not hass.config_entries.async_loaded_entries(DOMAIN):
+    entries = hass.config_entries.async_entries(domain, include_ignore=False, include_disabled=False)
+    if addon:
+        _refuse_unsettled(hass, addon)   # again: the rescan took a while
+        if not hass.config_entries.async_loaded_entries(domain):
+            await _start_addon(hass, addon, entries, integration)
+            return
+    if not (loaded := hass.config_entries.async_loaded_entries(domain)):
         # Nothing is running, so an earlier reload failed: Home Assistant
         # imports the package to unload it, and a half-imported module
         # left in the caches would fail that again after the file is fixed.
-        _forget_code(hass, __name__, DOMAIN)
+        _forget_code(hass, package, domain)
     unloaded = []
     try:
         for entry in entries:
             if not await hass.config_entries.async_unload(entry.entry_id):
                 # Its platforms are torn down one by one and some may be gone already:
                 # only a restart makes that entry whole again.
-                raise HomeAssistantError(f"Sextant: {entry.title} did not unload and may be partly torn down")
+                raise HomeAssistantError(f"{who}: {entry.title} did not unload and may be partly torn down")
             unloaded.append(entry)
     except Exception as err:
+        if addon and entry not in loaded and entry.state is not ConfigEntryState.FAILED_UNLOAD:
+            # It was only waiting (for Sextant, say), so nothing of it is torn down, and the old code is still in
+            # place: it began to set up, say, while another entry was unloaded. A later call may try again.
+            down = await _set_up_entries(hass, unloaded)
+            note = f"; {down} did not set up again either" if down else ""
+            again = _call_again(addon)
+            raise HomeAssistantError(f"{addon} was not reloaded ({err}){note}. {again[0].upper()}{again[1:]}") from err
         # That entry may be partly torn down with entities still on this code, so a later call
         # (which drops the modules first when nothing is loaded) must not run before a restart.
-        hass.data["sextant_reload_blocked"] = True
+        hass.data[blocked] = True
         # The old code is still in place: bring back what this call already unloaded.
         down = await _set_up_entries(hass, unloaded)
         note = f"; {down} did not set up again either" if down else ""
         raise HomeAssistantError(f"{err}{note}; restart Home Assistant") from err
-    previous = await _reset_runtime_state(hass, forget=True)
+    # An add-on's own state goes with its unload; Sextant's state and recording are not its to reset.
+    previous = _forget_code(hass, package, domain) if addon else await _reset_runtime_state(hass, forget=True)
     # Home Assistant's record of the integration lists its files as they were at startup and its
     # translations are cached: without this a platform file new in the update cannot load and new
     # entities get names from missing translations. One assignment, as others look it up meanwhile.
     records = hass.data[DATA_INTEGRATIONS]
-    old_record = records[DOMAIN]
-    records[DOMAIN] = integration
-    async_invalidate_translations(hass, {DOMAIN})
+    old_record = records[domain]
+    records[domain] = integration
+    async_invalidate_translations(hass, {domain})
     # Importing config_flow registers the new flow class; a rollback puts this one back.
-    old_flow = config_entries.HANDLERS.get(DOMAIN)
+    old_flow = config_entries.HANDLERS.get(domain)
 
     async def roll_back() -> None:
         """Put the code that ran before back and set the entries up on it."""
         if not previous:
-            raise HomeAssistantError("Sextant's new code failed and there was no previous code to go back to; "
+            if addon:
+                raise HomeAssistantError(f"{addon}'s new code failed and there was no previous code to go back to; "
+                                         f"fix it and {_call_again(addon)}, or restart Home Assistant")
+            raise HomeAssistantError(f"{who}'s new code failed and there was no previous code to go back to; "
                                      "fix it and call sextant.reload_code again, or restart Home Assistant")
         # A retrying entry is cancelled and reset by its unload, so it needs setting up again.
         was_running = [e for e in entries if e.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)]
@@ -11394,9 +11533,12 @@ async def _reload_code_once(hass) -> None:
         for entry in entries:  # every entry, even after one that will not unload; the repair listener goes with it
             if entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY):
                 # Home Assistant never unloads a failed setup, but it may have forwarded platforms already.
-                # This module is the old code; the new code may have forwarded platforms the old one lacks.
-                new_platforms = getattr(sys.modules.get(__name__), "_PLATFORMS", ())
-                for platform in dict.fromkeys((*_PLATFORMS, *new_platforms)):
+                platforms = addon_platforms
+                if not addon:
+                    # This module is the old code; the new code may have forwarded platforms the old one lacks.
+                    new_platforms = getattr(sys.modules.get(__name__), "_PLATFORMS", ())
+                    platforms = dict.fromkeys((*_PLATFORMS, *new_platforms))
+                for platform in platforms:
                     try:
                         cleaned = await hass.config_entries.async_forward_entry_unload(entry, platform)
                     except ValueError:  # that platform never got set up
@@ -11412,56 +11554,74 @@ async def _reload_code_once(hass) -> None:
             (unloaded if ok else stuck).append(entry if ok else entry.title)
         stuck += [t for t in stuck_platforms if t not in stuck]  # entities may outlive a module swap
         if stuck:
-            hass.data["sextant_reload_blocked"] = True  # a second call would swap modules under it
+            hass.data[blocked] = True  # a second call would swap modules under it
             # The new code is still partly running, so swapping modules under it is unsafe.
             # Keep it, and bring back the entries that had been running on it.
             down = await _set_up_entries(
                 hass, [e for e in unloaded if e in was_running and e.title not in stuck_platforms])
             note = f"; {down} did not set up again" if down else ""
-            raise HomeAssistantError(f"Sextant's new code failed and {stuck} did not unload, so the previous "
+            raise HomeAssistantError(f"{who}'s new code failed and {stuck} did not unload, so the previous "
                                      f"code was not put back and the new code is still running{note}; "
                                      "restart Home Assistant")
-        await _reset_runtime_state(hass)  # a setup that failed partway left its flags set
-        _restore_code(hass, previous)
-        records[DOMAIN] = old_record
-        async_invalidate_translations(hass, {DOMAIN})
+        if not addon:
+            await _reset_runtime_state(hass)  # a setup that failed partway left its flags set
+        _restore_code(hass, previous, package, domain)
+        records[domain] = old_record
+        async_invalidate_translations(hass, {domain})
         if old_flow is None:
-            config_entries.HANDLERS.pop(DOMAIN, None)
+            config_entries.HANDLERS.pop(domain, None)
         else:
-            config_entries.HANDLERS[DOMAIN] = old_flow
+            config_entries.HANDLERS[domain] = old_flow
         if failed := await _set_up_entries(hass, entries):
-            raise HomeAssistantError("Sextant's new code failed, and the previous code did not set up "
+            raise HomeAssistantError(f"{who}'s new code failed, and the previous code did not set up "
                                      f"{failed} again either; restart Home Assistant")
 
     try:
-        await hass.async_add_import_executor_job(_import_code, __name__)
+        await hass.async_add_import_executor_job(_import_code, package)
     except Exception as err:
+        if addon:
+            _LOGGER.exception("%s's new code did not load", addon)
         await roll_back()
-        raise HomeAssistantError(f"Sextant's new code did not load ({err}), so the previous code is running "
+        if addon:
+            raise HomeAssistantError(f"{addon}'s new code did not load ({err}; the log has the cause), so the previous code "
+                                     f"is running again. Fix it and {_call_again(addon)}") from err
+        raise HomeAssistantError(f"{who}'s new code did not load ({err}), so the previous code is running "
                                  "again. Fix it and call sextant.reload_code again") from err
     for entry in entries:
         await hass.config_entries.async_setup(entry.entry_id)
     # A setup error is the new code's fault; a retry (the device is offline) is not.
     if broken := [entry.title for entry in entries if entry.state is ConfigEntryState.SETUP_ERROR]:
         await roll_back()
-        raise HomeAssistantError(f"Sextant's new code did not set up {broken}, so the previous code is running "
+        raise HomeAssistantError(f"{who}'s new code did not set up {broken}, so the previous code is running "
                                  "again; see the log. A version that adds a platform (a new file such as "
                                  "button.py) loads only when Home Assistant restarts")
     if waiting := [entry.title for entry in entries if entry.state is not ConfigEntryState.LOADED]:
-        raise HomeAssistantError(f"Sextant is not set up yet for {waiting}; see the log")
+        raise HomeAssistantError(f"{who} is not set up yet for {waiting}; see the log")
 
 
 # The version this module's code is, read at import (which runs in the import executor).
 _CODE_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text())["version"]
 
 
-def _fire_hot_reload(hass, context, ok, error=None):
+def _addon_version(hass, addon: str) -> str | None:
+    """The version of the add-on code running now, from its manifest: as _import_code read it, or, before
+    its first reload, as Home Assistant's record of it says. The file on disk may already be a newer version's."""
+    if (version := getattr(sys.modules.get(_package_of(addon)[0]), "_CODE_VERSION", None)) is None:
+        version = getattr(hass.data.get("integrations", {}).get(addon), "version", None)
+    return None if version is None else str(version)
+
+
+def _fire_hot_reload(hass, context, ok, error=None, addon=None, previous=None, version=None):
     """The hot_reload event every integration with ha-hot-reload fires, so one automation can
     notify about all of them. The version is the code running now: this module is the new one
     after a reload, the old one after a rollback. The previous version is this function's own
-    module: the code that was running when the action was called."""
-    running = getattr(sys.modules.get(__name__), "_CODE_VERSION", _CODE_VERSION)
-    data = {"domain": DOMAIN, "ok": ok, "version": running, "previous_version": _CODE_VERSION, "error": error}
+    module: the code that was running when the action was called. An add-on's is ``previous``,
+    and ``version`` is the one on disk when a failed reload left none of its code running."""
+    if addon:
+        running = version or _addon_version(hass, addon)
+    else:
+        running, previous = getattr(sys.modules.get(__name__), "_CODE_VERSION", _CODE_VERSION), _CODE_VERSION
+    data = {"domain": addon or DOMAIN, "ok": ok, "version": running, "previous_version": previous, "error": error}
     hass.bus.async_fire("hot_reload", data, context=context)
 
 
@@ -11498,8 +11658,14 @@ def _import_code(package: str) -> None:
     """
     from homeassistant.loader import BASE_PRELOAD_PLATFORMS  # noqa: PLC0415  (the test stubs have no loader)
     module = importlib.import_module(package)
+    if package == __name__:
+        platforms = module._PLATFORMS
+    else:
+        root = Path(module.__file__).parent
+        platforms = _entity_platforms(root)
+        module._CODE_VERSION = requires.read_manifest_version(root / "manifest.json")  # for _addon_version
     # The new module's list, plus what HA preloads with a package (diagnostics, ...).
-    for name in (*module._PLATFORMS, *BASE_PRELOAD_PLATFORMS):
+    for name in (*platforms, *BASE_PRELOAD_PLATFORMS):
         if importlib.util.find_spec(f"{package}.{name}") is not None:
             importlib.import_module(f"{package}.{name}")
 
@@ -11517,7 +11683,7 @@ def _forget_code(hass, package: str, domain: str) -> list:
     dropped = []
     for cache, root in ((sys.modules, package), (hass.data.get("components", {}), domain),
                         (hass.data.get("missing_platforms", {}), domain)):
-        for name in [n for n in cache if n == root or n.startswith(root + ".")]:
+        for name in [n for n in list(cache) if n == root or n.startswith(root + ".")]:
             dropped.append((cache, name, cache.pop(name)))
     importlib.invalidate_caches()  # or a file added since the last import may not be found
     return dropped
@@ -11738,6 +11904,7 @@ async def async_remove_config_entry_device(hass: HomeAssistant, entry, device_en
 async def async_unload_entry(hass: HomeAssistant, entry):
     """Remove a configuration entry"""
     _LOGGER.info("Attempting to offload platforms for entry: %s", entry.entry_id)
+    hass.data.get(DOMAIN, {}).pop("api", None)   # first: an add-on must not read an engine being taken down
 
     # The robot timer first: a pass must not publish into platforms torn down below.
     if stop_robots := hass.data.get("sextant_robot_tick_stop"):
@@ -11862,12 +12029,52 @@ async def _start_engine(hass):
     await _restore_runtime(hass)
 
 
+async def _check_bermuda(hass) -> None:
+    """Say in Repairs when Bermuda is missing, or is the fork without a feature Sextant reads."""
+    try:
+        # Only for the notice's text. Read first, so nothing changes between the verdict and the notice.
+        installed = await hass.async_add_executor_job(
+            requires.read_manifest_version, hass.config.path("custom_components/bermuda/manifest.json"))
+        if not hass.config_entries.async_entries("bermuda"):   # first: asking for the API imports it, on the event loop
+            state = "missing"
+        # Only the fork has the API module; the original Bermuda gets no notice. Judged by what the loaded
+        # code offers: the version on disk may not be loaded yet, or not be a release's.
+        elif (api := bermuda_source._bermuda_api()) is not None and not BERMUDA_FEATURES <= bermuda_source._features(api):
+            on_disk = requires.parse_version(installed)
+            # The update is there but the old code still runs: updating again would not help.
+            new_on_disk = on_disk is not None and on_disk >= requires.parse_version(MIN_BERMUDA_FORK)
+            state = "not_loaded" if new_on_disk else "too_old"
+        else:
+            state = "ok"
+        requires.report(hass, domain=DOMAIN, needs="bermuda", name="Bermuda", url=BERMUDA_URL,
+                        state=state, installed=installed, minimum=MIN_BERMUDA_FORK)
+    except Exception:  # only a notice: never fail setup over it
+        _LOGGER.exception("Could not check the installed Bermuda")
+
+
 async def async_setup_entry(hass, entry):
     """Set the integration from a configuration entry"""
     _LOGGER.info("async_setup_entry called")
     # After an unload (reload_code, an options change) this runs first, and async_setup inside it.
     await cycle_recorder.async_open(hass, _CODE_VERSION)
     await _start_engine(hass)
+
+    @callback
+    def _on_entry_change(change, changed) -> None:
+        """Any integration's config entry was added, removed or changed state."""
+        if changed.domain == "bermuda":
+            # Not halfway through a load: that changes no verdict, and Bermuda's own code reload has dropped its
+            # modules there, so asking for its API would import them on the event loop.
+            if change is not ConfigEntryChange.UPDATED or changed.state not in (
+                    ConfigEntryState.NOT_LOADED, ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS):
+                entry.async_create_background_task(hass, _check_bermuda(hass), "sextant check bermuda")
+        elif change is ConfigEntryChange.REMOVED and changed.domain in FAMILY[1:]:
+            # Its sensors are the core's again, and a setup makes them. Home Assistant says this last, with the
+            # add-on's registry entries already gone, so their names are free. Its code may be gone too: it cannot ask.
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    # Before the platforms: the sensor platform asks what the add-ons own, and must hear of one removed after that.
+    entry.async_on_unload(async_dispatcher_connect(hass, config_entries.SIGNAL_CONFIG_ENTRY_CHANGED, _on_entry_change))
     # (the sensor platform removes legacy duplicated-name entities as it sets up)
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_update_options))
@@ -11877,9 +12084,20 @@ async def async_setup_entry(hass, entry):
     if (stop := tag_battery.setup_frame_log(hass)) is not None:
         entry.async_on_unload(stop)
 
+    async def _on_hot_reload(event) -> None:
+        if event.data.get("domain") == "bermuda":
+            await _check_bermuda(hass)
+
+    entry.async_on_unload(hass.bus.async_listen("hot_reload", _on_hot_reload))
+    # In the background: neither setup nor Home Assistant's start waits for it.
+    entry.async_create_background_task(hass, _check_bermuda(hass), "sextant check bermuda")
+
     """Set up Sextant from a config entry."""
     ok = await async_setup(hass, entry)
     if ok:
+        # After the layout is loaded, so a code reload never shows an add-on an empty one.
+        hass.data.setdefault(DOMAIN, {})["api"] = api_mod.SextantApi(hass)
+
         async def _on_robot_source_change(event):
             await _ecovacs_source_changed(hass, event)
 

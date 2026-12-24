@@ -8,7 +8,7 @@ import types
 import sextant  # noqa: F401
 from sextant import sensor as sn
 from sextant import storage as st
-from sextant.const import ACCURACY_ENTITY_ID, GLOBAL_ENTITY_IDS, UNTRACKED_ENTITY_ID
+from sextant.const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, GLOBAL_ENTITY_IDS, HOLIDAY_ENTITY_ID, UNTRACKED_ENTITY_ID
 
 from conftest import make_hass
 from homeassistant.helpers import device_registry as dr
@@ -323,3 +323,35 @@ def test_a_list_layout_and_a_deleted_vacuum_do_not_break_robot_sensors(tmp_path,
     assert "sensor.vacuum_gone_sextant_room" not in hass.data["sextant_sensors"], "no sensors for a vacuum HA no longer has"
     st._bucket(hass)["layout"] = [{"floor": []}]            # a legacy list layout
     sn.ensure_sensors_for_entity(hass, "dog", {}, [])        # must not raise
+
+
+TOYBOX_IDS = {CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID}
+
+
+def _set_up_with_toybox(tmp_path, monkeypatch, *entries):
+    """The platform set up with these Pets Toybox entries: the ids it made that belong to no thing."""
+    hass = _hass(tmp_path, tracked=set())
+    hass.config_entries = types.SimpleNamespace(async_entries=lambda domain: list(entries) if domain == ADDON_TOYBOX else [])
+    _patch_bermuda(monkeypatch, hass)
+    reg = er.async_get(hass)
+    for entity_id in TOYBOX_IDS:
+        reg.add(entity_id, unique_id=entity_id.removeprefix("sensor."))
+    added, add = _added()
+    run(sn.async_setup_entry(hass, None, add))
+    assert {e.entity_id for e in added} == set(hass.data["sextant_sensors"])
+    assert TOYBOX_IDS <= set(reg.entities)   # the add-on moves these over itself, so the clean-up leaves them
+    return set(hass.data["sextant_sensors"])
+
+
+def test_with_a_toybox_entry_the_core_creates_neither_sensor(tmp_path, monkeypatch):
+    entry = types.SimpleNamespace(entry_id="toybox", disabled_by=None)
+    assert _set_up_with_toybox(tmp_path, monkeypatch, entry) == GLOBAL_ENTITY_IDS - TOYBOX_IDS
+
+
+def test_a_disabled_toybox_entry_still_keeps_the_core_from_making_copies(tmp_path, monkeypatch):
+    entry = types.SimpleNamespace(entry_id="toybox", disabled_by="user")
+    assert _set_up_with_toybox(tmp_path, monkeypatch, entry) == GLOBAL_ENTITY_IDS - TOYBOX_IDS
+
+
+def test_without_a_toybox_entry_the_core_creates_both_sensors(tmp_path, monkeypatch):
+    assert _set_up_with_toybox(tmp_path, monkeypatch) == GLOBAL_ENTITY_IDS

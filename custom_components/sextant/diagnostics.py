@@ -1,12 +1,11 @@
 """Download diagnostics: what an issue report needs, with no plan geometry, names or addresses."""
-import json
 import math
 import re
 import time
 
 import homeassistant.const as ha_const
 
-from . import bermuda_source, ws
+from . import bermuda_source, requires, ws
 from .const import ACCURACY_ENTITY_ID, DOMAIN
 from .storage import get_layout
 
@@ -33,18 +32,10 @@ def _age(now, ts):
     return None if ts is None else round(now - ts)
 
 
-def _bermuda_version(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            return str(json.load(f).get("version"))
-    except (OSError, ValueError, AttributeError):
-        return None
-
-
 async def async_get_config_entry_diagnostics(hass, entry):
     core = ws._core()   # read the globals through the module: the cycle rebinds them
     bermuda_version = await hass.async_add_executor_job(
-        _bermuda_version, hass.config.path("custom_components/bermuda/manifest.json"))
+        requires.read_manifest_version, hass.config.path("custom_components/bermuda/manifest.json"))
     now = time.time()   # after the await, so a cycle that ended meanwhile is not in the future
     layout = get_layout(hass)
     layout = layout if isinstance(layout, dict) else {}
