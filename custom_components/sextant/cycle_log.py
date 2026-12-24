@@ -129,9 +129,6 @@ class Scrubber:
         self._longest_first: list[tuple] = []
         self.add(secrets)
 
-    def __len__(self) -> int:
-        return len(self._known)
-
     def add(self, secrets) -> None:
         with self._lock:
             before = len(self._known)
@@ -263,9 +260,9 @@ class Recording:
         self._until = until
         self._max_bytes = max_mb * _MB
         self._on_close = on_close
-        self._queue: deque = deque()   # (time of the tick, line): not scrubbed yet, so never to be logged
-        self._last: dict[str, str] = {}   # name and arguments -> the last answer written whole
-        self._ids_known = len(scrubber)
+        # (time of the tick, line), or (time, tick number, name, arguments, answer) for a read. Not scrubbed yet, so never to be logged.
+        self._queue: deque = deque()
+        self._last: dict[tuple, str] = {}   # name and arguments -> the last answer, all as written: flush's own
         self._segment = 0
         self._writing = threading.Lock()
         self._ending = threading.Lock()
@@ -296,16 +293,7 @@ class Recording:
     def read(self, i, name, args, value) -> None:
         if name in _IDS_IN:
             self._scrubber.add(_IDS_IN[name](value))   # before the line is queued: a flush may be running
-        if len(self._scrubber) != self._ids_known:
-            # What was written under a name now replaced cannot be pointed back to: write every answer whole again.
-            self._ids_known = len(self._scrubber)
-            self._last.clear()
-        n, a, v = _dumps(name), _dumps(encode(args)), _dumps(_encode_answer(name, value))
-        if self._last.get(n + a) == v:
-            v = _SAME
-        else:
-            self._last[n + a] = v
-        self._put(f'{{"k":"read","i":{_dumps(i)},"n":{n},"a":{a},"v":{v}}}')
+        self._put(i, _dumps(name), _dumps(encode(args)), _dumps(_encode_answer(name, value)))
 
     @_while_open
     def layout(self, i, layout) -> None:
@@ -316,8 +304,18 @@ class Recording:
     def published(self, line: dict) -> None:
         self._put(_dumps({"k": "pub", **{k: encode(v) for k, v in line.items()}}))
 
-    def _put(self, line: str) -> None:
-        self._queue.append((self._t, line))
+    def _put(self, *line) -> None:
+        self._queue.append((self._t, *line))
+
+    def _written(self, i, *read) -> str:
+        """The line of a read, scrubbed. Whether it is "same" is decided here, on what goes to disk: an id
+        learned since the last one was written has changed the name its answer would be found under."""
+        n, a, v = map(self._scrubber.scrub, read)
+        if self._last.get((n, a)) == v:
+            v = _SAME
+        else:
+            self._last[n, a] = v
+        return f'{{"k":"read","i":{_dumps(i)},"n":{n},"a":{a},"v":{v}}}'
 
     @_guarded
     def flush(self) -> None:
@@ -331,7 +329,7 @@ class Recording:
                     break
             if not taken or self._discard:
                 return
-            text = "".join(self._scrubber.scrub(line) + "\n" for _t, line in taken)
+            text = "".join((self._scrubber.scrub(*line) if len(line) == 1 else self._written(*line)) + "\n" for _t, *line in taken)
             data = gzip.compress(text.encode(), 6)
             # Never back to an earlier file when the clock is set back: the files are read in order.
             self._segment = max(self._segment, int((taken[-1][0] - self._started) // 3600))
@@ -353,7 +351,6 @@ class Recording:
             self.closed = reason
         if self._discard:
             self._queue.clear()
-        self._last.clear()
         if reason != "stopped" and self._on_close is not None:
             try:
                 self._on_close(reason)
@@ -376,38 +373,54 @@ class Reader:
         self._before: dict = {}   # name and arguments -> the latest answer on a line before the current tick's
         self._layouts: list | None = None
 
-    def _segments(self):
-        """Each segment's lines, one segment in memory at a time."""
-        for name in sorted(n for n in os.listdir(self._folder) if n.endswith(".jsonl.gz")):
-            lines = []
-            try:
-                with gzip.open(os.path.join(self._folder, name), "rt", encoding="utf-8") as f:
-                    for line in f:
-                        lines.append(json.loads(line))
-            except (EOFError, zlib.error, gzip.BadGzipFile, ValueError):
-                _LOGGER.warning("%s was cut short: read up to the cut (%d lines)", name, len(lines))
-            yield lines
+    def _segments(self) -> list:
+        return sorted(n for n in os.listdir(self._folder) if n.endswith(".jsonl.gz"))
+
+    def _lines(self, name: str) -> list:
+        lines = []
+        try:
+            with gzip.open(os.path.join(self._folder, name), "rt", encoding="utf-8") as f:
+                for line in f:
+                    lines.append(json.loads(line))
+        except (EOFError, zlib.error, gzip.BadGzipFile, ValueError):
+            _LOGGER.warning("%s was cut short: read up to the cut (%d lines)", name, len(lines))
+        return lines
 
     def ticks(self):
         """The tick and push lines, in the order they were written."""
         self._before = {}
         written: dict = {}   # what a "same" line points at
-        for lines in self._segments():
+        for name in self._segments():
             self._inside = {}
-            for line in lines:
-                if line["k"] == "read":
-                    key = line["key"] = _dumps([line["n"], line["a"]])
-                    if line["v"] == {"same": True}:
-                        line["v"] = written[key]
-                    written[key] = line["v"]
-                    self._inside.setdefault((line["i"], key), line["v"])
-            for line in lines:
-                if line["k"] == "read":
-                    self._before[line["key"]] = line["v"]
-                elif line["k"] == "tick":
-                    yield line
-                elif line["k"] == "push":
-                    yield {**line, "a": decode(line["a"])}
+            yield from self._ticks_of(name, written)
+
+    # An hour of lines is large. Each segment is walked in a frame of its own, so it is let go before the next is loaded.
+    def _ticks_of(self, name: str, written: dict):
+        lines = self._lines(name)
+        for line in lines:
+            if line["k"] == "read":
+                key = line["key"] = _dumps([line["n"], line["a"]])
+                if line["v"] == {"same": True}:
+                    if key not in written:
+                        line["k"] = "lost"   # its answer is not in the recording: a miss, and the rest is still good
+                        self._miss(line["n"], decode(line["a"]))
+                        continue
+                    line["v"] = written[key]
+                written[key] = line["v"]
+                self._inside.setdefault((line["i"], key), line["v"])
+        for line in lines:
+            if line["k"] == "read":
+                self._before[line["key"]] = line["v"]
+            elif line["k"] == "tick":
+                yield line
+            elif line["k"] == "push":
+                yield {**line, "a": decode(line["a"])}
+
+    def _miss(self, name, args) -> None:
+        try:
+            self.misses[name, args] += 1
+        except TypeError:   # a list among the arguments cannot be a key
+            self.misses[name, repr(args)] += 1
 
     def answer(self, i, name, args, default):
         key = _dumps([name, encode(args)])
@@ -415,21 +428,21 @@ class Reader:
             return decode(self._inside[i, key])   # decoded each time: the engine may change what it is given
         if key in self._before:
             return decode(self._before[key])
-        self.misses[name, args] += 1
+        self._miss(name, args)
         return default
 
     def layout_at(self, i) -> dict | None:
         """The layout as it stood at the start of tick `i`."""
         if self._layouts is None:
             # shortcut: every layout of the recording in memory, look them up per segment if it is edited all day long
-            self._layouts = [(line["i"], line["v"]) for lines in self._segments() for line in lines if line["k"] == "layout"]
+            self._layouts = []
+            for name in self._segments():
+                self._layouts += [(line["i"], line["v"]) for line in self._lines(name) if line["k"] == "layout"]
         return next((decode(v) for at, v in reversed(self._layouts) if at <= i), None)
 
     def published(self):
-        for lines in self._segments():
-            for line in lines:
-                if line["k"] == "pub":
-                    yield {k: decode(v) for k, v in line.items()}
+        for name in self._segments():
+            yield from ({k: decode(v) for k, v in line.items()} for line in self._lines(name) if line["k"] == "pub")
 
 
 def folder_mb(root: str) -> float:

@@ -6,6 +6,8 @@ import re
 import stat
 import threading
 import types
+import weakref
+from collections import deque
 from datetime import datetime, timezone
 
 import pytest
@@ -233,6 +235,26 @@ def test_after_a_new_id_an_unchanged_answer_is_written_whole_again(tmp_path):
     rec.read(1, "state", (f"sensor.{_DEVICE_ID}",), {"s": "on"})
     rec.flush()
     assert [line["v"] for line in lines(tmp_path) if line["k"] == "read"] == [{"s": "on"}] * 2
+
+
+@pytest.mark.parametrize("how", ["from an answer", "from the caller"])
+def test_an_id_learned_while_a_repeat_is_queued_leaves_the_recording_readable(tmp_path, how):
+    scrubber = cycle_log.Scrubber([])
+    rec = cycle_log.Recording(str(tmp_path / "rec"), {"started": _START}, scrubber, until=_START + 9, max_mb=1)
+    entity = f"sensor.bermuda_{_DEVICE_ID.lower()}_x"
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.read(1, "state", (entity,), {"s": "on"})
+    rec.flush()   # nobody knows the id yet: this one goes out under its real name
+    rec.tick(2, "cycle", _START + 1, 1.0)
+    rec.read(2, "state", (entity,), {"s": "on"})
+    if how == "from an answer":
+        rec.read(2, "bermuda.async_get_tracked_devices", (), {_DEVICE_ID.lower(): {"slug": "x", "unique_id": None}})
+    else:
+        scrubber.add([_DEVICE_ID])
+    rec.flush()
+    stand_in = json.loads(scrubber.scrub(json.dumps(entity)))
+    r = reader(tmp_path)
+    assert [r.answer(line["i"], "state", (stand_in,), None) for line in r.ticks()] == [None, {"s": "on"}]
 
 
 # --- the recording ----------------------------------------------------------- #
@@ -481,6 +503,60 @@ def test_an_answer_in_a_later_segment_than_its_tick_is_known_to_later_ticks(tmp_
     rec.flush()
     r = reader(tmp_path)
     assert [r.answer(line["i"], "state", ("sensor.x",), None) for line in r.ticks()] == [None, None, "late"]
+
+
+def write_segment(tmp_path, number, *rows):
+    (tmp_path / "rec").mkdir(exist_ok=True)
+    (tmp_path / "rec" / "header.json").write_text("{}")
+    (tmp_path / "rec" / f"{number:04d}.jsonl.gz").write_bytes(gzip.compress("".join(json.dumps(row) + "\n" for row in rows).encode()))
+
+
+def test_a_same_line_without_its_answer_is_a_miss_and_the_rest_is_read(tmp_path):
+    def tick(i):
+        return {"k": "tick", "i": i, "n": "cycle", "t": _START, "m": 0.0}
+
+    def read(i, args, v):
+        return {"k": "read", "i": i, "n": "state", "a": cycle_log.encode(args), "v": v}
+
+    write_segment(tmp_path, 0, tick(1), read(1, ("x",), {"same": True}), read(1, (["a", "list"],), {"same": True}),
+                  tick(2), read(2, ("x",), "on"), read(2, ("x",), {"same": True}))
+    r = reader(tmp_path)
+    ticks = r.ticks()
+    next(ticks)
+    assert r.misses["state", ("x",)] == 1 and sum(r.misses.values()) == 2
+    assert r.answer(1, "state", ("x",), "default") == "default"
+    next(ticks)
+    assert r.answer(2, "state", ("x",), None) == "on"
+
+
+@pytest.mark.parametrize("walk", ["ticks", "published", "layout_at"])
+def test_a_segment_is_let_go_before_the_next_is_loaded(tmp_path, monkeypatch, walk):
+    for n in range(4):
+        write_segment(tmp_path, n, {"k": "tick", "i": n, "n": "cycle", "t": _START, "m": 0.0},
+                      {"k": "read", "i": n, "n": "state", "a": {"__t": ["x"]}, "v": n},
+                      {"k": "layout", "i": n, "v": {}}, {"k": "pub", "t": _START})
+    r = reader(tmp_path)
+    made, alive_at_open = [], []
+
+    class Line(dict):   # a plain dictionary takes no weak reference
+        pass
+
+    def loads(text):
+        line = Line(json.loads(text))
+        made.append(weakref.ref(line))
+        return line
+
+    def opened(*args, **kwargs):
+        alive_at_open.append(sum(ref() is not None for ref in made))
+        return gzip.open(*args, **kwargs)
+
+    monkeypatch.setattr(cycle_log, "json", types.SimpleNamespace(loads=loads, dumps=json.dumps))
+    monkeypatch.setattr(cycle_log, "gzip", types.SimpleNamespace(open=opened, BadGzipFile=gzip.BadGzipFile))
+    if walk == "layout_at":
+        r.layout_at(3)
+    else:
+        deque(getattr(r, walk)(), maxlen=0)
+    assert len(made) == 16 and alive_at_open == [0, 0, 0, 0]
 
 
 def test_the_reader_gives_the_layout_of_a_tick_and_what_was_published(tmp_path):
