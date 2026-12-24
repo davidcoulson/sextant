@@ -97,7 +97,7 @@ from .storage import (
     migrate_legacy,
     save_layout,
 )
-from .const import BERMUDA_URL, MIN_BERMUDA_FORK
+from .const import BERMUDA_FEATURES, BERMUDA_URL, MIN_BERMUDA_FORK
 from .const import ACCURACY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
 from . import history as history_mod
 from . import habits as habits_mod
@@ -11834,17 +11834,22 @@ async def _start_engine(hass):
 
 
 async def _check_bermuda(hass) -> None:
-    """Say in Repairs when Bermuda is missing, or is the fork at a version older than Sextant reads."""
+    """Say in Repairs when Bermuda is missing, or is the fork without a feature Sextant reads."""
     try:
-        present = bool(hass.config_entries.async_entries("bermuda"))
-        installed = None
-        # Only the fork has the API module. The original Bermuda has its own version numbers and gets no notice.
-        if present and bermuda_source._bermuda_api() is not None:
-            installed = await hass.async_add_executor_job(
-                requires.read_manifest_version, hass.config.path("custom_components/bermuda/manifest.json"))
+        # Only for the notice's text. Read first, so nothing changes between the verdict and the notice.
+        installed = await hass.async_add_executor_job(
+            requires.read_manifest_version, hass.config.path("custom_components/bermuda/manifest.json"))
+        api = bermuda_source._bermuda_api()
+        if not hass.config_entries.async_entries("bermuda"):
+            state = "missing"
+        # Only the fork has the API module; the original Bermuda gets no notice. Judged by what the loaded
+        # code offers: the version on disk may not be loaded yet, or not be a release's.
+        elif api is not None and not BERMUDA_FEATURES <= bermuda_source._features(api):
+            state = "too_old"
+        else:
+            state = "ok"
         requires.report(hass, domain=DOMAIN, needs="bermuda", name="Bermuda", url=BERMUDA_URL,
-                        state=requires.verdict(present, installed, MIN_BERMUDA_FORK),
-                        installed=installed, minimum=MIN_BERMUDA_FORK)
+                        state=state, installed=installed, minimum=MIN_BERMUDA_FORK)
     except Exception:  # only a notice: never fail setup over it
         _LOGGER.exception("Could not check the installed Bermuda")
 
@@ -11864,11 +11869,14 @@ async def async_setup_entry(hass, entry):
     if (stop := tag_battery.setup_frame_log(hass)) is not None:
         entry.async_on_unload(stop)
 
-    async def _on_hot_reload(event) -> None:
-        if event.data.get("domain") == "bermuda":
+    async def _on_bermuda_change(event) -> None:
+        # hot_reload names the integration in "domain", component_loaded in "component".
+        if "bermuda" in (event.data.get("domain"), event.data.get("component")):
             await _check_bermuda(hass)
 
-    entry.async_on_unload(hass.bus.async_listen("hot_reload", _on_hot_reload))
+    entry.async_on_unload(hass.bus.async_listen("hot_reload", _on_bermuda_change))
+    # Bermuda added, or set up, after Sextant.
+    entry.async_on_unload(hass.bus.async_listen("component_loaded", _on_bermuda_change))
     # In the background: neither setup nor Home Assistant's start waits for it.
     entry.async_create_background_task(hass, _check_bermuda(hass), "sextant check bermuda")
 

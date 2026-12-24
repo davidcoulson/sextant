@@ -10,8 +10,12 @@ OPTION_UPDATE_INTERVAL = "update_interval"
 # fast enough for presence automations while cutting recompute volume ~15x.
 DEFAULT_UPDATE_INTERVAL = 15
 
-# The first release of the Bermuda fork with every feature Sextant reads (bermuda_source.py); the last to
-# arrive was rssi_history_columns. Raise it when Sextant starts to read a newer one.
+# The features of the Bermuda fork's API that Sextant reads: a loaded fork without one of them is too old.
+BERMUDA_FEATURES = frozenset({
+    "device_management", "rssi_history", "rssi_history_columns", "rssi_offsets", "scanner_ranging", "scanners",
+    "tile_identity", "tracked_devices", "tracked_only",
+})
+# The first release with all of them, which the notice says to update to. Raise it with the list above.
 MIN_BERMUDA_FORK = "2026.12.16.1"
 BERMUDA_URL = "https://github.com/davidcoulson/bermuda"
 
