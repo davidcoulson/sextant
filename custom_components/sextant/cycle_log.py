@@ -26,12 +26,17 @@ from collections import Counter, deque
 _LOGGER = logging.getLogger(__name__)
 
 _MB = 1024 * 1024
+_MAX_QUEUED = 256 * _MB   # characters waiting for the disk, before the recording gives up rather than eat the memory
 _SAME = '{"same":true}'
 # A dictionary that looks like one of the format's own marks is written as pairs, or it would be read back as the mark.
 _MARKS = {"__t", "__s", "__d", "same"}
 
 
 # --- the encoding ------------------------------------------------------------ #
+
+
+class NotPlain(TypeError):
+    """Its message names a type, never a value."""
 
 
 def encode(value, as_text=False):
@@ -52,7 +57,7 @@ def encode(value, as_text=False):
     if as_text:
         # Bytes as hex: their own text (b'\xa0...') would hide an id from the scrubber.
         return value.hex() if isinstance(value, (bytes, bytearray)) else str(value)
-    raise TypeError(f"A recording cannot hold a {type(value).__name__}")
+    raise NotPlain(f"A recording cannot hold a {type(value).__name__}")
 
 
 def decode(value):
@@ -81,7 +86,7 @@ def _encode_answer(name: str, value):
         return _encode_state(value)
     if name == "states":
         return [_encode_state(st) for st in value]
-    return encode(value)
+    return encode(value, as_text=name == "device_trackers")   # another integration's attributes too
 
 
 def _dumps(value) -> str:
@@ -91,27 +96,56 @@ def _dumps(value) -> str:
 # --- the scrubber ------------------------------------------------------------ #
 
 _MIN_ID = 8   # shorter than this is a word, not an id
-_NO_SEPARATORS = dict.fromkeys(map(ord, ":-_"))
+_BETWEEN = r'[^0-9a-zA-Z"\\]{0,3}'   # what may stand between two characters of an id; never what ends or escapes a JSON string
+_NO_SEPARATORS = {n: None for n in range(0x20, 0x7F) if not chr(n).isalnum() and chr(n) not in '"\\'}
 # Bermuda's own prefix on an address. The id is what follows: an accessory without a name is called by it alone.
 _PREFIX = re.compile(r"^(?:findmy|tile)_")
+# The slug Bermuda gives a device without a name, which is its id.
+_PLACEHOLDER = re.compile(r"bermuda_((?:_?[0-9a-f]){12,})")
 
 
 def _bare(text: str) -> str:
     return re.sub(r"[^0-9a-z]", "", text)
 
 
+def _canonical(secret) -> str:
+    """The id in lower case, without Bermuda's prefix and without what stands around it."""
+    low = str(secret).lower()
+    if len(_bare(_PREFIX.sub("", low))) >= _MIN_ID:
+        low = _PREFIX.sub("", low)
+    return re.sub(r"^[^0-9a-z]+|[^0-9a-z]+$", "", low)
+
+
 def _pattern(low: str) -> re.Pattern:
-    """`low` in any letter case, with any `:`, `-` or `_` between its characters. Other characters of
-    its own (a base64 id's + or /) match as they are, as JSON escapes them, or as a slug's `_`."""
+    """`low` in any letter case, with up to three other characters between any two of its own. Characters of its
+    own that are no letter or digit (a base64 id's + or /) match as they are, as JSON escapes them, or as those."""
     out, last = [], ""
     for part in re.findall(r"[0-9a-z]|[^0-9a-z]+", low):
-        if not _bare(part):
-            escaped = json.dumps(part)[1:-1]
-            out.append(f"(?:{re.escape(part)}|{re.escape(escaped)}|[:_-]*)")
+        if _bare(part):
+            out.append(_BETWEEN + part if _bare(last) else part)
+        elif re.fullmatch(_BETWEEN, part) and part.isascii():
+            out.append(_BETWEEN)
         else:
-            out.append("[:_-]*" + part if _bare(last) else part)
+            out.append(f"(?:{re.escape(part)}|{re.escape(json.dumps(part)[1:-1])}|{_BETWEEN})")
         last = part
     return re.compile("".join(out), re.IGNORECASE)
+
+
+def _probe(low: str) -> str:
+    """The longest piece of the id that reads the same in a line of JSON once the separators are squeezed out of both."""
+    return max((_bare(piece) for piece in re.split(r'["\\]|[^\x20-\x7e]', low)), key=len)
+
+
+def _placeholder_ids(text: str) -> set:
+    """The ids in Bermuda's placeholder names. Where the hex digits end is a guess (the name may go on with a suffix
+    of its own), so each place they may end is taken."""
+    low, out = text.lower(), set()
+    for found in _PLACEHOLDER.finditer(low):
+        groups = found[1].strip("_").split("_")
+        if low[found.end():found.end() + 1].isalnum():
+            groups.pop()   # the start of a word: the "be" of _bermuda_tracker
+        out |= {"_".join(groups[:n]) for n in range(1, len(groups) + 1) if len("".join(groups[:n])) >= 12}
+    return out
 
 
 class Scrubber:
@@ -133,19 +167,18 @@ class Scrubber:
         with self._lock:
             before = len(self._known)
             for secret in secrets:
-                low = "" if secret is None else str(secret).lower()
-                if len(_bare(_PREFIX.sub("", low))) >= _MIN_ID:
-                    low = _PREFIX.sub("", low)
-                low = re.sub(r"^[^0-9a-z]+|[^0-9a-z]+$", "", low)
-                bare = _bare(low)
-                if low in self._known or len(bare) < _MIN_ID:
+                low = "" if secret is None else _canonical(secret)
+                if low in self._known or len(_bare(low)) < _MIN_ID:
                     continue
-                probe = max(re.split(r"[^0-9a-z:_-]+", low), key=len).translate(_NO_SEPARATORS)
-                stand_in = "h_" + hmac.new(self._key, bare.encode(), hashlib.sha256).hexdigest()[:16]
-                self._known[low] = (probe, _pattern(low), stand_in)
+                self._known[low] = (_probe(low), _pattern(low), self.stand_in(secret))
             if len(self._known) != before:
                 # Longest first: an id that holds a shorter one must go whole.
                 self._longest_first = [self._known[k] for k in sorted(self._known, key=lambda k: -len(_bare(k)))]
+
+    def stand_in(self, secret) -> str:
+        """The name of one id, whatever its length."""
+        text = _bare(_canonical(secret)) or str(secret)
+        return "h_" + hmac.new(self._key, text.encode(), hashlib.sha256).hexdigest()[:16]
 
     def scrub(self, line: str) -> str:
         """The line of JSON with every known id replaced, in keys and values alike."""
@@ -216,6 +249,10 @@ _IDS_IN = {
 }
 
 
+def _chars(line) -> int:
+    return sum(len(text) for text in line if isinstance(text, str))
+
+
 def _open_private(path: str, flags: int):
     return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | flags, 0o600), "ab")
 
@@ -248,12 +285,13 @@ class Recording:
 
     Making one writes its header, so that too belongs in an executor thread. `on_close(reason)` is
     called when it stops by itself, from whichever thread noticed: the loop's for "time", flush's for "size".
-    After "time" or `close()`, one more `flush` writes what was queued; after "size" or "error" nothing is written.
+    After "time" or `close()`, one more `flush` writes what was queued; after "size", "overload" (the disk does
+    not keep up) or "error" nothing is written.
     """
 
     def __init__(self, folder: str, header: dict, scrubber: Scrubber, *, until: float, max_mb: int, on_close=None):
         self.closed: str | None = None
-        self._discard = False   # closed for a reason that lets nothing more be written
+        self._discard = False   # nothing more may be written, whatever it was closed for
         self._folder = folder
         self._scrubber = scrubber
         self._started = self._t = header["started"]
@@ -264,6 +302,9 @@ class Recording:
         self._queue: deque = deque()
         self.queued = 0   # lines ever queued, and of those the ones taken by a flush
         self._taken = 0
+        self._chars_queued = 0    # ever: counted on the loop, and the next by flush
+        self._chars_written = 0
+        self._held: dict[int, set] = {}   # of the latest ticks: the reads already queued, as (name, arguments)
         self._last: dict[tuple, str] = {}   # name and arguments -> the last answer, all as written: flush's own
         self._segment = 0
         self._writing = threading.Lock()
@@ -295,12 +336,37 @@ class Recording:
     def read(self, i, name, args, value) -> None:
         if name in _IDS_IN:
             self._scrubber.add(_IDS_IN[name](value))   # before the line is queued: a flush may be running
-        self._put(i, _dumps(name), _dumps(encode(args)), _dumps(_encode_answer(name, value)))
+        if i is not None:
+            held = self._held.setdefault(i, set())
+            if len(self._held) > 64:   # far more than are ever under way at once
+                del self._held[next(iter(self._held))]
+            if name in _IDS_IN and (name, repr(args)) in held:   # see skip()
+                return
+            held.add((name, repr(args)))
+        try:
+            if name == "store.layout":
+                value = self._without_ids(value)
+            line = (_dumps(name), _dumps(encode(args)), _dumps(_encode_answer(name, value)))
+        except Exception as err:  # noqa: BLE001 - its text may quote the answer
+            why = str(err) if isinstance(err, NotPlain) else type(err).__name__
+            raise TypeError(f"The answer of {name} cannot be recorded: {why}") from None
+        self._put(i, *line)
+
+    def skip(self, i, name, args) -> bool:
+        """Whether this tick already has the answer to this: the reader gives the first one it finds, so a second is
+        never needed. Not of the answers that carry ids: `read` learns from each before it drops it."""
+        return name not in _IDS_IN and (name, repr(args)) in self._held.get(i, ())
+
+    def _without_ids(self, layout):
+        """The layout with a stand-in for each of its device ids, those too short for the scrubber included."""
+        if not isinstance(layout, dict) or not isinstance(ids := layout.get("thing_ids"), dict):
+            return layout
+        return {**layout, "thing_ids": {slug: i and self._scrubber.stand_in(i) for slug, i in ids.items()}}
 
     @_while_open
     def layout(self, i, layout) -> None:
         self._scrubber.add(_layout_ids(layout))
-        self._put(_dumps({"k": "layout", "i": i, "v": encode(layout)}))
+        self._put(_dumps({"k": "layout", "i": i, "v": encode(self._without_ids(layout))}))
 
     @_while_open
     def published(self, line: dict) -> None:
@@ -310,15 +376,19 @@ class Recording:
     def _put(self, *line) -> None:
         self._queue.append((self._t, *line))
         self.queued += 1
+        self._chars_queued += _chars(line)
+        if self._chars_queued - self._chars_written > _MAX_QUEUED:
+            self._end("overload")
 
-    def _written(self, i, *read) -> str:
+    def _written(self, last: dict, i, *read) -> str:
         """The line of a read, scrubbed. Whether it is "same" is decided here, on what goes to disk: an id
-        learned since the last one was written has changed the name its answer would be found under."""
+        learned since the last one was written has changed the name its answer would be found under.
+        `last` takes what is new: it counts only once this batch is on the disk."""
         n, a, v = map(self._scrubber.scrub, read)
-        if self._last.get((n, a)) == v:
+        if last.get((n, a), self._last.get((n, a))) == v:
             v = _SAME
         else:
-            self._last[n, a] = v
+            last[n, a] = v
         return f'{{"k":"read","i":{_dumps(i)},"n":{n},"a":{a},"v":{v}}}'
 
     @_guarded
@@ -335,28 +405,45 @@ class Recording:
                 self._taken += 1
             if not taken or self._discard:
                 return
-            text = "".join((self._scrubber.scrub(*line) if len(line) == 1 else self._written(*line)) + "\n" for _t, *line in taken)
-            data = gzip.compress(text.encode(), 6)
-            # Never back to an earlier file when the clock is set back: the files are read in order.
-            self._segment = max(self._segment, int((taken[-1][0] - self._started) // 3600))
-            with _open_private(os.path.join(self._folder, f"{self._segment:04d}.jsonl.gz"), os.O_APPEND) as f:
-                f.write(data)
-            self._bytes += len(data)
-        if self._bytes >= self._max_bytes:
+            try:
+                self._write(taken)
+            except Exception:
+                self._discard = True   # part of it may be on the disk: a later batch would not fit after it
+                raise
+            # shortcut: checked after the write, so a recording ends up to one batch over its limit; check before it if that ever matters
+            if full := self._bytes >= self._max_bytes:
+                self._discard = True
+        if full:
             self._end("size")
 
+    def _write(self, taken: list) -> None:
+        for _t, *line in taken:   # a Bermuda that tells no ids, or a device gone before it was asked, still names itself
+            for text in line:
+                if isinstance(text, str) and (ids := _placeholder_ids(text)):
+                    self._scrubber.add(ids)
+        last: dict = {}
+        text = "".join((self._scrubber.scrub(*line) if len(line) == 1 else self._written(last, *line)) + "\n" for _t, *line in taken)
+        data = gzip.compress(text.encode(), 6)
+        # Never back to an earlier file when the clock is set back: the files are read in order.
+        self._segment = max(self._segment, int((taken[-1][0] - self._started) // 3600))
+        with _open_private(os.path.join(self._folder, f"{self._segment:04d}.jsonl.gz"), os.O_APPEND) as f:
+            f.write(data)
+        self._bytes += len(data)
+        self._last.update(last)
+        self._chars_written += sum(_chars(line) for _t, *line in taken)
+
     def close(self, reason: str = "stopped") -> None:
-        """Stop it from outside. The next flush still writes what is queued, unless the reason is "error"."""
+        """Stop it from outside. The next flush still writes what is queued, unless the reason is "size", "overload" or "error"."""
         self._end(reason)
 
     def _end(self, reason: str) -> None:
         with self._ending:
+            if reason in ("size", "overload", "error"):
+                self._discard = True
+                self._queue.clear()
             if self.closed:
                 return
-            self._discard = reason in ("size", "error")
             self.closed = reason
-        if self._discard:
-            self._queue.clear()
         if reason != "stopped" and self._on_close is not None:
             try:
                 self._on_close(reason)

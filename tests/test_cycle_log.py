@@ -241,7 +241,7 @@ def test_after_a_new_id_an_unchanged_answer_is_written_whole_again(tmp_path):
 def test_an_id_learned_while_a_repeat_is_queued_leaves_the_recording_readable(tmp_path, how):
     scrubber = cycle_log.Scrubber([])
     rec = cycle_log.Recording(str(tmp_path / "rec"), {"started": _START}, scrubber, until=_START + 9, max_mb=1)
-    entity = f"sensor.bermuda_{_DEVICE_ID.lower()}_x"
+    entity = f"sensor.tag_{_DEVICE_ID.lower()}_x"
     rec.tick(1, "cycle", _START, 0.0)
     rec.read(1, "state", (entity,), {"s": "on"})
     rec.flush()   # nobody knows the id yet: this one goes out under its real name
@@ -587,3 +587,126 @@ def test_the_folders_size(tmp_path):
     (tmp_path / "a").mkdir()
     (tmp_path / "a" / "f").write_bytes(b"x" * 1024 * 512)
     assert math.isclose(cycle_log.folder_mb(str(tmp_path)), 0.5)
+
+
+# --- what may never be written, and when it must stop ------------------------- #
+
+
+@pytest.mark.parametrize("own", ["7", "x-1", 1234567])
+def test_a_layout_id_of_any_length_is_replaced(tmp_path, own):
+    rec = recording(tmp_path)
+    layout = {"thing_ids": {"tag": own, "phone": _DEVICE_ID, "none": None}, "floor": []}
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.layout(1, layout)
+    rec.read(1, "store.layout", (), layout)
+    rec.read(1, "tags.levels_now", (), {"id": _DEVICE_ID.lower()})
+    rec.flush()
+    found = lines(tmp_path)
+    ids = found[1]["v"]["thing_ids"]
+    assert found[2]["v"]["thing_ids"] == ids and layout["thing_ids"]["tag"] == own
+    assert re.fullmatch(r"h_[0-9a-f]{16}", ids["tag"]) and ids["none"] is None
+    assert found[3]["v"] == {"id": ids["phone"]}   # one device, one name
+
+
+_UUID = "-".join((_DEVICE_ID[:8], _DEVICE_ID[8:12], _DEVICE_ID[12:16], _DEVICE_ID[16:20], _DEVICE_ID[20:]))
+
+
+@pytest.mark.parametrize("written", [
+    _UUID.replace("-", "_-"), _UUID.replace("-", " - "), ":".join(_PAIRS), "-:".join(_PAIRS), ". .".join(_PAIRS), "/".join(_PAIRS).lower(),
+    " ".join(_DEVICE_ID), _UUID.lower().replace("-", ""), "{" + _UUID + "}", ", ".join(_PAIRS),
+])
+@pytest.mark.parametrize("taught", [_DEVICE_ID, _UUID, ":".join(_PAIRS).lower()])
+def test_an_id_is_found_with_any_few_separators(written, taught):
+    scrubber = cycle_log.Scrubber([taught])
+    text = json.dumps({"note": f"x {written} y", written: 1}, ensure_ascii=False)
+    out = json.loads(scrubber.scrub(text))
+    assert re.sub(r"[^0-9a-z]", "", _DEVICE_ID.lower()) not in re.sub(r"[^0-9a-z]", "", json.dumps(out, ensure_ascii=False).lower())
+
+
+def test_an_id_is_not_put_together_from_two_values():
+    line = json.dumps([_DEVICE_ID[:16], _DEVICE_ID[16:]])
+    assert cycle_log.Scrubber([_DEVICE_ID]).scrub(line) == line
+
+
+@pytest.mark.parametrize("name", [
+    f"device_tracker.bermuda_{_OTHER_ID}_bermuda_tracker", f"sensor.bermuda_{_OTHER_ID}_distance",
+    "sensor.bermuda_" + "_".join(_OTHER_ID[i:i + 2] for i in range(0, 32, 2)) + "_area", f"sensor.bermuda_{_OTHER_ID}"])
+def test_an_id_in_a_name_bermuda_made_is_learned_from_the_line(tmp_path, name):
+    rec = recording(tmp_path)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.read(1, "state", ("sensor.first",), {"s": f"near {_OTHER_ID}"})   # queued before the name that teaches it
+    rec.read(1, "entity_ids", ("sensor",), [name])
+    rec.flush()
+    assert_absent(tmp_path, _OTHER_ID)
+
+
+def test_an_answer_is_recorded_once_a_tick(tmp_path):
+    rec = recording(tmp_path)
+    devices = {_DEVICE_ID: {"slug": "a", "unique_id": None}}
+    for i in (1, 2):
+        rec.tick(i, "cycle", _START + i, 0.0)
+        assert not rec.skip(i, "state", ("sensor.x",))
+        rec.read(i, "state", ("sensor.x",), {"s": "on"})
+        assert rec.skip(i, "state", ("sensor.x",)) and not rec.skip(i, "state", ("sensor.y",))
+        rec.read(i, "bermuda.async_get_tracked_devices", (), devices)
+        # Asked again: an id that is new in the answer is learned all the same.
+        assert not rec.skip(i, "bermuda.async_get_tracked_devices", ())
+        rec.read(i, "bermuda.async_get_tracked_devices", (), {_OTHER_ID: {"slug": "b", "unique_id": None}})
+    assert not rec.skip(None, "state", ("sensor.x",))
+    rec.read(2, "tags.levels_now", (), _OTHER_ID)
+    rec.flush()
+    assert [line.get("n") for line in lines(tmp_path) if line["k"] == "read"] == ["state", "bermuda.async_get_tracked_devices"] * 2 + ["tags.levels_now"]
+    assert_absent(tmp_path, _DEVICE_ID, _OTHER_ID)
+    for i in range(3, 1000):
+        rec.read(i, "state", ("sensor.x",), {"s": "on"})
+    assert len(rec._held) <= 64
+
+
+def test_a_disk_that_does_not_keep_up_ends_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(cycle_log, "_MAX_QUEUED", 10_000)
+    reasons = []
+    rec = recording(tmp_path, on_close=reasons.append)
+    for i in range(20):   # as much again as the limit, but written in time
+        rec.read(i, "state", ("sensor.x",), "x" * 1000)
+        rec.flush()
+    assert rec.closed is None
+    before = len(lines(tmp_path))
+    for i in range(20, 40):
+        rec.read(i, "state", ("sensor.x",), "x" * 1000)
+    assert reasons == ["overload"] and not rec._queue
+    rec.flush()
+    assert len(lines(tmp_path)) == before
+
+
+@pytest.mark.parametrize("why", ["disk", "size"])
+def test_nothing_follows_a_batch_that_failed_or_filled_it(tmp_path, monkeypatch, why):
+    """Also when it was closed by hand while that batch was being written."""
+    rec = recording(tmp_path, max_mb=100 if why == "disk" else 0)
+    compress = gzip.compress
+
+    def closing(*a):
+        rec.close()
+        rec.read(9, "state", ("sensor.late",), 1)   # ignored
+        if why == "disk":
+            raise OSError("disk full")
+        return compress(*a)
+    for n in (1, 2):
+        rec.read(n, "state", (f"sensor.{n}",), n)
+    monkeypatch.setattr(cycle_log.gzip, "compress", closing)
+    rec.flush(1)
+    monkeypatch.setattr(cycle_log.gzip, "compress", compress)
+    after = lines(tmp_path)
+    rec.flush()
+    assert lines(tmp_path) == after and len(after) == (0 if why == "disk" else 1)
+    assert len(rec._last) == len(after)   # an answer that never reached the disk is nothing to point at
+
+
+@pytest.mark.parametrize("name", ["tags.levels_now", "store.layout"])
+def test_the_error_names_the_reader_and_not_the_answer(tmp_path, caplog, name):
+    class Thing:
+        def __repr__(self):
+            return _DEVICE_ID
+
+    rec = recording(tmp_path)
+    rec.read(1, name, (), {"thing_ids": {}, "odd": {_DEVICE_ID: Thing()}})
+    assert rec.closed == "error" and name in caplog.text and _DEVICE_ID not in caplog.text
