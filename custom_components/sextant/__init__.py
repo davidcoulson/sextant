@@ -104,6 +104,7 @@ from . import habits as habits_mod
 from . import bermuda_source
 from . import tag_battery
 from . import activity as activity_mod
+from . import api as api_mod
 from . import layout_check
 from . import election_log
 from . import robots as robots_mod
@@ -2836,6 +2837,7 @@ async def _cycle_once(hass):
             await process_entities(hass, new_global_data, cycle=(layout, version))
             _cycle_last.update(at=time.time(), ms=round((time.perf_counter() - started) * 1000.0))
         async_dispatcher_send(hass, SIGNAL_BPS_UPDATE, _push_payload(hass))
+        api_mod.run_after_cycle(hass)
 
     except Exception as e:  # noqa: BLE001 - one bad cycle must not end the loop
         # Loudly, and with the traceback. This used to log "Error executing
@@ -11275,6 +11277,7 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
         for key in [k for k in hass.data if str(k).startswith("sextant_")
                     and k not in ("sextant_views_registered", "sextant_stop_listeners", "sextant_reloading",
                                   "sextant_reload_blocked", cycle_recorder.LOCK, cycle_recorder.STOPS,
+                                  api_mod.AFTER_CYCLE,  # the add-ons stay loaded and register once
                                   "sextant_started_requirements")]:  # installed only at a restart
             hass.data.pop(key, None)
         hass.data.pop(DOMAIN, None)
@@ -11709,6 +11712,7 @@ async def async_remove_config_entry_device(hass: HomeAssistant, entry, device_en
 async def async_unload_entry(hass: HomeAssistant, entry):
     """Remove a configuration entry"""
     _LOGGER.info("Attempting to offload platforms for entry: %s", entry.entry_id)
+    hass.data.get(DOMAIN, {}).pop("api", None)   # first: an add-on must not read an engine being taken down
 
     # The robot timer first: a pass must not publish into platforms torn down below.
     if stop_robots := hass.data.get("sextant_robot_tick_stop"):
@@ -11886,6 +11890,9 @@ async def async_setup_entry(hass, entry):
     """Set up Sextant from a config entry."""
     ok = await async_setup(hass, entry)
     if ok:
+        # After the layout is loaded, so a code reload never shows an add-on an empty one.
+        hass.data.setdefault(DOMAIN, {})["api"] = api_mod.SextantApi(hass)
+
         async def _on_robot_source_change(event):
             await _ecovacs_source_changed(hass, event)
 
