@@ -171,13 +171,17 @@ Things page).
 time, so that a change to Sextant can be tried on real days later. It is for
 development, and only an administrator can call it.
 
-- It reloads Sextant to start, and stops by itself after `hours` (1 to 72, 24
+- It reloads Sextant's code from disk to start, so an installed update is loaded
+  too. It stops by itself after `hours` (1 to 72, 24
   unless you say otherwise) or once the recording holds `max_mb` megabytes (16
   to 8192, 2048 unless you say otherwise). A notification says when it has ended.
 - Each recording is a folder in `config/sextant_cycle_log`. A restart before the
   time is over starts a new one. Sextant never deletes them, and does not start
   another while the folder holds more than 8192 MB.
-- To stop early, call it with `stop: true`.
+- To stop early, call it with `stop: true`. It also stops, with a notification, if
+  the disk cannot keep up or something fails.
+- That folder is inside Home Assistant's config folder, so every backup includes
+  the recordings, at their full size, until you delete them.
 
 A recording holds where people were, minute by minute, and where the house is.
 The ids of phones and watches are replaced, but names are not: do not share it.

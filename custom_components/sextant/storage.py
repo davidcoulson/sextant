@@ -9,8 +9,8 @@ Being under ``www/`` also made them readable unauthenticated via ``/local/``.
 Both now live in Home Assistant's ``Store`` (``config/.storage/``):
 ``Store.async_save`` writes atomically (temp file + ``os.replace`` — the live
 file is never truncated), and ``.storage`` is not web-served. This module is
-the single owner of that data and imports nothing from the rest of the package
-(so both ``__init__`` and ``calibration`` can import it without a cycle).
+the single owner of that data and imports only ``world`` and ``const`` from the
+package (so both ``__init__`` and ``calibration`` can import it without a cycle).
 """
 from . import world
 from .const import DOMAIN

@@ -253,7 +253,7 @@
     },
     "record_cycles": {
       "name": "Record cycles",
-      "description": "Write down everything Sextant's positioning reads, for a set time, so a change can be tried on it later. Reloads Sextant to start. The files hold where people were: do not share them.",
+      "description": "Write down everything Sextant's positioning reads, for a set time, so a change can be tried on it later. Reloads Sextant's code from disk to start, so an installed update is loaded too. The files hold where people were: do not share them.",
       "fields": {
         "hours": {
           "name": "Hours",
