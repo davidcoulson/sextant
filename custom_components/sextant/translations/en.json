@@ -28,12 +28,16 @@
   },
   "issues": {
     "needs_missing": {
-      "title": "{name} is not installed",
-      "description": "Sextant needs {name}. Install it from [the Marketplace]({url})."
+      "title": "{name} is not set up",
+      "description": "Sextant needs {name}. Install it from [the Marketplace]({url}), then add it under Settings > Devices & services."
     },
     "needs_too_old": {
       "title": "{name} is older than Sextant needs",
       "description": "{name} {installed} is installed. Update to {minimum} or later from [the Marketplace]({url})."
+    },
+    "needs_not_loaded": {
+      "title": "{name} needs a restart",
+      "description": "{name} {installed} is downloaded but not running yet. Restart Home Assistant to load it."
     },
     "dead_receiver": {
       "title": "Proxy {name} is offline",

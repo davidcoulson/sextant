@@ -11845,7 +11845,10 @@ async def _check_bermuda(hass) -> None:
         # Only the fork has the API module; the original Bermuda gets no notice. Judged by what the loaded
         # code offers: the version on disk may not be loaded yet, or not be a release's.
         elif api is not None and not BERMUDA_FEATURES <= bermuda_source._features(api):
-            state = "too_old"
+            on_disk = requires.parse_version(installed)
+            # The update is there but the old code still runs: updating again would not help.
+            new_on_disk = on_disk is not None and on_disk >= requires.parse_version(MIN_BERMUDA_FORK)
+            state = "not_loaded" if new_on_disk else "too_old"
         else:
             state = "ok"
         requires.report(hass, domain=DOMAIN, needs="bermuda", name="Bermuda", url=BERMUDA_URL,

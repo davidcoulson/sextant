@@ -1,5 +1,6 @@
 """The dependency check: parent present and new enough, or a Repairs notice (sextant/requires.py)."""
 import asyncio
+import json
 import re
 import types
 from pathlib import Path
@@ -109,10 +110,31 @@ def test_a_fork_with_every_feature_raises_nothing_whatever_its_manifest_says(hou
     assert issues(house.hass) == {}
 
 
-def test_an_update_on_disk_that_is_not_loaded_yet_is_still_too_old(house):
-    house.version, house.features = "2026.12.18.2", WITHOUT_COLUMNS
+@pytest.mark.parametrize("version", ["2026.12.18.2", MIN_BERMUDA_FORK])
+def test_an_update_on_disk_that_is_not_loaded_yet_asks_for_a_restart(house, version):
+    house.version, house.features = version, WITHOUT_COLUMNS
+    run(sextant._check_bermuda(house.hass))
+    issue = issues(house.hass)[NOTICE]
+    assert issue["translation_key"] == "needs_not_loaded" and issue["severity"] == "warning"
+    assert issue["translation_placeholders"]["name"] == "Bermuda"
+    assert issue["translation_placeholders"]["installed"] == version
+    house.features = BERMUDA_FEATURES   # restarted
+    run(sextant._check_bermuda(house.hass))
+    assert issues(house.hass) == {}
+
+
+@pytest.mark.parametrize("version", ["2026.12.15.1", "0.8.7-fork-testing.56", None])
+def test_a_missing_feature_with_an_old_or_unreadable_version_is_too_old(house, version):
+    house.version, house.features = version, WITHOUT_COLUMNS
     run(sextant._check_bermuda(house.hass))
     assert issues(house.hass)[NOTICE]["translation_key"] == "needs_too_old"
+
+
+def test_every_notice_has_a_text_that_uses_only_what_report_fills_in():
+    texts = json.loads((Path(sextant.__file__).parent / "translations" / "en.json").read_text(encoding="utf-8"))["issues"]
+    for state in ("missing", "too_old", "not_loaded"):
+        text = texts[f"needs_{state}"]
+        assert set(re.findall(r"{(\w+)}", text["title"] + text["description"])) <= {"name", "installed", "minimum", "url"}
 
 
 def test_every_feature_the_core_tests_for_is_in_the_constant():
