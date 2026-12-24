@@ -10,6 +10,11 @@ OPTION_UPDATE_INTERVAL = "update_interval"
 # fast enough for presence automations while cutting recompute volume ~15x.
 DEFAULT_UPDATE_INTERVAL = 15
 
+# The first release of the Bermuda fork with every feature Sextant reads (bermuda_source.py); the last to
+# arrive was rssi_history_columns. Raise it when Sextant starts to read a newer one.
+MIN_BERMUDA_FORK = "2026.12.16.1"
+BERMUDA_URL = "https://github.com/davidcoulson/bermuda"
+
 # Global diagnostic sensor: receiver self-localization accuracy (CEP95, m).
 # Shared by sensor.py (the entity) and __init__.py (the periodic publisher).
 ACCURACY_ENTITY_ID = "sensor.sextant_position_accuracy"

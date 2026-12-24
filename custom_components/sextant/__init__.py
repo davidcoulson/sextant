@@ -97,6 +97,7 @@ from .storage import (
     migrate_legacy,
     save_layout,
 )
+from .const import BERMUDA_URL, MIN_BERMUDA_FORK
 from .const import ACCURACY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
 from . import history as history_mod
 from . import habits as habits_mod
@@ -111,6 +112,7 @@ from . import radars as radars_mod
 from . import fingerprint
 from . import floor_field
 from . import registration
+from . import requires
 from . import truth as truth_mod
 from . import persons as persons_mod
 from . import kpi
@@ -11831,6 +11833,22 @@ async def _start_engine(hass):
     await _restore_runtime(hass)
 
 
+async def _check_bermuda(hass) -> None:
+    """Say in Repairs when Bermuda is missing, or is the fork at a version older than Sextant reads."""
+    try:
+        present = bool(hass.config_entries.async_entries("bermuda"))
+        installed = None
+        # Only the fork has the API module. The original Bermuda has its own version numbers and gets no notice.
+        if present and bermuda_source._bermuda_api() is not None:
+            installed = await hass.async_add_executor_job(
+                requires.read_manifest_version, hass.config.path("custom_components/bermuda/manifest.json"))
+        requires.report(hass, domain=DOMAIN, needs="bermuda", name="Bermuda", url=BERMUDA_URL,
+                        state=requires.verdict(present, installed, MIN_BERMUDA_FORK),
+                        installed=installed, minimum=MIN_BERMUDA_FORK)
+    except Exception:  # only a notice: never fail setup over it
+        _LOGGER.exception("Could not check the installed Bermuda")
+
+
 async def async_setup_entry(hass, entry):
     """Set the integration from a configuration entry"""
     _LOGGER.info("async_setup_entry called")
@@ -11845,6 +11863,14 @@ async def async_setup_entry(hass, entry):
         entry.async_on_unload(stop)
     if (stop := tag_battery.setup_frame_log(hass)) is not None:
         entry.async_on_unload(stop)
+
+    async def _on_hot_reload(event) -> None:
+        if event.data.get("domain") == "bermuda":
+            await _check_bermuda(hass)
+
+    entry.async_on_unload(hass.bus.async_listen("hot_reload", _on_hot_reload))
+    # In the background: neither setup nor Home Assistant's start waits for it.
+    entry.async_create_background_task(hass, _check_bermuda(hass), "sextant check bermuda")
 
     """Set up Sextant from a config entry."""
     ok = await async_setup(hass, entry)
