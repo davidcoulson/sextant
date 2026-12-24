@@ -234,6 +234,11 @@ Home Assistant's `ecovacs.raw_get_positions` action. A failed read keeps the
 last position; Ecovacs positions are accepted only when the response reports
 `invalid: 0`.
 
+A Roborock that keeps a map per floor is placed only while the map it was
+lined up on is the one it has selected. Carried to another floor, it reports
+positions on that floor's map, so Sextant stops placing it and the card says
+which map it is on, until it is back.
+
 This needs the `roborock.get_vacuum_map_rooms` action, which Home Assistant's
 built-in Roborock integration does not have yet; the
 [roborock override](https://github.com/davidcoulson/ha-roborock-override)

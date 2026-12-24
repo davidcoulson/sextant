@@ -310,7 +310,8 @@ def _install_homeassistant_stubs():
     # the handful of methods the integration uses (entries are plain objects
     # with entity_id / platform / unique_id / device_id).
     _module("homeassistant.helpers.entity_registry",
-            async_get=lambda hass: hass.data.setdefault("_test_entity_registry", FakeEntityRegistry()))
+            async_get=lambda hass: hass.data.setdefault("_test_entity_registry", FakeEntityRegistry()),
+            async_entries_for_device=lambda reg, device_id: [e for e in reg.entities.values() if e.device_id == device_id])
     _module("homeassistant.helpers.device_registry",
             async_get=lambda hass: hass.data.setdefault("_test_device_registry", FakeDeviceRegistry()))
 

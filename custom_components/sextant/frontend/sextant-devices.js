@@ -1007,6 +1007,7 @@ class SextantDevices extends LitElement {
             ${uiButton({ label: busy ? "Reading its map…" : f ? "Line up again" : "Line up", kind: "primary", icon: "mdi:vector-link", disabled: busy || (r.provider === "roborock" && !this._robots?.action_available) || (r.provider === "ecovacs" && !mapEntity), onClick: () => this._alignRobot(r.vacuum, floor, mapEntity, r.provider === "ecovacs" ? draft : null, r.map_id) })}
             ${r.floor ? html`<button class="iconbtn danger" title="Stop placing ${r.name}" aria-label="Stop placing ${r.name}" @click=${() => this._removeRobot(r.vacuum, r.name)}><ha-icon icon="mdi:trash-can-outline"></ha-icon></button>` : nothing}
           </div>
+          ${r.other_map ? html`<div class="small warn">${r.name} has its map "${r.other_map}" selected, not the one lined up with ${r.floor}, so it is not placed.</div>` : nothing}
           ${r.provider === "ecovacs" ? html`<div class="row" style="padding-top: 6px">
             ${uiSelect({ label: "Map geometry sensor", value: mapEntity, options: [{ value: "", label: "Select a sensor" }, ...geometrySensors.map((s) => ({ value: s.entity_id, label: s.name }))], onChange: (v) => { this._robotMap = { ...(this._robotMap || {}), [r.vacuum]: v }; }, style: "width: 320px" })}
             ${!geometrySensors.length ? html`<span class="small warn">Install Ecovacs Map Data to provide a geometry sensor.</span>` : nothing}

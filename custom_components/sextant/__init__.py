@@ -5612,6 +5612,24 @@ def robot_things(layout):
     return [t for t, _v in robot_vacuums(layout)]
 
 
+def _robot_other_map(hass, vac, cfg):
+    """The map a Roborock has selected when it is not the one it was lined up
+    on (robots.other_map), else None. Read from the Roborock integration's
+    "selected map" select on the vacuum's device; a robot without one is
+    placed as before."""
+    try:
+        reg = er.async_get(hass)
+        device_id = getattr(reg.async_get(vac), "device_id", None)
+        for e in er.async_entries_for_device(reg, device_id) if device_id else ():
+            if (e.platform == "roborock" and e.entity_id.startswith("select.")
+                    and str(e.unique_id or "").startswith("selected_map_")):
+                st = hass.states.get(e.entity_id)
+                return robots_mod.other_map(cfg, st.state, st.attributes.get("options")) if st is not None else None
+    except Exception as e:  # noqa: BLE001 - not knowing the map must never stop the placing
+        _LOGGER.debug("Robot %s: selected map not read: %s", vac, e)
+    return None
+
+
 async def _robot_cycle(hass, layout):
     """Place every lined-up robot: at its dock while docked, else where it last
     said it was, asking again every robot_poll_secs (in the background, so a
@@ -5629,6 +5647,12 @@ async def _robot_cycle(hass, layout):
         st = hass.states.get(vac)
         state = st.state if st is not None else None
         rs = _robot_state.setdefault(vac, _new_robot_state())
+        rs["other_map"] = _robot_other_map(hass, vac, cfg)
+        if rs["other_map"]:
+            # Its millimetres, and its dock, are another floor's now: nothing
+            # is placed, and what was read before is not shown again on return.
+            rs.update(map=None, at=None)
+            continue
         if state == "docked" and cfg.get("dock_map"):
             await _publish_robot(hass, layout, vac, cfg, cfg["dock_map"], now, state)
             continue
@@ -6062,7 +6086,8 @@ async def _robot_poll(hass, vac):
             cfg = _robots(layout).get(vac)
             st = hass.states.get(vac)
             if (isinstance(cfg, dict) and (cfg.get("fit") or {}).get("transform") and cfg.get("floor")
-                    and st is not None and st.state in ROBOT_OUT_STATES):
+                    and st is not None and st.state in ROBOT_OUT_STATES
+                    and not _robot_other_map(hass, vac, cfg)):  # the map changed while this read was out
                 try:
                     thing = robot_thing(vac)
                     before = _robot_position_signature(next((r for r in apitricords if r.get("ent") == thing), None))
