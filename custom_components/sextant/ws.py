@@ -211,7 +211,10 @@ async def ws_layout_get(hass, connection, msg):
     names = {**robot_names, **(names if isinstance(names, dict) else {})}
     tracked = set(tracked) | set(robot_names)   # every robot, lined up or not, as the sweep has it
     connection.send_result(msg["id"], {
-        "layout": layout if isinstance(layout, dict) else None,
+        # Without thing_ids, which Bermuda device each thing is: a phone's or a watch's is the key that
+        # identifies it anywhere. No page reads it, and any signed-in user may ask for the layout. A save of
+        # this copy keeps the stored table (merge_editor_layout).
+        "layout": {k: v for k, v in layout.items() if k != "thing_ids"} if isinstance(layout, dict) else None,
         "version": version,
         "maps": sorted(maps),
         "icons": icons,
