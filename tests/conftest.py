@@ -318,7 +318,13 @@ def _install_homeassistant_stubs():
     async def _async_get_integration(hass, domain):
         return types.SimpleNamespace(domain=domain, version="9.9.9-test")
 
-    _module("homeassistant.loader", async_get_integration=_async_get_integration)
+    async def _async_get_custom_components(hass):
+        return {}
+
+    _module("homeassistant.loader", async_get_integration=_async_get_integration,
+            async_get_custom_components=_async_get_custom_components,
+            DATA_CUSTOM_COMPONENTS="custom_components", DATA_INTEGRATIONS="integrations")
+    _module("homeassistant.helpers.translation", async_invalidate_translations=lambda hass, integrations: None)
     # Enough of the sensor platform for sensor.py to import (sensor tests
     # exercise the cache/creation logic, never HA's entity machinery).
     _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {}),  # a class, so RestoreEntity can follow it in an MRO
