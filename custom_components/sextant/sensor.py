@@ -201,7 +201,7 @@ def remove_sensors_for_things(hass, things, reason="untracked"):
             if ent_reg.async_get(entity_id) is not None:
                 ent_reg.async_remove(entity_id)
                 removed += 1
-            if getattr(states, "get", None) is not None and states.get(entity_id) is not None:
+            if getattr(states, "get", None) is not None and world.state(hass, entity_id) is not None:
                 states.async_remove(entity_id)
         # Its Release button (button.py) goes with it, found by unique_id: it may have been renamed.
         (hass.data.get("sextant_buttons") or {}).pop(thing, None)
@@ -294,7 +294,7 @@ def get_filtered_entities(hass):
 
     ent_reg = er.async_get(hass)
     filtered = set()
-    for state in hass.states.async_all():
+    for state in world.states(hass):
         eid = state.entity_id
         if not (eid.startswith("sensor.") and "_distance_to_" in eid):
             continue
@@ -356,7 +356,7 @@ class CustomDistanceSensor(SensorEntity, RestoreEntity):
         await super().async_added_to_hass()
         if self._updated:
             return  # a cycle already ran while the entity was pending; its result (even unknown) wins
-        last = await self.async_get_last_state()
+        last = await world.last_state(self)
         if last is not None and last.state not in ("unknown", "unavailable"):
             self._state = last.state
             self._attrs = dict(last.attributes)
@@ -645,7 +645,7 @@ def ensure_person_sensors(hass, people, pets=()):
                     continue
                 sensors_cache[entity_id] = sensor
                 continue
-            name = (hass.states.get(person).attributes.get("friendly_name") if hass.states.get(person) else None) or slug
+            name = (world.state(hass, person).attributes.get("friendly_name") if world.state(hass, person) else None) or slug
             sensor = CustomDistanceSensor(f"{name} {label}", f"{suffix}_{slug}", entity_id, f"person_{slug}",
                                           attrs={"via": None}, device_name=name, model=device_model(person in pets))
             sensors_cache[entity_id] = sensor
@@ -706,7 +706,7 @@ def cleanup_legacy_sextant_states(hass):
     """Remove lingering legacy states from the state machine."""
     legacy_state_ids = [
         state.entity_id
-        for state in hass.states.async_all()
+        for state in world.states(hass)
         if is_legacy_sextant_entity_id(state.entity_id)
     ]
     for entity_id in legacy_state_ids:

@@ -77,7 +77,7 @@ class SextantPersonTracker(TrackerEntity):
 
     def _zone_states(self):
         hass = getattr(self, "hass", None)
-        return hass.states.async_all("zone") if hass is not None else []
+        return world.states(hass, "zone") if hass is not None else []
 
     @callback
     def set_fix(self, fix):
@@ -102,7 +102,7 @@ def ensure_person_trackers(hass, people, pets=()):
         slug = person.split(".", 1)[1]
         if slug in cache:
             continue
-        state = hass.states.get(person)
+        state = world.state(hass, person)
         name = (state.attributes.get("friendly_name") if state else None) or slug
         cache[slug] = SextantPersonTracker(name, slug, person in pets)
         new.append(cache[slug])

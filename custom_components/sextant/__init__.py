@@ -3,6 +3,7 @@ import aiofiles.os
 import collections
 import contextlib
 import copy
+import functools
 import itertools
 import importlib
 import importlib.util
@@ -2725,7 +2726,7 @@ async def _cycle_once(hass):
         # This used to render a Jinja template that selected every
         # "sensor.*_distance_to_*" and then intersect it with the Bermuda
         # ones. The intersection was provably the second list: both walk
-        # hass.states.async_all("sensor") and both require "_distance_to_"
+        # the sensor states and both require "_distance_to_"
         # in the id, so the template only ever added look-alikes from other
         # integrations for the next line to discard again. Rendering a
         # template over every sensor state, once a second, to compute a
@@ -2906,7 +2907,7 @@ def _bermuda_distance_sensor_ids(hass):
 
     ent_reg = er.async_get(hass)
     ids = []
-    for st in hass.states.async_all("sensor"):
+    for st in world.states(hass, "sensor"):
         eid = st.entity_id
         if "_distance_to_" not in eid:
             continue
@@ -2937,7 +2938,7 @@ def _scanner_slugs_and_readings(hass):
         return slugs, with_reading
 
     with_reading = set()
-    for st in hass.states.async_all("sensor"):
+    for st in world.states(hass, "sensor"):
         eid = st.entity_id
         if eid not in allowed:
             continue
@@ -3197,7 +3198,7 @@ def _scanner_linking(hass, coordinates_json):
             by_slug.setdefault(scanner_slug, []).append({"device": device_slug, "entity_id": eid, "state": state})
     else:
         allowed = set(_bermuda_distance_sensor_ids(hass))
-        for st in hass.states.async_all("sensor"):
+        for st in world.states(hass, "sensor"):
             eid = st.entity_id
             if eid not in allowed:
                 continue
@@ -3278,7 +3279,7 @@ def _beacon_links(hass):
             })
     else:
         allowed = set(_bermuda_distance_sensor_ids(hass))
-        for st in hass.states.async_all("sensor"):
+        for st in world.states(hass, "sensor"):
             eid = st.entity_id
             if eid not in allowed:
                 continue
@@ -3483,12 +3484,12 @@ async def update_receiver_liveness(hass):
         # ESPHome keeps its status sensor available with state "off" when the
         # proxy disconnects, so "any entity not unavailable" would miss it.
         for eid in eids:
-            st = hass.states.get(eid)
+            st = world.state(hass, eid)
             if st and st.attributes.get("device_class") == "connectivity" and st.state is not None:
                 return _state_looks_online(st.state)
         saw_state = False
         for eid in eids:
-            st = hass.states.get(eid)
+            st = world.state(hass, eid)
             if st is None or st.state is None:
                 continue
             saw_state = True
@@ -3511,7 +3512,7 @@ async def update_receiver_liveness(hass):
             if api_ages is None:
                 guessed.add(slug)  # the dump's ages only grow while dump_devices is failing
             return (age + elapsed) <= RECEIVER_OFFLINE_SECS
-        st = hass.states.get(f"binary_sensor.{slug}_status")
+        st = world.state(hass, f"binary_sensor.{slug}_status")
         if st and st.attributes.get("device_class") == "connectivity":
             return _state_looks_online(st.state)
         resolved = device_online(slug)
@@ -3653,7 +3654,7 @@ async def update_receiver_radii(hass, eids, gap_rule=True):
                     receiver.pop("distance", None)
                     continue
             else:
-                rec_value = hass.states.get(entity_id)
+                rec_value = world.state(hass, entity_id)
                 if rec_value is None:
                     continue
                 age = _reading_age_secs(rec_value)
@@ -5317,7 +5318,7 @@ def _radar_targets(hass, layout, floor, radar, spec):
     room, poly = _radar_room(hass, layout, floor, radar)
     margin = RADAR_ROOM_MARGIN_M * scale
     out = []
-    for index, x, y, speed, z in radars_mod.read_targets(spec, hass.states.get):
+    for index, x, y, speed, z in radars_mod.read_targets(spec, functools.partial(world.state, hass)):
         px, py = radars_mod.to_plan(radar, x, y, scale, z, three_d=bool(spec.get("has_z")))
         outside = poly is not None and poly.distance(Point(px, py)) > margin
         height = radars_mod.target_height_m(radar, z)
@@ -5416,7 +5417,7 @@ def _room_holds(layout):
 
 def _presence_sensors(hass, layout):
     """(floor, room) -> is the room's presence sensor on."""
-    return {(f.get("name"), z.get("entity_id")): getattr(hass.states.get(z["presence_entity"]), "state", None) == "on"
+    return {(f.get("name"), z.get("entity_id")): getattr(world.state(hass, z["presence_entity"]), "state", None) == "on"
             for f in layout["floor"] for z in (f.get("zones") or [])
             if isinstance(z, dict) and not z.get("no_go") and isinstance(z.get("presence_entity"), str) and z["presence_entity"]}
 
@@ -5639,7 +5640,7 @@ def _robot_other_map(hass, vac, cfg):
         for e in er.async_entries_for_device(reg, device_id) if device_id else ():
             if (e.platform == "roborock" and e.entity_id.startswith("select.")
                     and str(e.unique_id or "").startswith("selected_map_")):
-                st = hass.states.get(e.entity_id)
+                st = world.state(hass, e.entity_id)
                 return robots_mod.other_map(cfg, st.state, st.attributes.get("options")) if st is not None else None
     except Exception as e:  # noqa: BLE001 - not knowing the map must never stop the placing
         _LOGGER.debug("Robot %s: selected map not read: %s", vac, e)
@@ -5660,7 +5661,7 @@ async def _robot_cycle(hass, layout):
             continue
         if not isinstance(cfg, dict) or not (cfg.get("fit") or {}).get("transform") or not cfg.get("floor"):
             continue
-        st = hass.states.get(vac)
+        st = world.state(hass, vac)
         state = st.state if st is not None else None
         rs = _robot_state.setdefault(vac, _new_robot_state())
         rs["other_map"] = _robot_other_map(hass, vac, cfg)
@@ -5694,7 +5695,7 @@ async def _robot_once(hass):
 
 async def _ecovacs_robot_cycle(hass, layout, vac, cfg):
     """Align from geometry and publish the latest live Ecovacs position."""
-    source = hass.states.get(cfg.get("map_entity"))
+    source = world.state(hass, cfg.get("map_entity"))
     if source is None or source.state in ("unknown", "unavailable"):
         return False
     data = ecovacs_mod.geometry(source.attributes)
@@ -5727,7 +5728,7 @@ async def _ecovacs_robot_cycle(hass, layout, vac, cfg):
         layout, cfg = current, current_cfg
     if not (cfg.get("fit") or {}).get("transform"):
         return False
-    state_obj = hass.states.get(vac)
+    state_obj = world.state(hass, vac)
     state = state_obj.state if state_obj is not None else None
     if state != "docked" and state not in ROBOT_OUT_STATES:
         return False
@@ -6112,7 +6113,7 @@ async def _robot_poll(hass, vac):
             # Published now, not on the next timer pass: a short position_timeout could have expired it by then.
             layout = get_layout(hass)
             cfg = _robots(layout).get(vac)
-            st = hass.states.get(vac)
+            st = world.state(hass, vac)
             if (isinstance(cfg, dict) and (cfg.get("fit") or {}).get("transform") and cfg.get("floor")
                     and st is not None and st.state in ROBOT_OUT_STATES):
                 try:
@@ -6283,7 +6284,7 @@ def _heard_now(hass, readings, entity_ids):
     staleness rule: a frozen value must not keep a departed phone "here"."""
     if readings is None:  # entity mode: a distance sensor with a value
         return {e.split("_distance_to_")[0].replace("sensor.", "") for e in entity_ids or []
-                if (st := hass.states.get(e)) is not None and st.state not in ("unknown", "unavailable", "")}
+                if (st := world.state(hass, e)) is not None and st.state not in ("unknown", "unavailable", "")}
     layout = get_layout(hass) or {}
     max_age, factor = _reading_max_age(layout), _tuning(layout, "stale_interval_factor")
     heard = set()
@@ -6412,7 +6413,7 @@ def _dead_things(hass, layout, now):
         # The Battery sensor set for it, else the one Sextant reads from its adverts.
         for bid in (batteries.get(ent), f"sensor.{ent}_sextant_battery"):
             try:
-                level = float(hass.states.get(bid).state)
+                level = float(world.state(hass, bid).state)
                 break
             except (AttributeError, TypeError, ValueError):  # no sensor, or nothing to say
                 continue
@@ -6420,7 +6421,7 @@ def _dead_things(hass, layout, now):
         flat = level is not None and level <= DEAD_BATTERY_PCT
         # Home for as long as away_after_secs, not just now: a phone back from
         # a trip is home by GPS a minute before the first proxy hears it.
-        tracker = hass.states.get(homes[ent]) if ent in homes else None
+        tracker = world.state(hass, homes[ent]) if ent in homes else None
         try:
             home = tracker.state == "home" and now - tracker.last_changed.timestamp() >= _tuning(layout, "away_after_secs")
         except AttributeError:  # no such entity, or no time on it
@@ -6491,7 +6492,7 @@ _SENSOR_TEXT = {"missing": "does not exist in Home Assistant", "gone": "has been
 
 def _update_sensor_issues(hass, layout):
     """One repair per broken room sensor, under a stable id; gone as soon as it reads normally or leaves the room."""
-    found = rooms_mod.sensor_problems(hass.data.get("sextant_room_keys") or [], hass.states.get, time.time(),
+    found = rooms_mod.sensor_problems(hass.data.get("sextant_room_keys") or [], functools.partial(world.state, hass), time.time(),
                                       _tuning(layout, "sensor_stuck_secs"), _tuning(layout, "sensor_gone_secs"), _sensor_bad_since, _sensor_on_since)
     for ent, p in found.items():
         ir.async_create_issue(
@@ -7072,7 +7073,7 @@ def wifi_heat_report(hass, layout, floor=None, band=None):
         if not c.get("mac"):
             continue
         person = owner.get(entity)
-        st = hass.states.get(person) if person and getattr(hass, "states", None) is not None else None
+        st = world.state(hass, person) if person and getattr(hass, "states", None) is not None else None
         who = str((getattr(st, "attributes", None) or {}).get("friendly_name") or "").split(" ")[0]
         names[c["mac"]] = f"{who}'s {c.get('name')}" if who else c.get("name")
     bias = {}
@@ -7129,7 +7130,7 @@ def _wifi_cycle(hass, layout, by_person):
     """This cycle's Wi-Fi view (see _wifi_now): the client trackers, the
     access points, and which tracker is whose - the People card's table
     first, Sextant's own suggestion where it has none."""
-    states = [(st.entity_id, st.state, st.attributes) for st in hass.states.async_all("device_tracker")]
+    states = [(st.entity_id, st.state, st.attributes) for st in world.states(hass, "device_tracker")]
     # The access points are whatever some client is on, plus any router
     # tracker that is a Ubiquiti device itself (UniFi tracks its own access
     # points and switches as clients of nothing): neither is a phone.
@@ -7169,7 +7170,7 @@ def _wifi_cycle(hass, layout, by_person):
     # A pet is a person to Home Assistant but carries no phone: never a Wi-Fi owner.
     classes = layout.get("thing_classes") or {}
     people = [p for p, things in by_person.items() if not (things and all(classes.get(t) in rooms_mod.PET_CLASSES for t in things))]
-    names = {p: (getattr(hass.states.get(p), "attributes", {}) or {}).get("friendly_name") or p.split(".", 1)[1] for p in people}
+    names = {p: (getattr(world.state(hass, p), "attributes", {}) or {}).get("friendly_name") or p.split(".", 1)[1] for p in people}
     manual = layout.get("person_wifi") if isinstance(layout.get("person_wifi"), dict) else {}
     # Several trackers per person (a phone and a watch): the table holds lists.
     assigned = {}
@@ -7213,7 +7214,7 @@ def _carried(hass, layout, entity):
     """Whether a thing may be on its owner now: not charging, and not a watch off a wrist
     (either sits where it was put)."""
     charger = (layout.get("thing_charging_entity") or {}).get(entity)
-    st = hass.states.get(charger) if isinstance(charger, str) else None
+    st = world.state(hass, charger) if isinstance(charger, str) else None
     if st is not None and persons_mod.charging_now(st.state):
         return False
     if (layout.get("thing_classes") or {}).get(entity) == "watch":
@@ -7312,7 +7313,7 @@ def _phone_ssids(hass, layout, person):
                 continue
             for e in er.async_entries_for_device(ent_reg, entry.device_id):
                 if e.domain == "sensor" and e.entity_id.endswith(("_ssid", "_wifi_connection")):
-                    st = hass.states.get(e.entity_id)
+                    st = world.state(hass, e.entity_id)
                     if st is not None:
                         out.append((st.state, st.last_changed.timestamp()))
     except Exception:  # noqa: BLE001 - a phone's network is a help, never a stop
@@ -7393,7 +7394,7 @@ def _update_person_sensors(hass):
     global _event_visits, _events_from, _event_places, _place_pending, _exit_doors
     _exit_doors = frozenset(persons_mod.exit_doors(layout))
     for door in _exit_doors:
-        note_exit_door(door, hass.states.get(door))   # a door standing open
+        note_exit_door(door, world.state(hass, door))   # a door standing open
     # The networks the router's clients are on: the house's own (persons.ssid_left).
     home_ssids = {c["ssid"] for c in (view.get("candidates") or {}).values() if c.get("ssid")}
     if _event_visits is None:
@@ -7420,7 +7421,7 @@ def _update_person_sensors(hass):
             at = _metres_at(layout, row)
             charging = False
             if chargers.get(ent):
-                cst = hass.states.get(chargers[ent])
+                cst = world.state(hass, chargers[ent])
                 if _last_charging.get(ent) is None:
                     _ask_last_charge(hass, ent, chargers[ent], now)
                 changed = getattr(cst, "last_changed", None)
@@ -7457,7 +7458,7 @@ def _update_person_sensors(hass):
             heard = {e: t for e, t in heard.items() if e not in locked}
         presences = list(presence_by_ent.values())
         slug = person.split(".", 1)[1]
-        sources, ignored = persons_mod.usable_gps(hass.states.get, layout, person, now, gps_stale, _gps_fixes)
+        sources, ignored = persons_mod.usable_gps(functools.partial(world.state, hass), layout, person, now, gps_stale, _gps_fixes)
         last_heard = max(heard.values()) if heard else None
         # The first usable source, unless BLE has lost them and another has a newer fix
         # that shows them gone, or back (persons.choose_gps).
@@ -7586,7 +7587,7 @@ def _update_person_sensors(hass):
             attrs["via_class"] = classes.get(attrs["via"]) if attrs.get("via") else None
             sensor_id = persons_mod.sensor_entity_id(slug, suffix, person in pets)
             if suffix == "sextant_person_location":
-                prev = hass.states.get(sensor_id)
+                prev = world.state(hass, sensor_id)
                 attrs["watches"] = watches_now
                 attrs["phones"] = phones_now
                 attrs["screens"] = screens_now
@@ -7722,10 +7723,10 @@ def _update_room_sensors(hass):
     person_floors, person_spots = {}, {}
     for person, things in persons_mod.owners(layout).items():
         slug = person.split(".", 1)[1]
-        st = hass.states.get(f"sensor.{slug}_sextant_person_location") or hass.states.get(f"sensor.{slug}_sextant_pet_location")
+        st = world.state(hass, f"sensor.{slug}_sextant_person_location") or world.state(hass, f"sensor.{slug}_sextant_pet_location")
         if st is None:
             continue
-        name = (getattr(hass.states.get(person), "attributes", {}) or {}).get("friendly_name") or slug
+        name = (getattr(world.state(hass, person), "attributes", {}) or {}).get("friendly_name") or slug
         presences[name] = st.attributes.get("presence") or "away"
         if presences[name] == "away" and st.attributes.get("source") == "wifi":
             presences[name] = "wifi"       # BLE lost them, Wi-Fi still has them in the house
@@ -7779,7 +7780,7 @@ def _cat_board(hass, layout, now):
     cats = {}
     for ent, cls in (layout.get("thing_classes") or {}).items():
         if cls == "cat":
-            person = hass.states.get(owners.get(ent) or "")
+            person = world.state(hass, owners.get(ent) or "")
             cats[ent] = (getattr(person, "attributes", {}) or {}).get("friendly_name") or ent
     day, week = (activity_mod.board(_cat_activity, cats, now, span) for span in (activity_mod.DAY_S, activity_mod.WEEK_S))
     leader = day[0]["name"] if day and day[0].pop("raw") > 0 else "none"
@@ -7895,7 +7896,7 @@ def _publish_rooms(hass):
         return {p for k, (_on, a) in answers.items() if k != here and a for p in a.get("people") or []}
 
     def state_of(entity_id):
-        st = hass.states.get(entity_id)
+        st = world.state(hass, entity_id)
         return st.state if st is not None else None
     published, published_people = {}, {}
     people_sensors = hass.data.get("sextant_room_people") or {}
@@ -8648,7 +8649,7 @@ def _door_read(hass, door, now=None):
     once it reads closed again: Home Assistant stamps every state anew when it starts, and a door
     that looked just shut would let in whatever reads through the wall (Willow, 2026-12-01 01:29).
     Anything else it does afterwards (opens, goes unavailable) is read as it is."""
-    st, kept = hass.states.get(door), _door_kept.get(door)
+    st, kept = world.state(hass, door), _door_kept.get(door)
     now = time.time() if now is None else now
     real = None if st is None else (st.state, st.last_changed.timestamp())
     if kept is None:
@@ -11034,7 +11035,7 @@ def _register_calibration_services(hass) -> None:
 
         keys = {r.get("ent") for r in rows if r.get("ent")}
         names = _thing_names(hass, keys, layout)
-        people = export_mod.people_from_states(hass.states.get, layout)
+        people = export_mod.people_from_states(functools.partial(world.state, hass), layout)
         try:
             return export_mod.build_map(layout, rows, people, names=names, now=now,
                                         floor=call.data.get("floor"), presence_of=presence_of)
@@ -11599,7 +11600,7 @@ async def async_unload_entry(hass: HomeAssistant, entry):
     # Remove Sextant states from the state machine when integration is unloaded.
     sextant_state_ids = [
         state.entity_id
-        for state in hass.states.async_all()
+        for state in world.states(hass)
         if state.entity_id.startswith("sensor.")
         and state.entity_id.endswith(
             ("_sextant_room", "_sextant_floor", "_sextant_nearest_room", "_sextant_spot", "_sextant_location")

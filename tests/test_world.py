@@ -4,6 +4,7 @@ import importlib
 import sys
 import types
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -319,3 +320,25 @@ def test_the_loop_waits_only_after_a_pass_that_did_not(monkeypatch, already_wait
     with pytest.raises(asyncio.CancelledError):
         run(sextant.update_tracked_entities(None))
     assert len(waited) == waits
+
+
+ENGINE = ["__init__.py", "sensor.py", "binary_sensor.py", "device_tracker.py", "switch.py",
+          "persons.py", "radars.py", "robots.py", "rooms.py", "wifi.py"]
+
+
+def test_no_engine_module_reads_states_behind_the_door_s_back():
+    package = Path(world.__file__).parent
+    for name in ENGINE:
+        text = (package / name).read_text()
+        for read in ("hass.states.get", "hass.states.async_all"):
+            assert read not in text, f"{name}: {read}"
+    # The one read through a local name for hass.states.
+    assert "states.get(entity_id)" not in (package / "sensor.py").read_text()
+
+
+def test_states_calls_home_assistant_as_the_engine_did():
+    bare = types.SimpleNamespace(states=types.SimpleNamespace(async_all=lambda: []))
+    assert world.states(bare) == []
+    asked = []
+    hass = types.SimpleNamespace(states=types.SimpleNamespace(async_all=lambda domain: asked.append(domain) or []))
+    assert world.states(hass, "sensor") == [] and asked == ["sensor"]

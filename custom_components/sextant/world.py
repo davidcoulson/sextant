@@ -180,7 +180,7 @@ def state(hass, entity_id: str):
        plain=lambda found: [{"e": st.entity_id, **_plain_state(st)} for st in found],
        back=lambda args, recorded: [RecordedState(r["e"], r) for r in recorded])
 def _states(hass, domain):
-    return list(hass.states.async_all(domain))
+    return list(hass.states.async_all() if domain is None else hass.states.async_all(domain))
 
 
 def states(hass, domain: str | None = None) -> list:

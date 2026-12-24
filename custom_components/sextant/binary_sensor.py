@@ -104,7 +104,7 @@ class SextantRoomOccupancy(BinarySensorEntity, RestoreEntity):
         await super().async_added_to_hass()
         expose(self.hass, self.entity_id)
         # A restart finds nothing placed yet: a room that was on stays on for RESTORE_GRACE_S unless the cycle says it is occupied (carried over, not cleared).
-        last = await self.async_get_last_state()
+        last = await world.last_state(self)
         # One deadline per Home Assistant process: a reload or rename must not grant a fresh grace.
         until = self.hass.data.setdefault("sextant_restore_deadline", time.time() + RESTORE_GRACE_S)
         if last is not None and last.state in ("on", "off"):

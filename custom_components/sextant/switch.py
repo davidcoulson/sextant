@@ -37,7 +37,7 @@ class SextantForceOccupied(SwitchEntity, RestoreEntity):
 
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
-        last = await self.async_get_last_state()
+        last = await world.last_state(self)
         self._attr_is_on = last is not None and last.state == "on"
         if self._attr_is_on:      # a restart does not renew the time: the attribute first, last_changed for a switch from before it
             try:
