@@ -11,6 +11,8 @@ it as byte 0 of 0x180F (Battery Service).
 import logging
 import time
 
+from . import world
+
 _LOGGER = logging.getLogger(__name__)
 HOLY_IOT = "0000180a-0000-1000-8000-00805f9b34fb"
 BATTERY_SERVICE = "0000180f-0000-1000-8000-00805f9b34fb"
@@ -138,6 +140,13 @@ def _last_infos(hass, devices):
 
 def levels_now(hass, devices) -> dict:
     """{slug: level} for each tracked device whose latest advert says one."""
+    return _levels_now((hass, devices))
+
+
+# The devices stand beside hass, not in the key: they are the tracked-devices answer, already recorded.
+@world.reads("tags.levels_now")
+def _levels_now(asked) -> dict:
+    hass, devices = asked
     out = {}
     for slug, address, info in _last_infos(hass, devices):
         pct = level(info.service_data, address)
@@ -156,6 +165,12 @@ def beacons_now(hass, devices, now_mono=None) -> dict:
     minor is the collar's latest; age is that of its latest packet of any kind (a scan response,
     which carries no frame, renews it too). Read once a cycle, so a Shake or Fall burst shorter
     than a cycle can be missed: give the slot 20 s or more."""
+    return _beacons_now((hass, devices, now_mono))
+
+
+@world.reads("tags.beacons_now")
+def _beacons_now(asked) -> dict:
+    hass, devices, now_mono = asked
     now_mono = time.monotonic() if now_mono is None else now_mono
     out = {}
     for slug, address, info in _last_infos(hass, devices):

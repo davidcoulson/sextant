@@ -9,14 +9,29 @@ from pathlib import Path
 import pytest
 
 import sextant
-from sextant import binary_sensor, sensor, switch, world  # noqa: F401 - a platform names its tick on import
+from sextant import binary_sensor, sensor, switch, watch_adverts, world  # noqa: F401 - a platform names its tick on import
 
 
 def run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 
 
-ENGINE_TICKS = world.TICKS   # as the engine's own imports filled it
+# As the engine's own imports filled them.
+ENGINE_READERS, ENGINE_TICKS, ENGINE_PUSHES = world.READERS, world.TICKS, world.PUSHES
+
+EXPECTED_READERS = {
+    "state", "states", "last_state",
+    "bermuda.hold", "bermuda.async_api_available", "bermuda.async_get_snapshot_distance_pairs",
+    "bermuda.async_get_tracked_device_prefixes", "bermuda.async_get_scanner_ages", "bermuda.async_get_readings",
+    "bermuda.async_get_scanner_ranging", "bermuda.async_get_tracked_devices", "bermuda.async_get_findmy_accessories",
+    "bermuda.async_get_scanner_directory", "bermuda.async_get_readings_by_address", "bermuda.dump",
+    "adverts.worn_now", "adverts.in_use_now", "tags.levels_now", "tags.beacons_now",
+    "registry.radars", "registry.robot_map", "registry.wifi", "registry.access_points", "registry.phones",
+    "entries.unifi", "entries.mobile_app", "entries.roborock", "entries.options",
+    "service.roborock.get_vacuum_current_position", "service.ecovacs.raw_get_positions",
+    "history.last_charge",
+    "store.layout", "store.truth", "store.fp_gains", "store.fp_refs", "store.wifi_heat", "store.habits", "store.runtime",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -326,6 +341,11 @@ ENGINE = ["__init__.py", "sensor.py", "binary_sensor.py", "device_tracker.py", "
           "persons.py", "radars.py", "robots.py", "rooms.py", "wifi.py"]
 
 
+def test_every_outside_read_and_listener_is_registered():
+    assert EXPECTED_READERS - set(ENGINE_READERS) == set()
+    assert {"exit_door", "ecovacs", "bermuda_updated"} - set(ENGINE_PUSHES) == set()
+
+
 def test_no_engine_module_reads_states_behind_the_door_s_back():
     package = Path(world.__file__).parent
     for name in ENGINE:
@@ -342,3 +362,131 @@ def test_states_calls_home_assistant_as_the_engine_did():
     asked = []
     hass = types.SimpleNamespace(states=types.SimpleNamespace(async_all=lambda domain: asked.append(domain) or []))
     assert world.states(hass, "sensor") == [] and asked == ["sensor"]
+
+
+# The reads split out of a larger function that no other test runs, or whose key must hold no id or time.
+
+def _registries(monkeypatch, entities, devices=None):
+    """er and dr answering from {entity_id: entry} and {device_id: device}."""
+    monkeypatch.setattr(sextant.er, "async_get", lambda h: types.SimpleNamespace(async_get=entities.get))
+    monkeypatch.setattr(sextant.er, "async_entries_for_device", lambda reg, d: [e for e in entities.values() if e.device_id == d], raising=False)
+    monkeypatch.setattr(sextant.dr, "async_get", lambda h: types.SimpleNamespace(async_get=(devices or {}).get))
+
+
+def _entry(entity_id, platform="mobile_app", device_id="d1", **more):
+    return types.SimpleNamespace(entity_id=entity_id, domain=entity_id.split(".")[0], platform=platform, device_id=device_id, **more)
+
+
+def _service(answer):
+    async def async_call(*_a, **_k):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    return types.SimpleNamespace(services=types.SimpleNamespace(async_call=async_call))
+
+
+def test_the_dump_is_recorded_without_its_device_ids():
+    dump = {"made-up-id-1": {"name": "Attic Proxy", "last_seen": 90.0, "_is_scanner": True, "address": "made-up-id-1"},
+            "made-up-id-2": {"name": "made-up-id-2", "last_seen": 100.0}, "odd": "not a device"}
+    sink, dom = Sink(), {}
+    world.record(sink)
+    sextant._refresh_dump_ages(None, dom, run(sextant._dump_devices(_service(dump))))
+    assert [round(age) for age in dom["rl_ages"].values()] == [10]
+    assert len(sink.calls) == 1 and "made-up-id" not in repr(sink.calls)
+    assert run(sextant._dump_devices(_service(RuntimeError("no such action")))) is None
+
+
+def test_a_things_id_is_no_part_of_the_in_use_key(monkeypatch):
+    asked = []
+    monkeypatch.setattr(watch_adverts, "_latest", lambda hass, ent, max_age, irk=None: asked.append(irk))
+    sink = Sink()
+    world.record(sink)
+    assert watch_adverts.in_use_now(None, "laptop", 60, "made-up-id") is None
+    assert asked == ["made-up-id"]
+    assert sink.calls == [("read", None, "adverts.in_use_now", ("laptop", 60), None)]
+
+
+def test_a_failed_robot_read_is_recorded_and_fails_again_in_replay(monkeypatch):
+    monkeypatch.setattr(sextant, "_robot_state", {})
+    sink = Sink()
+    world.record(sink)
+    run(sextant._robot_poll(_service(RuntimeError("map fetch failed")), "vacuum.robo"))
+    live = dict(sextant._robot_state["vacuum.robo"])
+    assert live["fails"] == 1 and live["last_error"] == "map fetch failed"
+    [(_, _, name, args, answer)] = sink.calls
+    assert args == ("vacuum.robo",) and answer == (None, "map fetch failed")
+
+    sextant._robot_state.clear()
+    world.replay(Source({name: answer}))
+    run(sextant._robot_poll(_no_hass(), "vacuum.robo"))
+    assert sextant._robot_state["vacuum.robo"] == live
+
+
+def test_the_last_charge_is_asked_of_the_recorder_once_and_again_after_a_failure(monkeypatch):
+    found = {"sensor.w": []}
+
+    async def executor(f):
+        return f()
+    history = types.SimpleNamespace(state_changes_during_period=lambda *a, **k: found)
+    recorder = types.SimpleNamespace(get_instance=lambda h: types.SimpleNamespace(async_add_executor_job=executor), history=history)
+    monkeypatch.setitem(sys.modules, "homeassistant.components.recorder", recorder)
+    monkeypatch.setattr(sextant.persons_mod, "last_charge_began", lambda states: 50.0)
+    monkeypatch.setattr(sextant, "_charging_asked", set())
+    monkeypatch.setattr(sextant, "_last_charging", {})
+    monkeypatch.setattr(sextant, "get_layout", lambda h: {"thing_charging_entity": {"watch": "sensor.w"}})
+    hass = types.SimpleNamespace(config=types.SimpleNamespace(components={"recorder"}), async_create_task=run)
+    sink = Sink()
+    world.record(sink)
+    sextant._ask_last_charge(hass, "watch", "sensor.w", 1e9)
+    assert sextant._last_charging == {"watch": 50.0} and sextant._charging_asked == {("watch", "sensor.w")}
+    assert sink.calls == [("read", None, "history.last_charge", ("sensor.w",), (50.0, False))]
+
+    sextant._charging_asked.clear()
+    recorder.get_instance = lambda h: 1 / 0
+    sextant._ask_last_charge(hass, "watch", "sensor.w", 1e9)
+    assert sextant._charging_asked == set()
+
+
+def test_unifi_trackers_say_which_are_the_networks_own(monkeypatch):
+    _registries(monkeypatch, {
+        "device_tracker.phone": _entry("device_tracker.phone", "unifi", "d1"),
+        "device_tracker.ap": _entry("device_tracker.ap", "unifi", "d2"),
+        "device_tracker.other": _entry("device_tracker.other", "ping", "d1"),
+    }, {"d1": types.SimpleNamespace(manufacturer="Apple"), "d2": types.SimpleNamespace(manufacturer="Ubiquiti Networks")})
+    trackers = ["device_tracker.phone", "device_tracker.ap", "device_tracker.other", "device_tracker.unknown"]
+    assert sextant._unifi_trackers((None, trackers)) == {"device_tracker.phone": False, "device_tracker.ap": True}
+
+
+def test_a_companion_phone_s_notifier_and_network_sensors(monkeypatch):
+    phone = _entry("device_tracker.phone", config_entry_id="e1")
+    _registries(monkeypatch, {e.entity_id: e for e in (
+        phone, _entry("sensor.phone_ssid"), _entry("sensor.phone_battery"), _entry("device_tracker.gps", "life360", "d2"))})
+    monkeypatch.setattr(sextant, "slugify", lambda text: text.lower().replace(" ", "_"))
+    sent = []
+    up = {"mobile_app_my_phone"}
+
+    async def async_call(domain, name, data, blocking):
+        sent.append((domain, name, data["message"]))
+    hass = _hass(_state("sensor.phone_ssid", "home-net"))
+    hass.config_entries = types.SimpleNamespace(async_get_entry=lambda i: types.SimpleNamespace(data={"device_name": "My Phone"}))
+    hass.services = types.SimpleNamespace(has_service=lambda domain, name: name in up, async_call=async_call)
+    hass.async_create_task = run
+    monkeypatch.setattr(sextant.persons_mod, "gps_sources", lambda layout, person: ["device_tracker.phone", "device_tracker.gps", "device_tracker.gone"])
+    assert [ssid for ssid, _at in sextant._phone_ssids(hass, {}, "person.a")] == ["home-net"]
+    assert sextant._ask_phones_for_location(hass, {}, "person.a") is True
+    assert sent == [("notify", "mobile_app_my_phone", "request_location_update")]
+    up.clear()
+    assert sextant._ask_phones_for_location(hass, {}, "person.a") is False
+
+
+def test_only_an_outside_door_s_own_change_is_a_push(monkeypatch):
+    monkeypatch.setattr(sextant, "_exit_doors", frozenset({"binary_sensor.front"}))
+    monkeypatch.setattr(sextant, "_exit_door_opened", {})
+    sink = Sink()
+    world.record(sink)
+    sextant.note_exit_door("sensor.temperature", _state("sensor.temperature", "21"))
+    assert sink.calls == []
+    sextant.note_exit_door("binary_sensor.front", _state("binary_sensor.front", "on"))
+    [push] = sink.calls
+    assert push[0] == "push" and push[2:4] == ("exit_door", ("binary_sensor.front", "on"))
+    assert "binary_sensor.front" in sextant._exit_door_opened

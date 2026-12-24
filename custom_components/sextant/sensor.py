@@ -751,6 +751,29 @@ def normalize_sextant_registry_entity_ids_from_cache(hass):
     _rename_registry_entities(hass, expected_by_uid, "Post-add migration")
 
 @world.tick("platform.sensor")
+@world.pushes("bermuda_updated")
+def _bermuda_updated(hass):
+    """Bermuda has new readings: give a newly tracked device its sensors."""
+    sensors_cache = hass.data.get("sextant_sensors")
+    if sensors_cache is None:
+        return  # unloading/reloading
+    # Cheap guard: only do the (registry-walking) discovery when the set of
+    # tracked devices has actually changed.
+    tracked = bermuda_source.async_get_tracked_device_prefixes(hass)
+    if tracked is None or tracked == hass.data.get("sextant_known_things"):
+        return
+    hass.data["sextant_known_things"] = set(tracked)
+
+    new_sensors = []
+    for entity in sorted(tracked):
+        ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors)
+    from .button import ensure_release_buttons  # noqa: PLC0415
+    ensure_release_buttons(hass, sorted(tracked))
+    if new_sensors:
+        hass.data["sextant_add_entities"](new_sensors, update_before_add=True)
+        normalize_sextant_registry_entity_ids_from_cache(hass)
+
+
 async def async_setup_entry(hass, config_entry, async_add_entities):
     """Set dynamic sensors based on the filtered entities"""
     _LOGGER.info("async_setup_entry in sensor.py has been called")
@@ -902,24 +925,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     # the websocket.
     @callback
     def bermuda_updated():
-        sensors_cache = hass.data.get("sextant_sensors")
-        if sensors_cache is None:
-            return  # unloading/reloading
-        # Cheap guard: only do the (registry-walking) discovery when the set of
-        # tracked devices has actually changed.
-        tracked = bermuda_source.async_get_tracked_device_prefixes(hass)
-        if tracked is None or tracked == hass.data.get("sextant_known_things"):
-            return
-        hass.data["sextant_known_things"] = set(tracked)
-
-        new_sensors = []
-        for entity in sorted(tracked):
-            ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors)
-        from .button import ensure_release_buttons  # noqa: PLC0415
-        ensure_release_buttons(hass, sorted(tracked))
-        if new_sensors:
-            async_add_entities(new_sensors, update_before_add=True)
-            normalize_sextant_registry_entity_ids_from_cache(hass)
+        _bermuda_updated(hass)
 
     old_berm_unsub = hass.data.pop("sextant_bermuda_listener_unsub", None)
     if old_berm_unsub:

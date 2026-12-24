@@ -3309,6 +3309,36 @@ def _beacon_links(hass):
     return out
 
 
+@world.reads("bermuda.dump")
+async def _dump_devices(hass):
+    """What _refresh_dump_ages needs of Bermuda's dump, or None. Numbered, not keyed as the dump
+    is: its keys are device ids, and a recording never holds one."""
+    try:
+        devices = await wait_for(
+            hass.services.async_call(
+                "bermuda", "dump_devices", {"configured_devices": True},
+                blocking=True, return_response=True,
+            ),
+            timeout=DUMP_DEVICES_TIMEOUT_S,
+        ) or {}
+    except TimeoutError:
+        _LOGGER.warning(
+            "Receiver liveness: bermuda.dump_devices timed out after %ss; "
+            "skipping this refresh", DUMP_DEVICES_TIMEOUT_S,
+        )
+        return None
+    except Exception as e:
+        _LOGGER.info(f"Receiver liveness: dump_devices unavailable: {e}")
+        return None
+    if not isinstance(devices, dict):
+        return None
+    out = {}
+    for i, dev in enumerate(d for d in devices.values() if isinstance(d, dict)):
+        scanner = dev.get("_is_scanner") is True
+        out[i] = {"last_seen": dev.get("last_seen"), "_is_scanner": scanner, "name": dev.get("name") if scanner else None}
+    return out
+
+
 def _refresh_dump_ages(hass, dom, devices):
     """Update the cached per-scanner Bermuda-liveness ages from a dump payload.
 
@@ -3430,25 +3460,8 @@ async def update_receiver_liveness(hass):
         dom["rl_anchor_wall"] = time.time()
         dom["rl_newest"] = None  # not a dump; nothing to re-anchor against
     else:
-        try:
-            devices = await wait_for(
-                hass.services.async_call(
-                    "bermuda", "dump_devices", {"configured_devices": True},
-                    blocking=True, return_response=True,
-                ),
-                timeout=DUMP_DEVICES_TIMEOUT_S,
-            ) or {}
-        except TimeoutError:
-            _LOGGER.warning(
-                "Receiver liveness: bermuda.dump_devices timed out after %ss; "
-                "skipping this refresh", DUMP_DEVICES_TIMEOUT_S,
-            )
-            devices = None
-        except Exception as e:
-            _LOGGER.info(f"Receiver liveness: dump_devices unavailable: {e}")
-            devices = None
-
-        if isinstance(devices, dict):
+        devices = await _dump_devices(hass)
+        if devices is not None:
             _refresh_dump_ages(hass, dom, devices)
     ages = dom.get("rl_ages", {})
     elapsed = max(0.0, time.time() - dom["rl_anchor_wall"]) if dom.get("rl_anchor_wall") else 0.0
@@ -5237,6 +5250,13 @@ def _radar_specs(hass, now=None):
     now = time.time() if now is None else now
     if now - _radar_specs_cache["at"] < RADAR_SPECS_TTL_S and _radar_specs_cache["specs"]:
         return _radar_specs_cache["specs"]
+    specs = _find_radars(hass)
+    _radar_specs_cache.update(at=now, specs=specs)
+    return specs
+
+
+@world.reads("registry.radars", default={})
+def _find_radars(hass):
     ent_reg = er.async_get(hass)
     dev_reg = dr.async_get(hass)
     by_device = {}
@@ -5255,7 +5275,6 @@ def _radar_specs(hass, now=None):
         # For the Edit page's Find box: names often carry only the MAC's tail.
         spec["macs"] = sorted(v for kind, v in getattr(dev, "connections", ()) if kind in ("mac", "bluetooth")) if dev else []
         specs[device_id] = spec
-    _radar_specs_cache.update(at=now, specs=specs)
     return specs
 
 
@@ -5629,22 +5648,30 @@ def robot_things(layout):
     return [t for t, _v in robot_vacuums(layout)]
 
 
+@world.reads("registry.robot_map")
+def _robot_map_select(hass, vac):
+    """The Roborock integration's "selected map" select on this vacuum's device, or None."""
+    reg = er.async_get(hass)
+    device_id = getattr(reg.async_get(vac), "device_id", None)
+    for e in er.async_entries_for_device(reg, device_id) if device_id else ():
+        if (e.platform == "roborock" and e.entity_id.startswith("select.")
+                and str(e.unique_id or "").startswith("selected_map_")):
+            return e.entity_id
+    return None
+
+
 def _robot_other_map(hass, vac, cfg):
     """The map a Roborock has selected when it is not the one it was lined up
     on (robots.other_map), else None. Read from the Roborock integration's
     "selected map" select on the vacuum's device; a robot without one is
     placed as before."""
     try:
-        reg = er.async_get(hass)
-        device_id = getattr(reg.async_get(vac), "device_id", None)
-        for e in er.async_entries_for_device(reg, device_id) if device_id else ():
-            if (e.platform == "roborock" and e.entity_id.startswith("select.")
-                    and str(e.unique_id or "").startswith("selected_map_")):
-                st = world.state(hass, e.entity_id)
-                return robots_mod.other_map(cfg, st.state, st.attributes.get("options")) if st is not None else None
+        select = _robot_map_select(hass, vac)
+        st = world.state(hass, select) if select else None
+        return robots_mod.other_map(cfg, st.state, st.attributes.get("options")) if st is not None else None
     except Exception as e:  # noqa: BLE001 - not knowing the map must never stop the placing
         _LOGGER.debug("Robot %s: selected map not read: %s", vac, e)
-    return None
+        return None
 
 
 async def _robot_cycle(hass, layout):
@@ -5813,18 +5840,58 @@ def _robot_position_signature(row):
     return tuple(row.get(key) for key in fields)
 
 
-async def _ecovacs_source_changed(hass, event):
-    entity_id = (event.data or {}).get("entity_id")
-    layout = get_layout(hass)
+def _ecovacs_robots_of(layout, entity_id):
+    """[(vacuum, its settings)] of the Ecovacs robots this entity is the vacuum or the map of."""
     if not isinstance(layout, dict):
-        return
+        return []
+    return [(vac, cfg) for vac, cfg in _robots(layout).items()
+            if isinstance(cfg, dict) and cfg.get("provider") == "ecovacs" and entity_id in (vac, cfg.get("map_entity"))]
+
+
+async def _ecovacs_source_changed(hass, event):
+    # Every state change in the house comes here: only a robot's own is a push.
+    entity_id = (event.data or {}).get("entity_id")
+    if _ecovacs_robots_of(get_layout(hass), entity_id):
+        await _ecovacs_entity_changed(hass, entity_id)
+
+
+@world.pushes("ecovacs")
+async def _ecovacs_entity_changed(hass, entity_id):
+    layout = get_layout(hass)
     changed = False
-    for vac, cfg in _robots(layout).items():
-        if (isinstance(cfg, dict) and cfg.get("provider") == "ecovacs"
-                and entity_id in (vac, cfg.get("map_entity"))):
-            changed = await _ecovacs_robot_cycle(hass, layout, vac, cfg) or changed
+    for vac, cfg in _ecovacs_robots_of(layout, entity_id):
+        changed = await _ecovacs_robot_cycle(hass, layout, vac, cfg) or changed
     if changed:
         async_dispatcher_send(hass, SIGNAL_BPS_UPDATE, _push_payload(hass))
+
+
+class RobotReadError(Exception):
+    """A robot's position read failed, with the reason it gave."""
+
+
+# These two answer (position, why it failed) rather than raise, so a failed read is recorded too.
+@world.reads("service.ecovacs.raw_get_positions", default=(None, None))
+async def _ecovacs_position(hass, vac, map_id, rotation):
+    try:
+        response = await hass.services.async_call(
+            "ecovacs", "raw_get_positions", {"entity_id": vac},
+            blocking=True, return_response=True,
+        )
+        return ecovacs_mod.raw_position(response, vac, map_id, rotation), None
+    except Exception as e:  # noqa: BLE001 - the poll handles it
+        return None, str(e)
+
+
+@world.reads("service.roborock.get_vacuum_current_position", default=(None, None))
+async def _roborock_position(hass, vac):
+    try:
+        resp = await hass.services.async_call(
+            "roborock", "get_vacuum_current_position", {"entity_id": vac},
+            blocking=True, return_response=True,
+        )
+        return (resp or {}).get(vac) if isinstance(resp, dict) else None, None
+    except Exception as e:  # noqa: BLE001 - the poll handles it
+        return None, str(e)
 
 
 async def _ecovacs_robot_poll(hass, vac, map_id, rotation, epoch=0):
@@ -5832,11 +5899,9 @@ async def _ecovacs_robot_poll(hass, vac, map_id, rotation, epoch=0):
     rs = _robot_state.setdefault(vac, _new_robot_state())
     try:
         try:
-            response = await hass.services.async_call(
-                "ecovacs", "raw_get_positions", {"entity_id": vac},
-                blocking=True, return_response=True,
-            )
-            position = ecovacs_mod.raw_position(response, vac, map_id, rotation)
+            position, error = await _ecovacs_position(hass, vac, map_id, rotation)
+            if error is not None:
+                raise RobotReadError(error)
             if rs.get("epoch", 0) != epoch:
                 return  # the robot docked or undocked while this read was out
             if position is None:
@@ -5897,6 +5962,13 @@ def _robot_map_path(hass, vac, at_xy):
     new segment): the caller breaks the line there instead of joining two
     passes with a straight line. Returns that list or None.
     """
+    return _roborock_path((hass, at_xy), vac)
+
+
+# The position stands beside hass, not in the key: it is the position service's own answer, already recorded.
+@world.reads("entries.roborock")
+def _roborock_path(asked, vac):
+    hass, at_xy = asked
     duid = _robot_trail_duid(hass, vac)
     best = None
     try:
@@ -6091,11 +6163,9 @@ async def _robot_poll(hass, vac):
     get_vacuum_current_position) and remember the answer."""
     rs = _robot_state.setdefault(vac, _new_robot_state())
     try:
-        resp = await hass.services.async_call(
-            "roborock", "get_vacuum_current_position", {"entity_id": vac},
-            blocking=True, return_response=True,
-        )
-        pos = (resp or {}).get(vac) if isinstance(resp, dict) else None
+        pos, error = await _roborock_position(hass, vac)
+        if error is not None:
+            raise RobotReadError(error)
         if isinstance(pos, dict) and isinstance(pos.get("x"), (int, float)) and isinstance(pos.get("y"), (int, float)):
             if _robot_other_map(hass, vac, _robots(get_layout(hass)).get(vac) or {}):
                 return  # the map changed while this read was out: its millimetres and trail may be the other map's
@@ -6766,6 +6836,22 @@ _charging_asked: set = set()   # (thing, sensor) pairs whose charge sensor's his
 CHARGE_LOOKBACK_S = 3 * 86400.0
 
 
+@world.reads("history.last_charge", default=(None, False))
+async def _last_charge(asked, sensor):
+    """(when the sensor's last charge began or None, whether to ask again)."""
+    hass, now = asked   # the time is no part of the key
+    try:
+        from homeassistant.components.recorder import get_instance, history  # noqa: PLC0415
+        start = datetime.fromtimestamp(now - CHARGE_LOOKBACK_S, timezone.utc)
+        found = await get_instance(hass).async_add_executor_job(
+            lambda: history.state_changes_during_period(
+                hass, start, None, sensor, no_attributes=True, include_start_time_state=False))
+        return persons_mod.last_charge_began(found.get(sensor)), False
+    except Exception as e:  # noqa: BLE001 - no recorder: the hold starts with the next charge
+        _LOGGER.debug("Charge history for %s not read: %s", sensor, e)
+        return None, "recorder" in hass.config.components   # the recorder was not ready: ask again next cycle
+
+
 def _ask_last_charge(hass, ent, sensor, now):
     """A charge that finished before this run began (a restart, an upgrade) left no
     record, and a watch full on its puck then won over the phone its owner carries.
@@ -6775,20 +6861,12 @@ def _ask_last_charge(hass, ent, sensor, now):
     _charging_asked.add((ent, sensor))
 
     async def ask():
-        try:
-            from homeassistant.components.recorder import get_instance, history  # noqa: PLC0415
-            start = datetime.fromtimestamp(now - CHARGE_LOOKBACK_S, timezone.utc)
-            found = await get_instance(hass).async_add_executor_job(
-                lambda: history.state_changes_during_period(
-                    hass, start, None, sensor, no_attributes=True, include_start_time_state=False))
-            began = persons_mod.last_charge_began(found.get(sensor))
-            same = (get_layout(hass) or {}).get("thing_charging_entity", {}).get(ent) == sensor   # not re-pointed meanwhile
-            if began is not None and same and _last_charging.get(ent) is None:   # a charge seen live meanwhile wins
-                _last_charging[ent] = began
-        except Exception as e:  # noqa: BLE001 - no recorder: the hold starts with the next charge
-            _LOGGER.debug("Charge history for %s not read: %s", sensor, e)
-            if "recorder" in hass.config.components:
-                _charging_asked.discard((ent, sensor))   # the recorder was not ready: ask again next cycle
+        began, again = await _last_charge((hass, now), sensor)
+        if again:
+            _charging_asked.discard((ent, sensor))
+        same = ((get_layout(hass) or {}).get("thing_charging_entity") or {}).get(ent) == sensor   # not re-pointed meanwhile
+        if began is not None and same and _last_charging.get(ent) is None:   # a charge seen live meanwhile wins
+            _last_charging[ent] = began
     hass.async_create_task(ask())
 
 
@@ -6900,6 +6978,29 @@ def _wifi_access_points(hass, layout, macs):
     return out
 
 
+@world.reads("registry.access_points")
+def _access_point_devices(hass, macs):
+    """{mac: {"name", "area_id", "floor_id"}} from the device and area registries, or None without them."""
+    try:
+        from homeassistant.helpers import area_registry as ar, device_registry as dr  # noqa: PLC0415
+        dev_reg, area_reg = dr.async_get(hass), ar.async_get(hass)
+    except Exception:  # noqa: BLE001 - tests without registries: only the plan places them
+        return None
+    if dev_reg is None:
+        return None
+    out = {}
+    for device in _iter_registry_devices(dev_reg):
+        found = [k for k in (wifi_mod._mac_key(c[1]) for c in (getattr(device, "connections", None) or ()) if c[0] == "mac") if k in macs]
+        if not found:
+            continue
+        area_id = getattr(device, "area_id", None)
+        area = area_reg.async_get_area(area_id) if area_id else None
+        for mac in found:
+            out[mac] = {"name": getattr(device, "name_by_user", None) or getattr(device, "name", None),
+                        "area_id": area_id, "floor_id": getattr(area, "floor_id", None)}
+    return out
+
+
 def _wifi_access_points_uncached(hass, layout, macs):
     """{ap mac: {"name", "floor", "room", "area_id", "floor_id", "placed"}} for
     the access points in ``macs`` (the ones some client is on).
@@ -6927,12 +7028,8 @@ def _wifi_access_points_uncached(hass, layout, macs):
             return {**info, "placed": False}
         return {**info, "floor": p["floor"], "room": _room_at(rooms.get(p["floor"]), p["x"], p["y"]), "placed": True}
 
-    try:
-        from homeassistant.helpers import area_registry as ar, device_registry as dr  # noqa: PLC0415
-        dev_reg, area_reg = dr.async_get(hass), ar.async_get(hass)
-    except Exception:  # noqa: BLE001 - tests without registries: only the plan places them
-        dev_reg = area_reg = None
-    if dev_reg is not None:
+    devices = _access_point_devices(hass, tuple(sorted(wanted)))
+    if devices is not None:
         rooms_by_area, floors_by_id = {}, {}
         for floor in layout.get("floor") or []:
             if isinstance(floor.get("floor_id"), str):
@@ -6940,20 +7037,12 @@ def _wifi_access_points_uncached(hass, layout, macs):
             for z in floor.get("zones") or []:
                 if isinstance(z.get("area_id"), str) and z["area_id"] and not z.get("no_go"):
                     rooms_by_area.setdefault(z["area_id"], (floor["name"], z["entity_id"]))
-        for device in _iter_registry_devices(dev_reg):
-            found = [k for k in (wifi_mod._mac_key(c[1]) for c in (getattr(device, "connections", None) or ()) if c[0] == "mac") if k in wanted]
-            if not found:
-                continue
-            area_id = getattr(device, "area_id", None)
+        for mac, device in devices.items():
+            area_id, floor_id = device["area_id"], device["floor_id"]
             floor_name, room = rooms_by_area.get(area_id, (None, None))
-            area = area_reg.async_get_area(area_id) if area_id else None
-            floor_id = getattr(area, "floor_id", None)
             if floor_name is None and floor_id:
                 floor_name = floors_by_id.get(floor_id)
-            info = {"name": getattr(device, "name_by_user", None) or getattr(device, "name", None), "floor": floor_name, "room": room,
-                    "area_id": area_id, "floor_id": floor_id}
-            for mac in found:
-                out[mac] = where(mac, info)
+            out[mac] = where(mac, {"name": device["name"], "floor": floor_name, "room": room, "area_id": area_id, "floor_id": floor_id})
     for mac in placed:
         if mac not in out:
             out[mac] = where(mac, {"name": names.get(mac), "floor": None, "room": None, "area_id": None, "floor_id": None})
@@ -6968,6 +7057,7 @@ WIFI_HEAT_SEEN_S = 120.0
 WIFI_HEAT_EVERY_S = 10.0
 
 
+@world.reads("entries.unifi")
 def _unifi_clients(hass):
     """{mac: raw} for every wireless client the UniFi controller has, or None
     while no UniFi hub is set up. All of them, whatever Home Assistant tracks:
@@ -7126,6 +7216,25 @@ def wifi_field(layout, floor, squares, now=None, band=None):
     return {"grid": field_mod.grid_bands(layout, models, floor, squares, band) if models and floor else None, "models": models}
 
 
+@world.reads("registry.wifi", default={})
+def _unifi_trackers(asked):
+    """{tracker: whether its device is Ubiquiti's own} for the UniFi ones among these router trackers."""
+    hass, trackers = asked   # the trackers come from the recorded states: no part of the key
+    out = {}
+    try:
+        from homeassistant.helpers import device_registry as dr, entity_registry as er  # noqa: PLC0415
+        ent_reg, dev_reg = er.async_get(hass), dr.async_get(hass)
+        for entity_id in trackers:
+            entry = ent_reg.async_get(entity_id)
+            device = dev_reg.async_get(entry.device_id) if entry and entry.device_id else None
+            if entry is None or entry.platform != "unifi" or device is None:
+                continue
+            out[entity_id] = str(getattr(device, "manufacturer", "") or "").startswith("Ubiquiti")
+    except Exception:  # noqa: BLE001 - no registries: the referenced access points still rule themselves out
+        pass
+    return out
+
+
 def _wifi_cycle(hass, layout, by_person):
     """This cycle's Wi-Fi view (see _wifi_now): the client trackers, the
     access points, and which tracker is whose - the People card's table
@@ -7136,27 +7245,18 @@ def _wifi_cycle(hass, layout, by_person):
     # points and switches as clients of nothing): neither is a phone.
     known = _wifi_store.setdefault("clients", {})
     infra = set()
-    try:
-        from homeassistant.helpers import device_registry as dr, entity_registry as er  # noqa: PLC0415
-        ent_reg, dev_reg = er.async_get(hass), dr.async_get(hass)
-        # The registry says which router trackers are clients before any has
-        # shown an access point: a UniFi tracker whose device is not a
-        # Ubiquiti device is a client; one whose device is, is the network.
-        for entity_id, _state, attrs in states:
-            if attrs.get("source_type") != wifi_mod.ROUTER:
-                continue
-            entry = ent_reg.async_get(entity_id)
-            device = dev_reg.async_get(entry.device_id) if entry and entry.device_id else None
-            if entry is None or entry.platform != "unifi" or device is None:
-                continue
-            mac = wifi_mod._mac_key(attrs.get("mac"))
-            if str(getattr(device, "manufacturer", "") or "").startswith("Ubiquiti"):
-                if mac:
-                    infra.add(mac)
-            else:
-                known.setdefault(entity_id, {"mac": mac})
-    except Exception:  # noqa: BLE001 - no registries: the referenced access points still rule themselves out
-        pass
+    # The registry says which router trackers are clients before any has
+    # shown an access point: a UniFi tracker whose device is not a
+    # Ubiquiti device is a client; one whose device is, is the network.
+    ubiquiti = _unifi_trackers((hass, [e for e, _state, attrs in states if attrs.get("source_type") == wifi_mod.ROUTER]))
+    for entity_id, _state, attrs in states:
+        if entity_id not in ubiquiti:
+            continue
+        mac = wifi_mod._mac_key(attrs.get("mac"))
+        if not ubiquiti[entity_id]:
+            known.setdefault(entity_id, {"mac": mac})
+        elif mac:
+            infra.add(mac)
     first = wifi_mod.candidates(states, known=known)
     infra |= {c["ap"] for c in first.values() if c.get("ap")}
     aps = _wifi_access_points(hass, layout, infra)
@@ -7278,20 +7378,25 @@ def _wifi_floor_factor(entity, layout, floor_name):
     return wifi_mod.floor_factor(wifi["odds"], floor_name, weight)
 
 
+@world.reads("entries.mobile_app")
+def _phone_notifier(hass, eid):
+    """The notify action that reaches this tracker's companion-app phone, or None (no phone, or not up yet)."""
+    entry = er.async_get(hass).async_get(eid)
+    if not entry or entry.platform != "mobile_app" or not entry.config_entry_id:
+        return None
+    cfg = hass.config_entries.async_get_entry(entry.config_entry_id)
+    name = "mobile_app_" + slugify(str((cfg.data if cfg else {}).get("device_name") or ""))
+    return name if hass.services.has_service("notify", name) else None
+
+
 def _ask_phones_for_location(hass, layout, person):
     """Fire a request_location_update push at each of the person's companion-app
     phones. False when none was sent (no phone, or its notify service is not
     up yet), so the caller asks again next cycle."""
-    ent_reg = er.async_get(hass)
     sent = False
     for eid in persons_mod.gps_sources(layout, person):
         try:
-            entry = ent_reg.async_get(eid)
-            if not entry or entry.platform != "mobile_app" or not entry.config_entry_id:
-                continue
-            cfg = hass.config_entries.async_get_entry(entry.config_entry_id)
-            name = "mobile_app_" + slugify(str((cfg.data if cfg else {}).get("device_name") or ""))
-            if hass.services.has_service("notify", name):
+            if name := _phone_notifier(hass, eid):
                 hass.async_create_task(hass.services.async_call(
                     "notify", name, {"message": "request_location_update"}, blocking=False))
                 sent = True
@@ -7300,22 +7405,28 @@ def _ask_phones_for_location(hass, layout, person):
     return sent
 
 
+@world.reads("registry.phones", default=())
+def _phone_ssid_sensors(hass, eid):
+    """The Wi-Fi network sensors on this tracker's companion-app phone."""
+    ent_reg = er.async_get(hass)
+    entry = ent_reg.async_get(eid)
+    if not entry or entry.platform != "mobile_app" or not entry.device_id:
+        return []
+    return [e.entity_id for e in er.async_entries_for_device(ent_reg, entry.device_id)
+            if e.domain == "sensor" and e.entity_id.endswith(("_ssid", "_wifi_connection"))]
+
+
 def _phone_ssids(hass, layout, person):
     """[(network, when it changed)] from the Wi-Fi network sensor of each of the person's
     companion-app phones (their GPS sources; iOS *_ssid, Android *_wifi_connection), for
     persons.ssid_left. None found, or the registry not up: [], which says nothing."""
     out = []
     try:
-        ent_reg = er.async_get(hass)
         for eid in persons_mod.gps_sources(layout, person):
-            entry = ent_reg.async_get(eid)
-            if not entry or entry.platform != "mobile_app" or not entry.device_id:
-                continue
-            for e in er.async_entries_for_device(ent_reg, entry.device_id):
-                if e.domain == "sensor" and e.entity_id.endswith(("_ssid", "_wifi_connection")):
-                    st = world.state(hass, e.entity_id)
-                    if st is not None:
-                        out.append((st.state, st.last_changed.timestamp()))
+            for sensor in _phone_ssid_sensors(hass, eid):
+                st = world.state(hass, sensor)
+                if st is not None:
+                    out.append((st.state, st.last_changed.timestamp()))
     except Exception:  # noqa: BLE001 - a phone's network is a help, never a stop
         _LOGGER.debug("Phone networks for %s not read", person, exc_info=True)
     return out
@@ -7331,7 +7442,17 @@ _exit_doors, _exit_door_opened, _exit_out = frozenset(), {}, {}
 def note_exit_door(entity_id, state):
     """An outside door's new state, from the state listener (sensor.py): an
     opening is shorter than a cycle, so the cycle alone would miss it."""
-    if entity_id in _exit_doors and state is not None and rooms_mod.door_closed(state.state) is False:
+    if entity_id in _exit_doors and state is not None:   # every state change comes here: only a door's own is a push
+        _exit_door_changed(None, entity_id, state.state)
+
+
+@world.pushes("exit_door")
+def _exit_door_changed(_hass, entity_id, state):
+    _exit_door_reads(entity_id, state)
+
+
+def _exit_door_reads(entity_id, state):
+    if rooms_mod.door_closed(state) is False:
         _exit_door_opened[entity_id] = time.time()
 
 
@@ -7394,7 +7515,8 @@ def _update_person_sensors(hass):
     global _event_visits, _events_from, _event_places, _place_pending, _exit_doors
     _exit_doors = frozenset(persons_mod.exit_doors(layout))
     for door in _exit_doors:
-        note_exit_door(door, world.state(hass, door))   # a door standing open
+        if (st := world.state(hass, door)) is not None:   # a door standing open
+            _exit_door_reads(door, st.state)   # not note_exit_door: the cycle's own reading is no push
     # The networks the router's clients are on: the house's own (persons.ssid_left).
     home_ssids = {c["ssid"] for c in (view.get("candidates") or {}).values() if c.get("ssid")}
     if _event_visits is None:
@@ -11328,6 +11450,18 @@ async def _start_layout(hass):
     await restore_position_history(hass)
 
 
+@world.reads("entries.options", default={})
+def _entry_options(asked):
+    """Sextant's own options that are set, from the entry being set up, else from its first one."""
+    hass, config = asked
+    if hasattr(config, "options"):
+        options = config.options
+    else:
+        entries = hass.config_entries.async_entries(DOMAIN)
+        options = entries[0].options if entries else {}
+    return {key: options[key] for key in (OPTION_SHOW_SIDEBAR_PANEL, OPTION_UPDATE_INTERVAL) if key in options}
+
+
 async def async_setup(hass, config):
     """Set up the Sextant integration."""
     _LOGGER.info("Sextant integration initierad.")
@@ -11397,16 +11531,9 @@ async def async_setup(hass, config):
             _LOGGER.error(f"Could not create the folder {thing_icons_dir}: {e}")
             return
 
-        show_sidebar_panel = True
-        update_interval = DEFAULT_UPDATE_INTERVAL
-        if hasattr(config, "options"):
-            show_sidebar_panel = config.options.get(OPTION_SHOW_SIDEBAR_PANEL, True)
-            update_interval = config.options.get(OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
-        else:
-            entries = hass.config_entries.async_entries(DOMAIN)
-            if entries:
-                show_sidebar_panel = entries[0].options.get(OPTION_SHOW_SIDEBAR_PANEL, True)
-                update_interval = entries[0].options.get(OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
+        options = _entry_options((hass, config))
+        show_sidebar_panel = options.get(OPTION_SHOW_SIDEBAR_PANEL, True)
+        update_interval = options.get(OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
         global secToUpdate
         secToUpdate = update_interval
         panels = hass.data.get("frontend_panels", {})
