@@ -114,6 +114,21 @@ class _Entries:
         return all(e.state is sextant.ConfigEntryState.LOADED for e in self.entries)
 
 
+def _stub_loader(hass, monkeypatch):
+    """Home Assistant's cached record of the integration: "old" until a reload swaps in the rescan."""
+    hass.data[sextant.DATA_INTEGRATIONS] = {"reloadme": "old-record"}
+    hass.data[sextant.DATA_CUSTOM_COMPONENTS] = {"stale": True}
+    hass.invalidated = []
+    hass.found = found = {"reloadme": "new-record"}
+
+    async def rescan(h):
+        assert sextant.DATA_CUSTOM_COMPONENTS not in h.data  # the cache is dropped first
+        return found
+
+    monkeypatch.setattr(sextant, "async_get_custom_components", rescan)
+    monkeypatch.setattr(sextant, "async_invalidate_translations", lambda h, domains: hass.invalidated.append(domains))
+
+
 def _reload_fixture(tmp_path, monkeypatch):
     """A fake integration "reloadme" that stands in for sextant, so the real files are never edited."""
     import asyncio
@@ -144,6 +159,7 @@ def _reload_fixture(tmp_path, monkeypatch):
     asyncio.run(hass.config_entries.async_setup("x"))
     assert entry.running == 1
     old = sys.modules["reloadme"]
+    _stub_loader(hass, monkeypatch)
 
     def reload():
         asyncio.run(sextant._reload_code_once(hass))
@@ -487,3 +503,32 @@ def test_a_rollback_unloads_a_platform_only_the_new_code_has(tmp_path, monkeypat
     with pytest.raises(Exception, match="previous code"):
         reload()
     assert "lawn_mower" in hass.config_entries.forwarded
+
+
+def test_a_reload_swaps_in_the_rescanned_integration_record(tmp_path, monkeypatch):
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    write("sub.py", "VALUE = 2\n")
+    reload()
+    assert hass.data[sextant.DATA_INTEGRATIONS]["reloadme"] == "new-record"
+    assert hass.invalidated == [{"reloadme"}]
+
+
+def test_a_domain_missing_from_the_rescan_changes_nothing(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    hass.found.clear()
+    with pytest.raises(Exception, match="does not accept the files"):
+        reload()
+    assert entry.state is sextant.ConfigEntryState.LOADED and sys.modules["reloadme"] is old
+    assert hass.data[sextant.DATA_INTEGRATIONS]["reloadme"] == "old-record"
+
+
+def test_a_rollback_restores_the_old_integration_record(tmp_path, monkeypatch):
+    import pytest
+
+    hass, entry, old, reload, write = _reload_fixture(tmp_path, monkeypatch)
+    write("sub.py", "VALUE = no_such_name\n")
+    with pytest.raises(Exception, match="previous code is running again"):
+        reload()
+    assert hass.data[sextant.DATA_INTEGRATIONS]["reloadme"] == "old-record"

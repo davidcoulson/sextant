@@ -31,6 +31,7 @@ from homeassistant.core import ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.loader import DATA_CUSTOM_COMPONENTS, DATA_INTEGRATIONS, async_get_custom_components
 from homeassistant.helpers import config_validation as cv
 import logging
 import asyncio
@@ -11081,6 +11082,22 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
         return _forget_code(hass, __name__, DOMAIN) if forget else []
 
 
+try:
+    from homeassistant.helpers.translation import async_invalidate_translations
+except ImportError:  # Home Assistant before 2026.11
+    from homeassistant.helpers.translation import _async_get_translations_cache
+
+    def async_invalidate_translations(hass, integrations: set[str]) -> None:
+        """Forget the names read from translations, so the next use reads the files again."""
+        data = _async_get_translations_cache(hass).cache_data
+        for loaded in data.loaded.values():
+            loaded.difference_update(integrations)
+        for categories in data.cache.values():
+            for components in categories.values():
+                for domain in integrations:
+                    components.pop(domain, None)
+
+
 RELOAD_NOTICE = "sextant_reload_code"
 _BLOCKED_MESSAGE = "Sextant's last rollback left the new code running; restart Home Assistant"
 
@@ -11129,6 +11146,11 @@ async def _reload_code_once(hass) -> None:
     # Checked before anything is unloaded, so a typo costs nothing.
     if problem := await hass.async_add_executor_job(_syntax_error):
         raise HomeAssistantError(f"Sextant was not reloaded: {problem}. The running code is unchanged")
+    hass.data.pop(DATA_CUSTOM_COMPONENTS, None)  # so the next line scans the folder again
+    integration = (await async_get_custom_components(hass)).get(DOMAIN)
+    if integration is None:
+        raise HomeAssistantError("Sextant was not reloaded: Home Assistant does not accept the files on disk; "
+                                 "see the log. The running code is unchanged")
     # Disabled and ignored entries are never set up, so they are not ours to reload.
     entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False, include_disabled=False)
     if not hass.config_entries.async_loaded_entries(DOMAIN):
@@ -11153,6 +11175,13 @@ async def _reload_code_once(hass) -> None:
         note = f"; {down} did not set up again either" if down else ""
         raise HomeAssistantError(f"{err}{note}; restart Home Assistant") from err
     previous = await _reset_runtime_state(hass, forget=True)
+    # Home Assistant's record of the integration lists its files as they were at startup and its
+    # translations are cached: without this a platform file new in the update cannot load and new
+    # entities get names from missing translations. One assignment, as others look it up meanwhile.
+    records = hass.data[DATA_INTEGRATIONS]
+    old_record = records[DOMAIN]
+    records[DOMAIN] = integration
+    async_invalidate_translations(hass, {DOMAIN})
     # Importing config_flow registers the new flow class; a rollback puts this one back.
     old_flow = config_entries.HANDLERS.get(DOMAIN)
 
@@ -11196,6 +11225,8 @@ async def _reload_code_once(hass) -> None:
                                      "restart Home Assistant")
         await _reset_runtime_state(hass)  # a setup that failed partway left its flags set
         _restore_code(hass, previous)
+        records[DOMAIN] = old_record
+        async_invalidate_translations(hass, {DOMAIN})
         if old_flow is None:
             config_entries.HANDLERS.pop(DOMAIN, None)
         else:
