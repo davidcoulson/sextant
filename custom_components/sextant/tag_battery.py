@@ -83,12 +83,13 @@ def byte_slot(frame):
 
 
 def byte_peak(manufacturer_data) -> int | None:
-    """The motion peak, in mg, a byte_frame tag sends in its frame's last byte: 8 mg a step, the
+    """The motion peak, in mg, a byte_frame tag sends in its frame's last byte: 32 mg a step, the
     highest of its last seconds. That byte is the iBeacon's measured power, which nothing here
-    reads; a tag flashed before 2026-12-23 still sends its power there. None for any other frame."""
+    reads; a tag flashed before 2026-12-23 still sends its power there, and one flashed before
+    2026-12-24 counts 8 mg a step, so its peak reads four times too high. None for any other frame."""
     if byte_frame(manufacturer_data) is None:
         return None
-    return bytes(manufacturer_data[APPLE])[22] * 8
+    return bytes(manufacturer_data[APPLE])[22] * 32
 
 
 def _packet_data(info) -> dict:
