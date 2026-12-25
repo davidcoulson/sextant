@@ -180,7 +180,8 @@ development, and only an administrator can call it.
   time is over starts a new one. Sextant never deletes them, and does not start
   another while the folder holds more than 8192 MB.
 - To stop early, call it with `stop: true`. It also stops, with a notification, if
-  the disk cannot keep up, Bermuda does not answer or something fails.
+  the disk cannot keep up, Bermuda does not answer or something fails. The log
+  then has a warning that says why and what was waiting to be written.
 - It needs the Bermuda fork's API to be answering: lines are written only once
   Bermuda has said which ids to replace, so without it the recording stops early,
   with the same notification as for a slow disk.

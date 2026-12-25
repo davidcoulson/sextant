@@ -40,6 +40,11 @@ LOCK = "sextant_cycle_lock"       # hass.data: held by a start, a stop and an op
 STARTING = "sextant_cycle_starting"   # hass.data: from an accepted start until its reload is over
 FULL_MB = 8192
 FLUSH_SECS = 30   # with no cycle ending, a write is due this often
+# A write is also due each time the queue passes another quarter of the length that ends the recording as "overload",
+# without waiting for a cycle's end: a cycle held up by what it reads is what lets the queue grow. A quarter is far more
+# than a cycle queues (the largest answer known, a pin store of 37 million characters, is a seventh of the limit), and
+# leaves three quarters for what is queued while the write runs.
+WRITE_AT = 4
 LAST_SECS = 10    # how long a stop, an unload and Home Assistant's own stop wait for the last lines
 TEACHES = "bermuda.async_get_tracked_devices"
 # What the engine fires. Not hot_reload: that is reload_code's, and other integrations fire it too.
@@ -76,13 +81,17 @@ def _notify(hass, message: str) -> None:
 
 
 def _guarded(method):
-    """On the engine's path: ignored once the recording is closed, and an error closes it and goes no further."""
+    """On the engine's path: ignored once the recording is closed, and an error closes it and goes no further.
+    Whatever it queued, a write is asked for when that took the queue past another quarter (see WRITE_AT)."""
     @functools.wraps(method)
     def guarded(self, *args):
         if self.recording.closed:
             return
         try:
+            before = self._quarters()
             method(self, *args)
+            if self._quarters() > before and not self.recording.closed:
+                self._flush()
         except Exception:  # noqa: BLE001
             _LOGGER.exception("The cycle recorder failed and has stopped")
             self.recording.close("error")
@@ -203,6 +212,9 @@ class Recorder:
             self._layout_version = version
 
     # --- writing --- #
+
+    def _quarters(self) -> int:
+        return self.recording.waiting * WRITE_AT // max(cycle_log._MAX_QUEUED, 1)
 
     def _flush(self) -> None:
         """Ask Bermuda for its devices, and write what it has answered for in an executor thread."""
@@ -339,6 +351,10 @@ class Recorder:
         self.hass.loop.call_soon_threadsafe(self._closed_itself, reason)
 
     def _closed_itself(self, reason: str) -> None:
+        if reason != "time":   # nobody asked for this end, and most houses log from WARNING up. Said even if an unload was first.
+            chars, readers = self.recording.dropped
+            _LOGGER.warning("The cycle recording ended by itself (%s): %s. %s characters were waiting to be written, "
+                            "most of them answers of: %s", reason, self.folder, f"{chars:,}", ", ".join(readers) or "no reader")
         if self.hass.data.get(DATA) is self:   # else an unload or a stop was first
             self._detach()
             self.hass.async_create_task(self._finish(reason))

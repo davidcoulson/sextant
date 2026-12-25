@@ -644,6 +644,47 @@ def test_the_end_of_the_window_closes_it_and_says_so(tmp_path, notes, bermuda, c
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("reason", ["overload", "size", "error", "time"])
+def test_an_end_nobody_asked_for_is_a_warning_that_names_the_readers_and_no_value(tmp_path, notes, bermuda, caplog, monkeypatch, reason):
+    async def scenario():
+        hass = await _open(tmp_path)
+        recorder = hass.data[cycle_recorder.DATA]
+        hass.held = []   # nothing is written, so all of it is queued at the end
+
+        async def work(hass):
+            hass.found = [_state("sensor.secret_place", note="where " + "y" * 900)]
+            world.states(hass, "sensor")
+            world.entity_ids(hass, "sensor", "secret")
+            hass.found = [types.SimpleNamespace(entity_id="zone.secret_place", name="secret " + "z" * 300)]
+            world.zones(hass)
+            hass.found = []
+            world.state(hass, "sensor.secret_place")
+            waiting = recorder.recording.waiting
+            if reason == "overload":
+                monkeypatch.setattr(cycle_log, "_MAX_QUEUED", waiting)
+                world.entity_ids(hass, "sensor", "another")
+            else:
+                recorder.recording.close(reason)
+            return waiting
+
+        waiting = await _cycle(work)(hass)
+        _run_held(hass)
+        hass.held = None
+        await _settle()
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        if reason == "time":
+            assert warnings == [] and len(notes) == 1
+            return
+        [said] = warnings
+        assert reason in said and str(_folders(tmp_path)[0]) in said and len(notes) == 1
+        assert re.search(r"states, zones, entity_ids\b", said), "the three that queued the most, most first"
+        queued = int(re.search(r"([\d,]+) characters", said)[1].replace(",", ""))
+        assert waiting <= queued <= waiting + 100
+        assert "secret" not in said and "yyy" not in said and "sensor" not in said
+
+    asyncio.run(scenario())
+
+
 def test_a_close_from_an_executor_thread_is_handled_on_the_loop(tmp_path, notes, bermuda):
     async def scenario():
         hass = await _open(tmp_path)
@@ -906,6 +947,121 @@ def test_a_recording_that_closes_during_the_cycle_sends_no_job_at_its_end(tmp_pa
         await _settle()
         assert sent == [] and world.mode == "off"
         assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+    asyncio.run(scenario())
+
+
+def _read_another(hass, k, chars=300):
+    """A read no earlier one of the tick answers, of some 100 characters more than `chars`."""
+    hass.found = [_state(f"sensor.n{k}", note="x" * chars)]
+    world.states(hass, "sensor", f"n{k}")
+
+
+def test_a_queue_that_grows_while_no_cycle_ends_is_written_before_it_is_too_long(tmp_path, bermuda, monkeypatch):
+    async def scenario():
+        hass = await _open(tmp_path)
+        recording = hass.data[cycle_recorder.DATA].recording
+        monkeypatch.setattr(cycle_log, "_MAX_QUEUED", 4000)
+        hass.held = []
+        jobs = []
+
+        def work(hass):
+            for k in range(40):   # 16,000 characters, and the cycle does not end
+                _read_another(hass, k)
+                if hass.held:
+                    assert 1000 <= recording.waiting < 1500, "at the read that passed the quarter, not later"
+                    assert [args for _fn, args in hass.held] == [(recording.queued,)]
+                    jobs.append(_run_held(hass))
+                    assert recording.waiting == 0
+
+        _cycle(work)(hass)
+        assert recording.closed is None, "it ended as overload"
+        assert len(jobs) >= 10 and set(jobs) == {1}
+        _run_held(hass)
+        assert sum(line["k"] == "read" for line in _lines(tmp_path)) == 40
+
+    asyncio.run(scenario())
+
+
+def test_a_long_queue_asks_a_silent_bermuda_once_a_quarter_not_at_every_read(tmp_path, monkeypatch, notes):
+    async def scenario():
+        asked = []
+        api = _install_bermuda_api(monkeypatch, {"version": 1, "devices": {}})
+        api.SNAPSHOT_FEATURES = ("tracked_devices",)
+        hass = await _open(tmp_path)
+        recording = hass.data[cycle_recorder.DATA].recording
+        api.async_get_tracked_devices = lambda hass: asked.append(recording.waiting)   # answers None: nothing may be written
+        monkeypatch.setattr(cycle_log, "_MAX_QUEUED", 4000)
+        hass.held = []
+        _cycle(lambda hass: [_read_another(hass, k) for k in range(40)])(hass)
+        assert recording.closed == "overload"
+        assert [waiting // 500 for waiting in asked] == [2, 4, 6], "at each quarter passed"
+        assert [args for _fn, args in hass.held] == [], "and no job: Bermuda has answered for no line"
+        hass.held = None
+        await _settle()
+        assert not [line for line in _lines(tmp_path) if line["k"] == "read"]
+
+    asyncio.run(scenario())
+
+
+def test_a_queue_written_empty_asks_again_at_the_next_quarter_whatever_fills_it(tmp_path, bermuda, monkeypatch):
+    async def scenario():
+        hass = await _open(tmp_path)
+        recorder = hass.data[cycle_recorder.DATA]
+        monkeypatch.setattr(cycle_log, "_MAX_QUEUED", 4000)
+
+        def work(hass):
+            _read_another(hass, 1, 1100)   # past the quarter: written at once
+            assert recorder.recording.waiting == 0
+            hass.held = []
+            _read_another(hass, 2, 1100)   # one read, and past it again
+            assert len(hass.held) == 1
+            _run_held(hass)
+            recorder._ours.add("sensor.ours")   # and what Sextant publishes fills it like any read
+            hass.bus.async_fire("state_changed", {"entity_id": "sensor.ours", "new_state": _state("sensor.ours", note="p" * 1100)})
+            assert len(hass.held) == 1
+
+        _cycle(work)(hass)
+
+    asyncio.run(scenario())
+
+
+def _three_readers(hass):
+    """Reads of three readers, the largest first, with a made-up place in their arguments and answers."""
+    hass.found = [_state("sensor.secret_place", note="where " + "y" * 900)]
+    world.states(hass, "sensor")
+    world.entity_ids(hass, "sensor", "secret")
+    hass.found = [types.SimpleNamespace(entity_id="zone.secret_place", name="secret " + "z" * 300)]
+    world.zones(hass)
+    hass.found = []
+
+
+def test_a_write_that_fails_still_names_the_readers_of_what_it_had_taken(tmp_path, notes, bermuda, caplog, monkeypatch):
+    async def scenario():
+        hass = await _open(tmp_path)
+
+        def full(self, data):
+            raise OSError("no space left")
+
+        monkeypatch.setattr(cycle_log.Recording, "_append", full)
+        _cycle(_three_readers)(hass)   # its end writes all of it
+        await _settle()
+        [said] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert "(error)" in said and "states, zones, entity_ids" in said and "secret" not in said
+        assert int(re.search(r"([\d,]+) characters", said)[1].replace(",", "")) > 1300
+
+    asyncio.run(scenario())
+
+
+def test_an_unload_that_gets_in_first_does_not_take_the_warning_away(tmp_path, notes, bermuda, caplog):
+    async def scenario():
+        hass = await _open(tmp_path)
+        recorder = hass.data[cycle_recorder.DATA]
+        _cycle(_three_readers)(hass)
+        recorder.recording.close("overload")   # it has asked the loop to end it
+        recorder._forget()   # but an unload, waiting on a slow disk, is done first
+        await _settle()
+        assert len([r for r in caplog.records if r.levelname == "WARNING" and "(overload)" in r.getMessage()]) == 1
 
     asyncio.run(scenario())
 

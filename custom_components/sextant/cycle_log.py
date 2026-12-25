@@ -37,6 +37,9 @@ _MAX_QUEUED = 256 * _MB   # characters waiting for the disk, before the recordin
 # 96 samples each, have about 1,800); measure an entry if readers with much larger ones appear
 _READY_ENTRY = 2000
 _SAME = '{"same":true}'
+# From this many characters on, the text of an answer is remembered, so that the same text again is queued as a pointer to
+# it. A smaller one costs less to queue again than to remember.
+_LARGE = 64 * 1024
 # A dictionary that looks like one of the format's own marks is written as pairs, or it would be read back as the mark.
 _MARKS = {"__t", "__s", "__d", "same"}
 
@@ -281,9 +284,19 @@ _IDS_IN = {
 }
 
 
+class _Again:
+    """A large answer whose text is the one last queued for the same question. It holds that text, not a copy, and
+    flush writes it as it would the copy: whether a line says "same" is decided there, as for any answer."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str):
+        self.text = text
+
+
 def _chars(line) -> int:
-    return sum(len(part) if isinstance(part, str) else len(part.mapping) * _READY_ENTRY
-               for part in line if isinstance(part, (str, Ready)))
+    return sum(len(part) if isinstance(part, str) else len(_SAME) if isinstance(part, _Again) else len(part.mapping) * _READY_ENTRY
+               for part in line if isinstance(part, (str, Ready, _Again)))
 
 
 class Answered:
@@ -351,6 +364,7 @@ class Recording:
     def __init__(self, folder: str, header: dict, scrubber: Scrubber, *, until: float, max_mb: int, on_close=None):
         self.closed: str | None = None
         self._discard = False   # nothing more may be written, whatever it was closed for
+        self.dropped = (0, [])   # at an end that writes no more: the characters then waiting, and the readers with the most of them
         self._folder = folder
         self._scrubber = scrubber
         self._started = self._t = header["started"]
@@ -365,6 +379,11 @@ class Recording:
         self._chars_written = 0
         self._held = Answered()   # the reads already queued, as (name, arguments)
         self._ready: dict[tuple, tuple] = {}   # name and arguments -> the source of the last Ready answer queued, and _scrubber.learned then
+        # Name and arguments -> the text of the last answer queued, if it was a large one, and _scrubber.learned then.
+        self._large: dict[tuple, tuple] = {}
+        # Reader -> the characters of its answers ever queued (the loop's), and of those the ones written (flush's).
+        self._queued_by: Counter = Counter()
+        self._written_by: Counter = Counter()
         self._newest = 0   # the number of the latest tick or push: they count up
         # Name and arguments -> the last answer, all as written, and the newest tick at the time: flush's own.
         self._last: dict[tuple, tuple] = {}
@@ -418,6 +437,17 @@ class Recording:
         except Exception as err:  # noqa: BLE001 - its text may quote the answer
             why = str(err) if isinstance(err, NotPlain) else type(err).__name__
             raise TypeError(f"The answer of {name} cannot be recorded: {why}") from None
+        if isinstance(text := line[2], str) and len(text) >= _LARGE:
+            # A store read again from tick after tick: one copy in the queue, however often it is asked for. Only
+            # where flush will write it as "same" or not at all: after another answer or a new id it is written
+            # whole, and so it counts whole.
+            if self._large.get(key) == (text, self._scrubber.learned):
+                line = (*line[:2], _Again(self._large[key][0]))
+            else:
+                self._large[key] = (text, self._scrubber.learned)
+        else:
+            self._large.pop(key, None)
+        self._queued_by[name] += _chars(line)
         self._put(i, late, self._newest, *line)
 
     def skip(self, i, name, args) -> bool:
@@ -445,11 +475,16 @@ class Recording:
         # As text what is not plain: only the report reads these, and an attribute must not stop a recording.
         self._put(_dumps({"k": "pub", **{k: encode(v, as_text=True) for k, v in line.items()}}))
 
+    @property
+    def waiting(self) -> int:
+        """The characters queued and not yet written: what "overload" is measured by."""
+        return self._chars_queued - self._chars_written
+
     def _put(self, *line) -> None:
         self._queue.append((self._t, *line))
         self.queued += 1
         self._chars_queued += _chars(line)
-        if self._chars_queued - self._chars_written > _MAX_QUEUED:
+        if self.waiting > _MAX_QUEUED:
             self._end("overload")
 
     def _written(self, last: dict, i, late, newest, n, a, v) -> str | None:
@@ -501,6 +536,8 @@ class Recording:
     def _write(self, taken: list) -> None:
         batch = []
         for _t, *line in taken:   # a Bermuda that tells no ids, or a device gone before it was asked, still names itself
+            if isinstance(line[-1], _Again):
+                line[-1] = line[-1].text
             if isinstance(line[-1], Ready):
                 line[-1] = _entries(json.loads(line[-3]), line[-1])
             for text in (*line[:-1], *line[-1]) if isinstance(line[-1], list) else line:
@@ -523,6 +560,9 @@ class Recording:
                 self._frame = frame   # none after a failure: what part of the block is in the file is not known
         self._last.update(last)
         self._chars_written += sum(_chars(line) for _t, *line in taken)
+        for _t, *line in taken:
+            if len(line) > 1:
+                self._written_by[json.loads(line[-3])] += _chars(line)
 
     def _pack(self, data: bytes) -> bytes:
         """`data` compressed, whole: what a flush has written can be read whatever becomes of the next."""
@@ -545,6 +585,16 @@ class Recording:
             f.write(data)
         self._bytes += len(data)
 
+    def _most_queued(self) -> list:
+        """The names of the three readers with the most characters not yet written, those a write has taken and not
+        finished included. Names only."""
+        try:
+            left = Counter(dict(self._queued_by))   # copies: the other thread may be counting
+            left.subtract(dict(self._written_by))
+            return [name for name, n in left.most_common(3) if n > 0]
+        except Exception:  # noqa: BLE001 - the end goes on without them
+            return []
+
     def close(self, reason: str = "stopped") -> None:
         """Stop it from outside. The next flush still writes what is queued, unless the reason is "size", "overload" or "error"."""
         self._end(reason)
@@ -553,6 +603,8 @@ class Recording:
         with self._ending:
             if reason in ("size", "overload", "error"):
                 self._discard = True
+                if not self.closed:
+                    self.dropped = (self.waiting, self._most_queued())
                 self._queue.clear()
             if self.closed:
                 return
