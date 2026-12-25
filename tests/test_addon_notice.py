@@ -1,0 +1,129 @@
+"""The Repairs notice for an add-on that has an entry but is not running: its two sensors are then nobody's."""
+import json
+import types
+from pathlib import Path
+
+import pytest
+
+import sextant
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange, ConfigEntryState
+from sextant.const import ADDON_NAMES, ADDON_TOYBOX, FAMILY
+
+from test_requires import house, issues  # noqa: F401 - house is a fixture
+from test_setup import run
+
+NOTICE = ("sextant", f"addon_not_running_{ADDON_TOYBOX}")
+
+
+@pytest.fixture
+def toybox(house, monkeypatch):  # noqa: F811
+    """The core's fake house with one add-on entry, loaded."""
+    entry = types.SimpleNamespace(entry_id="toy", domain=ADDON_TOYBOX, state=ConfigEntryState.LOADED, disabled_by=None)
+    house.addons, house.installed = [entry], {ADDON_TOYBOX: object()}
+    others = house.hass.config_entries.async_entries
+    house.hass.config_entries.async_entries = lambda domain: list(house.addons) if domain == ADDON_TOYBOX else others(domain)
+    house.reloads = []
+    house.hass.config_entries.async_schedule_reload = house.reloads.append
+
+    async def custom_components(hass):
+        return house.installed
+
+    monkeypatch.setattr(sextant, "async_get_custom_components", custom_components)
+    return house
+
+
+def _start(house):  # noqa: F811
+    run(sextant.async_setup_entry(house.hass, house.entry))
+    return issues(house.hass).get(NOTICE)
+
+
+def _to(house, state, *, change="UPDATED", entry=None, **fields):  # noqa: F811
+    """The add-on's entry goes to this state, as Home Assistant tells it: the notice then up, if any."""
+    entry = entry or house.addons[0]
+    entry.state = ConfigEntryState[state]
+    vars(entry).update(fields)
+    sextant.async_dispatcher_send(house.hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange[change], entry)
+    return issues(house.hass).get(NOTICE)
+
+
+def test_without_an_add_on_there_is_never_a_notice(toybox):
+    toybox.addons.clear()
+    toybox.installed = {}
+    assert _start(toybox) is None
+    other = types.SimpleNamespace(domain="light", entry_id="light", disabled_by="user")
+    for state in ConfigEntryState:
+        assert _to(toybox, state.name, entry=other) is None
+
+
+@pytest.mark.parametrize("state, fields, raised", [
+    ("LOADED", {}, False),
+    ("NOT_LOADED", {}, False),          # Home Assistant has not come to it yet
+    ("SETUP_IN_PROGRESS", {}, False),
+    ("UNLOAD_IN_PROGRESS", {"disabled_by": "user"}, False),
+    ("NOT_LOADED", {"disabled_by": "user"}, True),
+    ("SETUP_ERROR", {}, True),
+    ("SETUP_RETRY", {}, True),          # from before this setup of the core
+])
+def test_what_the_core_finds_when_it_sets_up(toybox, state, fields, raised):
+    vars(toybox.addons[0]).update(state=ConfigEntryState[state], **fields)
+    assert (_start(toybox) is not None) is raised
+
+
+def test_an_add_on_whose_files_are_gone(toybox):
+    toybox.addons[0].state = ConfigEntryState.NOT_LOADED
+    toybox.installed = {}
+    notice = _start(toybox)
+    assert notice["severity"] == "warning" and notice["is_fixable"] is False
+    assert notice["translation_key"] == "addon_not_running"
+    assert notice["translation_placeholders"] == {"name": "Sextant Pets Toybox"}
+
+
+def test_an_ordinary_start_and_reload_show_nothing(toybox):
+    toybox.addons[0].state = ConfigEntryState.NOT_LOADED
+    assert _start(toybox) is None
+    for state in ("SETUP_IN_PROGRESS", "LOADED", "UNLOAD_IN_PROGRESS", "NOT_LOADED", "SETUP_IN_PROGRESS", "SETUP_RETRY",
+                  "SETUP_IN_PROGRESS", "LOADED", "UNLOAD_IN_PROGRESS", "NOT_LOADED", "SETUP_IN_PROGRESS", "SETUP_RETRY"):
+        assert _to(toybox, state) is None, state   # one try that must wait is no failure yet
+
+
+def test_disabled_and_enabled_again(toybox):
+    assert _start(toybox) is None
+    assert _to(toybox, "LOADED", disabled_by="user") is None   # Home Assistant says this first, and then unloads it
+    assert _to(toybox, "UNLOAD_IN_PROGRESS") is None
+    assert _to(toybox, "NOT_LOADED")
+    assert _to(toybox, "NOT_LOADED", disabled_by=None), "not running yet"
+    assert _to(toybox, "SETUP_IN_PROGRESS")
+    assert _to(toybox, "LOADED") is None
+
+
+def test_one_that_keeps_failing_and_then_recovers(toybox):
+    _start(toybox)
+    assert _to(toybox, "SETUP_RETRY") is None
+    assert _to(toybox, "SETUP_IN_PROGRESS") is None
+    assert _to(toybox, "SETUP_RETRY")
+    assert _to(toybox, "SETUP_IN_PROGRESS"), "it does not come and go with each try"
+    assert _to(toybox, "LOADED") is None
+    assert _to(toybox, "SETUP_ERROR")
+
+
+def test_removing_the_entry_clears_it(toybox):
+    toybox.addons[0].disabled_by, toybox.addons[0].state = "user", ConfigEntryState.NOT_LOADED
+    assert _start(toybox)
+    gone = toybox.addons.pop()
+    assert _to(toybox, "NOT_LOADED", change="REMOVED", entry=gone) is None
+    assert toybox.reloads == ["entry-1"], "and the core still makes the sensors"
+
+
+def test_one_running_entry_is_enough(toybox):
+    toybox.addons.append(types.SimpleNamespace(entry_id="toy2", domain=ADDON_TOYBOX, state=ConfigEntryState.SETUP_ERROR, disabled_by=None))
+    assert _start(toybox) is None
+
+
+def test_the_text_and_the_names():
+    root = Path(sextant.__file__).parent
+    text = json.loads((root / "translations/en.json").read_text(encoding="utf-8"))["issues"]["addon_not_running"]
+    text["title"].format(name=""), text["description"].format(name="")   # no other placeholder
+    assert set(ADDON_NAMES) == set(FAMILY[1:])
+    for domain, name in ADDON_NAMES.items():
+        manifest = root.parents[1] / f"addons/{domain}/custom_components/{domain}/manifest.json"
+        assert json.loads(manifest.read_text(encoding="utf-8"))["name"] == name

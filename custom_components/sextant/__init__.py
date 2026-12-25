@@ -57,7 +57,7 @@ except ImportError:  # very old shapely
 from asyncio import wait_for, TimeoutError
 
 from .const import INVALID_RANGE_M
-from .const import DOMAIN, DEFAULT_UPDATE_INTERVAL, FAMILY, FIT_ATTRIBUTES, OPTION_SHOW_SIDEBAR_PANEL, OPTION_UPDATE_INTERVAL
+from .const import ADDON_NAMES, DOMAIN, DEFAULT_UPDATE_INTERVAL, FAMILY, FIT_ATTRIBUTES, OPTION_SHOW_SIDEBAR_PANEL, OPTION_UPDATE_INTERVAL
 from .calibration import (
     DUMP_DEVICES_TIMEOUT_S,
     _scanner_token,
@@ -12108,6 +12108,25 @@ async def _check_bermuda(hass) -> None:
         _LOGGER.exception("Could not check the installed Bermuda")
 
 
+async def _check_addon(hass, addon: str) -> None:
+    """Say in Repairs when an add-on has an entry but is not running: nobody makes its sensors then."""
+    issue_id = f"addon_not_running_{addon}"
+    try:
+        entries = hass.config_entries.async_entries(addon)
+        if not entries or any(e.state is ConfigEntryState.LOADED for e in entries):
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
+            return
+        installed = addon in await async_get_custom_components(hass)
+        # Only what does not come right by itself. In between, at a start or a reload, the notice stays as it is.
+        if all(e.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY)
+               or (e.state is ConfigEntryState.NOT_LOADED and (e.disabled_by or not installed)) for e in entries):
+            ir.async_create_issue(hass, DOMAIN, issue_id, is_fixable=False, severity=ir.IssueSeverity.WARNING,
+                                  translation_key="addon_not_running",
+                                  translation_placeholders={"name": ADDON_NAMES[addon]})
+    except Exception:  # only a notice: never fail setup over it
+        _LOGGER.exception("Could not check whether %s is running", addon)
+
+
 async def async_setup_entry(hass, entry):
     """Set the integration from a configuration entry"""
     _LOGGER.info("async_setup_entry called")
@@ -12115,9 +12134,22 @@ async def async_setup_entry(hass, entry):
     await cycle_recorder.async_open(hass, _CODE_VERSION)
     await _start_engine(hass)
 
+    waited = set()   # the add-on entries whose last setup had to wait
+
+    def _check_addon_soon(addon: str) -> None:
+        entry.async_create_background_task(hass, _check_addon(hass, addon), f"sextant check {addon}")
+
     @callback
     def _on_entry_change(change, changed) -> None:
         """Any integration's config entry was added, removed or changed state."""
+        if changed.domain in FAMILY[1:]:
+            if changed.state is ConfigEntryState.LOADED:
+                waited.discard(changed.entry_id)
+            # One wait is no failure yet: Home Assistant tries again after five seconds, or once it has started.
+            if changed.state is ConfigEntryState.SETUP_RETRY and changed.entry_id not in waited:
+                waited.add(changed.entry_id)
+            else:
+                _check_addon_soon(changed.domain)
         if changed.domain == "bermuda":
             # Not halfway through a load: that changes no verdict, and Bermuda's own code reload has dropped its
             # modules there, so asking for its API would import them on the event loop.
@@ -12150,6 +12182,8 @@ async def async_setup_entry(hass, entry):
     entry.async_on_unload(hass.bus.async_listen("hot_reload", _on_hot_reload))
     # In the background: neither setup nor Home Assistant's start waits for it.
     entry.async_create_background_task(hass, _check_bermuda(hass), "sextant check bermuda")
+    for addon in FAMILY[1:]:
+        _check_addon_soon(addon)
 
     """Set up Sextant from a config entry."""
     ok = await async_setup(hass, entry)
