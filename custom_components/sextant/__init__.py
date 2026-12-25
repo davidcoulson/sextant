@@ -663,9 +663,6 @@ PARK_FLOOR_LEAD_S = 900.0
 # been through the wall), but only this long: Willow left the Master Bedroom at 23:00, came up
 # to the Catwalk at 06:23 with the door still shut, and was put back in the bedroom and held.
 DOOR_BACK_S = 600.0
-# A phone or watch shut in a room whose own proxies have missed it this long, every cycle, with its
-# dot outside and the cross-over claiming an open room, walked out as the door shut (_elect_zone).
-DOOR_WALK_UNHEARD_S = 20.0
 # A thing read inside a shut room for DOOR_HELD_MIN_S while kept out of it, until at most DOOR_HELD_OUT_S
 # before the door next shut, was at the door: that shutting's entry grace (door_entry_grace_secs) does not let it in. Leela, 2026-12-04 06:35: at the
 # Master Bedroom door 2.7 min, let in 10 s after an 8 s opening, held "shut in" 8.5 min. Over a day of
@@ -768,7 +765,6 @@ _kf_position_state = {}
 # sub-zone's dwell state (see _elect_subzone). Reset on floor change and
 # on prune, like the Kalman state.
 _zone_state = {}
-_cross_state = {}   # entity -> the cross-over elector's timers and distance averages (see _cross_over)
 _shut_in = {}   # entity -> (floor, room, door's last_changed or None) it was in when that room's door shut
 _away_since = {}   # entity -> when a thing shut in a room was first placed out of it (see DOOR_BACK_S)
 _let_out = {}   # entity -> the _shut_in entry _door_let_out ended: that shutting does not shut it in again
@@ -1072,7 +1068,6 @@ def _new_subzone_state(floor_name, zone, now):
 
 # Near-field anchor per thing: {"slug", "floor", "since", "pending": (slug, since) | None}
 _anchor_state = {}
-_anchor_heard = {}   # entity -> (anchor proxy, when, metres) last heard: _anchor_carry
 
 # --- Runtime tuning (sextant.set_tuning) ------------------------------------------
 # Knobs for the accuracy work that are safe to flip on a live install without
@@ -1291,24 +1286,8 @@ TUNING_SPEC = {
     "zone_clear_secs": (10.0, float, 0.0, 600.0),
     "zone_clear_inset_m": (0.75, float, 0.0, 5.0),
     "zone_agree_secs": (4.0, float, 0.0, 600.0),         # phones and watches: fix and nearest proxy name the same room; 0 = off
-    # Phones and watches: the room the nearest proxies name, on any floor, once the
-    # distances show the thing moved there, for this long (see _cross_over). It takes
-    # the floor with it unless zone_cross_floor is off (then only the elected floor's
-    # proxies count). 0 = off, the default: its answer is still logged (cross), to
-    # compare with the published room over a day before it is let act. Replayed it
-    # halves the lag again, and names the Morning Room at the Kitchen peninsula,
-    # where no Kitchen proxy is among the nearest.
-    "zone_cross_secs": (0.0, float, 0.0, 600.0),
-    "zone_cross_floor": (True, bool),
-    # While the cross-over elector acts, a proxy in the room holds it against the fix; this
-    # long (s) of the fix leading another room ends that hold. 0 = the proxies hold for good.
-    "zone_cross_stay_secs": (120.0, float, 0.0, 3600.0),
-    # A claim against the dot (the published point is in another room) while the room is locked
-    # or the filter says still (under stationary_speed) needs this long (s) of held lead, and never
-    # less than zone_cross_secs (see _cross_still_hold). 0 = off: every claim keeps zone_cross_secs.
-    "zone_cross_still_secs": (20.0, float, 0.0, 600.0),
     # Phones and watches: the dot this far (m) clear of its room's walls for this long (s)
-    # takes the dot's room, past the proxies' hold. 0 s = off.
+    # takes the dot's room. 0 s = off.
     "zone_circle_exit_m": (1.0, float, 0.0, 10.0),
     "zone_circle_exit_secs": (0.0, float, 0.0, 600.0),
     # A carried thing (a bag, a laptop, a case) with no person placed on its floor
@@ -1485,7 +1464,7 @@ TUNING_SPEC = {
 }
 # Settings that no longer exist. async_apply_tuning skips one that is sent and drops one that is stored,
 # never an error: an automation may still send it, and the Tuning page sends every stored key back.
-REMOVED_TUNING = frozenset()
+REMOVED_TUNING = frozenset({"zone_cross_secs", "zone_cross_floor", "zone_cross_stay_secs", "zone_cross_still_secs"})
 
 # Reference fingerprints: receiver-to-receiver ranges, refreshed on a slow
 # cadence at the top of the loop (the receivers do not move).
@@ -4000,7 +3979,6 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             "fix": fix,
             "weighted": weighted,
             "heard": job.get("heard") or [],   # (proxy, metres) behind this floor's solve
-            "no_vote": job.get("no_vote") or (),
             "vote_heard": job.get("vote_heard") or [],   # voters beyond the cap, scored but not solved with
             "bounds": floor_bounds,
             "zone_polys": zone_polys,
@@ -4149,53 +4127,6 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
     if lowest_floor_name is None:
         return  # nothing electable this cycle: keep last values
 
-    # Cross-over (see _cross_over): the room the nearest proxies on any floor name
-    # moves a phone or watch at once, and takes the floor with it. The floor
-    # election above waits out a two-minute lead on a walk downstairs; the proxies
-    # at the bottom of the stairs say so in seconds.
-    cross = claim = held_room = None
-    claim_here = False
-    proxied = ()
-    if (layout.get("thing_classes") or {}).get(entity) in ("phone", "watch"):
-        cross_secs = _tuning(layout, "zone_cross_secs")
-        acts = cross_secs > 0 and incumbent is not None and bool(_tuning(layout, "zone_hysteresis"))
-        pulls = bool(_tuning(layout, "zone_cross_floor"))
-        # A shut room is no contender (nor does it block the next room from challenging); the thing's own room always is.
-        shut = {f: _closed_rooms(hass, s["zone_polys"], layout, now) for f, s in solved.items()} if acts else {}
-        if incumbent in shut:
-            shut[incumbent] -= _arrived_through(entity, incumbent, _doors_shut(hass, solved[incumbent]["zone_polys"], now), layout, now)
-        heard_rooms = [
-            (metres, (f, room)) for f, s in solved.items()
-            for pt, (name, metres) in zip(s["weighted"], s.get("heard") or ())
-            # A proxy with no floor vote names no room: the open basement's ceiling lights, four of
-            # them nearer than the Home Theater's own proxies, held a phone out of the theater for
-            # 8 minutes. No proxy names one on another floor with the floor pull off.
-            if name not in s["no_vote"] and (f == incumbent or pulls)
-            for room in [next((zid for zid, poly, _b, no_go in s["zone_polys"] if not no_go and poly.covers(Point(pt[0], pt[1]))), None)]
-            if room is not None and ((f, room) == (incumbent, zs.get("zone")) or room not in shut.get(f, ()))
-        ]
-        anchor = _anchor_state.get(entity) or {}
-        if incumbent in solved:
-            heard_rooms += _anchor_carry(_anchor_heard, entity, anchor.get("slug") if anchor.get("floor") == incumbent else None,
-                                         solved[incumbent].get("heard") or (), incumbent, solved[incumbent]["zone_polys"], zs.get("zone"), layout, now,
-                                         seed=(anchor.get("since"), anchor.get("m")))
-        held_room = (incumbent, zs.get("zone")) if acts else None
-        cross, fired = _cross_over(entity, heard_rooms, held_room, cross_secs or CROSS_SHADOW_S, now)
-        if acts:
-            proxied = {room for _m, (f, room) in heard_rooms if f == lowest_floor_name}
-        # With the pull off it never names the floor: not even the one the floor election just left.
-        # Shut in, only a claim on this floor: _elect_zone lets it out only as the door has just shut.
-        if fired and acts and cross[0] in solved and (not shut_in or cross[0] == lowest_floor_name) and (pulls or cross[0] == lowest_floor_name):
-            claim = cross[1]
-            claim_here = cross[0] == lowest_floor_name   # a claim on another floor (the stairs) is never held back
-            if cross[0] != lowest_floor_name:
-                lowest_floor_name = cross[0]
-                if replay_in is not None:
-                    replay_in["el"]["xo"] = lowest_floor_name   # the cross-over's floor: not replayed, taken as logged
-                proxied = ()   # the claim itself places it there
-                _floor_challenge.pop(entity, None)
-                _floor_probability[entity] = {lowest_floor_name: 1.0}   # as a room switch does: the floor left has to earn its way back
-
     came_from = update_trilateration_and_zone.last_floor.get(entity)
     if came_from != lowest_floor_name:
         # The Kalman state holds pixel coordinates in the previously elected
@@ -4319,15 +4250,6 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         if share is not None:   # this cycle heard a framed advert: credit the time since the last one
             runs = _slot_runs[entity]
             activity_mod.add(_cat_activity, entity, runs[-2][0] if len(runs) > 1 else None, now, runs[-1][1], runs[-1][2])
-        # Not on a cycle that changed floor (a stair claim, or the floor election moving it): the filter
-        # and room state just started over on this floor, and the lead was built on the one left.
-        if claim is not None and claim_here and came_from == lowest_floor_name and isinstance(scale, (int, float)) and scale > 0:
-            # A claim against the dot of a thing that is still waits longer (_cross_still_hold).
-            # The filter speed _elect_zone reads below; the lock as the last cycle left it.
-            kf_speed = (math.hypot(float(kf_for_election["x"][2]), float(kf_for_election["x"][3])) / scale
-                        if kf_for_election is not None and kf_for_election.get("floor") == lowest_floor_name else None)
-            if _cross_still_hold(entity, cross, instant_zone, bool((_zone_state.get(entity) or {}).get("locked")), kf_speed, layout, now):
-                claim, cross = None, held_room
         zone, zone_locked, zone_speed = _elect_zone(
             entity, lowest_floor_name, instant_zone, test_point,
             kf_for_election, zone_polys, scale, layout, now=now,
@@ -4341,7 +4263,6 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             slot=_slot_says(activity, _tag_beacons.get(entity)),
             near_point=(Point(*min(weighted, key=lambda pt: pt[2])[:2])
                         if weighted and (layout.get("thing_classes") or {}).get(entity) in ("phone", "watch") else None),
-            claim=claim, proxied=proxied,
         )
         # Sub-zone: only the elected zone's own sub-zones are eligible, with
         # membership smoothing, exit hysteresis, dwell and the zone lock (see
@@ -4407,8 +4328,6 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
                 # floor's own fix, fit, proximity-weighted score, bias (scalar
                 # x field) and final score. What a bias field is tuned from.
                 "floor_cands": floor_cands,
-                # The cross-over elector's room, [floor, room]: the published one while it acts, its own while zone_cross_secs is 0.
-                "cross": list(cross) if cross else None,
                 # Positioning telemetry for the eval harness (tools/sextant_eval.py)
                 # and the debug tab: the pre-Kalman, pre-snap trilaterated fix
                 # next to the published (filtered + snapped) `cords`, so solver
@@ -4647,7 +4566,7 @@ def _forget_thing_state(ent, keep_sighting=False):
     stale-position prune can still say "away since". For a thing forgotten on
     purpose (ws_thing_forget) that memory is the point, and its radar pin,
     robot and error bookkeeping go too."""
-    tables = [_kf_position_state, _zone_state, _cross_state, _shut_in, _let_out, _door_out, _held_out, _worn_read, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state, _anchor_heard, _floor_probability,
+    tables = [_kf_position_state, _zone_state, _shut_in, _let_out, _door_out, _held_out, _worn_read, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state, _floor_probability,
               _floor_probability_at, _floor_challenge, _floor_dark_cycles, _floor_since, _floor_arrived, _arrivals, _nearest_proxy, _nearest_proxy_challenge]
     if not keep_sighting:
         tables += [_last_seen, _presence_published, _radar_still, _radar_last_pin, _auto_pin_declined, _robot_state, _thing_error_counts]
@@ -9023,129 +8942,10 @@ def _doors_shut(hass, zone_polys, now=None):
             if (read := _door_read(hass, door, now)) is not None and rooms_mod.door_closed(read[0])}
 
 
-CROSS_K = 4              # the nearest proxies, on any floor, that score the rooms
-CROSS_D0_M = 0.3         # added to each distance: a proxy at 5 cm is not worth 36 at 30 cm
-CROSS_RATIO = 1.3        # a room challenges when its score is this many times the current room's
-CROSS_OVER = 0.6         # ... and its nearest proxy reads under this share of its own average (or the current room's over 1/this)
-CROSS_AVG_S = 30.0       # the time constant of that average
-CROSS_SLOW_RATIO = 2.0   # without the cross-over: a lead this large,
-CROSS_SLOW_S = 30.0      # held this long
 CROSS_GAP_S = 15.0       # a gap in the readings this long ends a running challenge
-CROSS_SHADOW_S = 4.0     # the hold used for the logged answer while zone_cross_secs is 0
 
 
-def _anchor_carry(memo, entity, slug, heard, floor, polys, room, layout, now, seed=None):
-    """The anchor proxy's last reading, for a cycle whose readings left it out: [(metres, (floor, room))] or [].
-
-    Anchored on a proxy in its published room, the rest of the readings name a room it is not in.
-    Michelle's watch, on the Great Room lamp 2026-12-05 12:25, went to the Kitchen for the 13 s the
-    lamp dropped out. Its last reading stands in for up to CROSS_GAP_S, so the cross-over still runs
-    every cycle and its timers and averages see the room it is in. ``memo`` holds (slug, at, metres)
-    per entity: _anchor_heard live, the replay's own. ``seed`` is (at, metres) of the anchor's adoption.
-    """
-    if slug is None:
-        memo.pop(entity, None)
-        return []
-    m = next((m for name, m in heard if str(name) == str(slug)), None)
-    if m is not None:
-        memo[entity] = (slug, now, m)
-        return []
-    last = memo.get(entity)
-    if (last is None or last[0] != slug) and seed is not None and None not in seed:
-        last = (slug, *seed)   # adopted last cycle, before this memo saw it heard
-    rx = next((rx for f in layout.get("floor") or [] if f.get("name") == floor for rx in f.get("receivers") or [] if str(rx.get("entity_id")) == str(slug)), None)
-    cords = (rx or {}).get("cords") or {}
-    # A near-only proxy with no reading has no say (the anchor lets go of it at once), nor one with no floor
-    # vote, one kept out of positioning or unplaced. One with a reading the solve left out (beyond its range
-    # cap) is heard far off: no stale near reading stands in for that.
-    if (last is None or last[0] != slug or now - last[1] > CROSS_GAP_S or rx is None or rx.get("near_only_m") or not _votes_floor(rx)
-            or not _solves(rx) or cords.get("x") is None or cords.get("y") is None or isinstance(rx.get("distance"), (int, float))):
-        return []
-    at = Point(cords["x"], cords["y"])
-    own = next((zid for zid, poly, _b, no_go in polys if not no_go and poly.covers(at)), None)
-    return [(last[2], (floor, room))] if own is not None and own == room else []
-
-
-def _cross_over(entity, heard, cur, secs, now):
-    """The room the proxies name, from distances alone. Returns ((floor, room), fired).
-
-    ``heard`` is [(metres, (floor, room))], every proxy heard on every floor with the
-    room it stands in. ``cur`` is the published (floor, room); None follows this
-    elector's own last answer (logged only).
-
-    Bermuda names the room of the nearest proxy and has no timer, so it moves in
-    seconds and bounces: 780 times in 14 h on four devices. Here a room scores the
-    sum of 1/(m + 0.3)^2 over the CROSS_K nearest proxies and challenges at
-    CROSS_RATIO times the current room's score, but only while the distances show
-    movement: its nearest proxy reads under CROSS_OVER of its own 30 s average, or
-    the current room's reads over 1/CROSS_OVER of its own. Held ``secs``, it wins.
-    A lead alone flips between neighbours all day (175 bounces replayed, against
-    17 with the movement test). A walk too slow to cross over still gets there:
-    a lead of CROSS_SLOW_RATIO held CROSS_SLOW_S. Replayed over 14 h of phones and
-    watches: median 8.5 s behind Bermuda against 17.3 s for the agree rule alone.
-    """
-    st = _cross_state.setdefault(entity, {"avg": {}, "at": None, "fast": None, "slow": None, "room": None, "fired": None})
-    heard = sorted(heard, key=lambda h: h[0])
-    near, score = {}, {}
-    for metres, key in heard:
-        near.setdefault(key, metres)
-    for metres, key in heard[:CROSS_K]:
-        score[key] = score.get(key, 0.0) + 1.0 / (max(metres, 0.0) + CROSS_D0_M) ** 2
-    fired = False
-    if st["at"] is not None and now - st["at"] > CROSS_GAP_S:   # unheard meanwhile: a lead from before is not a lead held
-        st["fast"] = st["slow"] = None
-    if cur is None:
-        cur = st["room"] or (max(score, key=score.get) if score else None)
-    top = max(score, key=score.get) if score else None
-    avg, inf = st["avg"], float("inf")
-    lead = top is not None and top != cur and score[top] >= CROSS_RATIO * score.get(cur, 0.0)
-    moved = lead and (near[top] <= CROSS_OVER * avg.get(top, inf) or (cur in avg and near.get(cur, inf) >= avg[cur] / CROSS_OVER))
-    strong = lead and cur in near and score[top] >= CROSS_SLOW_RATIO * score.get(cur, 0.0)   # a room no proxy speaks for is not outvoted
-    for name, on in (("fast", moved), ("slow", strong)):
-        st[name] = None if not on else st[name] if st[name] and st[name][0] == top else (top, now)
-    slow_won = bool(st["slow"] and now - st["slow"][1] >= CROSS_SLOW_S)
-    st["fired"] = None
-    if (st["fast"] and now - st["fast"][1] >= secs) or slow_won:
-        # What _cross_still_hold needs to hold a fast claim back and put the running lead back.
-        st["fired"] = (top, now, slow_won, st["fast"], st["slow"], cur)
-        cur, fired, st["fast"], st["slow"] = top, True, None, None
-    step = 1.0 - math.exp(-(min(CROSS_AVG_S, now - st["at"]) if st["at"] else 3.0) / CROSS_AVG_S)
-    for key, metres in near.items():
-        avg[key] = avg.get(key, metres) + step * (metres - avg.get(key, metres))
-    st["at"], st["room"] = now, cur
-    return cur, fired
-
-
-def _cross_still_hold(entity, cross, dot_room, locked, speed, layout, now):
-    """True: hold back the cross-over's claim for ``cross`` fired this cycle, and keep its lead running.
-
-    A claim against the dot (``dot_room``, the room of the published point) while the room is
-    locked or the filter says still (``speed`` under stationary_speed; None, a thing on an
-    anchor, counts as still) needs zone_cross_still_secs of held lead, not zone_cross_secs.
-    Michelle's phone, 2026-12-18 20-23Z, on the Kitchen counter: the Great Room's proxies
-    claimed it 45 times in three hours and 34 claims were undone, 33 of them within a minute
-    (mean 22 s); one fade of a Great Room proxy passed the 4 s hold. Replayed over 17 and 18 Dec
-    20-23Z at 20 s: undone claims 186 -> 22, A-B-A bounces inside 60 s 229 -> 43, 2 of 40 walks
-    the dot confirmed a little later (4 and 12 s). A longer zone_cross_secs for every claim
-    took out as many undone claims but held 12 of those walks back, up to 66 s.
-    The slow path (a lead of CROSS_SLOW_RATIO held CROSS_SLOW_S) is not held back, and this only
-    ever delays a claim: the hold is never shorter than zone_cross_secs. Nor is a claim held on a
-    cycle that changes floor (the caller's check).
-    """
-    secs = _tuning(layout, "zone_cross_still_secs")
-    st = _cross_state.get(entity) or {}
-    got = st.get("fired")
-    if secs <= 0 or not got or got[0] != tuple(cross) or got[1] != now or got[2] or cross[1] == dot_room:
-        return False
-    if not (locked or speed is None or speed < _tuning(layout, "stationary_speed")):
-        return False
-    if got[3] is None or now - got[3][1] >= secs:
-        return False
-    st["fast"], st["slow"], st["room"], st["fired"] = got[3], got[4], got[5], None   # as if it never fired
-    return True
-
-
-def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, scale, layout, now=None, hold=False, anchor_point=None, closed=(), new_floor=False, doors_shut=None, still=False, unattended=False, parks=False, slot=None, near_point=None, claim=None, proxied=()):
+def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, scale, layout, now=None, hold=False, anchor_point=None, closed=(), new_floor=False, doors_shut=None, still=False, unattended=False, parks=False, slot=None, near_point=None):
     """The zone to PUBLISH for a thing this cycle. Returns
     (zone, locked, speed_m_s).
 
@@ -9275,7 +9075,7 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             home = None
     # A phone shut in a room, outside it beside its owner's worn watch (outside too) for
     # DOOR_WITH_WATCH_S and moving at least once meanwhile, was carried out: it takes the room
-    # its dot is in, as the walk-out does. One left on the desk does not go with the watch.
+    # its dot is in. One left on the desk does not go with the watch.
     # A gap of two cycles (or CROSS_GAP_S) is no break: the watch is placed before or after it.
     with_watch, watch = st.get("with_watch"), None
     gap = max(CROSS_GAP_S, 2.0 * float(secToUpdate))
@@ -9320,7 +9120,6 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             and 0 <= shut_at - held[3] <= DOOR_HELD_OUT_S):
         closed.add(held[1])   # at the door until just before this shutting, not through it: no entry grace
     # Kept out of a shut room the fix has sat in for door_let_in_secs: it is in there (see the tuning).
-    # Before the claim: a cross-over that names a room outside is the proxies that kept it out.
     # Strictly inside (a point on the wall is not), no anchor on a proxy outside, the same shutting
     # throughout, and not a room this shutting already let it out of.
     let_in_secs = _tuning(layout, "door_let_in_secs")
@@ -9348,20 +9147,12 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
                   still_since=None, away_since=None, outvoted_since=None, let_in=None, entering=False)
         _habits_last[entity] = now
         return room, False, speed
-    # Claimed: the cross-over elector (see _cross_over) names this room. No lock,
-    # smoothing or dwell, and a thing just pulled onto this floor needs no first pick.
-    left = st.get("stay_left")
-    if left and left[0] == claim and now - left[1] < _tuning(layout, "zone_cross_stay_secs"):
-        claim = None   # the fix just won this thing out of that room after the proxies held it there
     # A phone or watch whose dot has been zone_circle_exit_m clear of its room's walls for
-    # zone_circle_exit_secs is out: it takes the dot's room, whatever the proxies say. David's
+    # zone_circle_exit_secs is out: it takes the dot's room. David's
     # phone, 2026-12-04 16:58: two Great Room proxies held it there while the dot sat in the
     # Morning Room. Replayed over a day (1 m, 45 s): 11.5% of fixes off the dot's room against
     # 12.8%, 210 bounces against 137.
     circle_secs = _tuning(layout, "zone_circle_exit_secs")
-    out_of = st.get("circle_left")
-    if out_of and out_of[0] == claim and claim != instant_zone and now - out_of[1] < circle_secs:
-        claim = None   # the proxies may not pull it straight back into the room it walked out of
     own = next((p for zid, p, _b, _n in zone_polys if zid == incumbent), None)
     if (circle_secs > 0 and own is not None and instant_zone in valid and instant_zone != incumbent
             and (layout.get("thing_classes") or {}).get(entity) in ("phone", "watch")
@@ -9372,37 +9163,15 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             st["circle_out"] = (incumbent, now, now)
         else:
             st["circle_out"] = (incumbent, was[1], now)
-            # Only a move that will happen: a shut door, a held still or a shut-in keeps the proxies' claim.
+            # Not through a shut door, nor a thing held still or shut in.
             if now - was[1] >= circle_secs and instant_zone not in closed and not still and home is None:
-                claim = instant_zone
-                st["circle_left"] = (incumbent, now)
+                st["probs"] = {instant_zone: 1.0}
+                st.update(zone=instant_zone, since=now, challenge=None, locked=False, clear=None, agree=None, left_at=None, entering=False,
+                          still_since=None, away_since=None, outvoted_since=None)
+                _habits_last[entity] = now
+                return instant_zone, False, speed
     else:
         st.pop("circle_out", None)
-    # Out as the door shut: just shut, the proxies claim an open room and none in its own room hears it.
-    # David's watch, 2026-12-05 23:36: walked to the Office, shut its door from the hall and went back
-    # to the Kitchen; only Kitchen proxies heard it, and it was held in the Office for 8 minutes.
-    # A dropout or one noisy fix is not a walk: every cycle for DOOR_WALK_UNHEARD_S of this shutting,
-    # the room's proxies missed it and its dot was outside.
-    unheard = st.get("unheard")
-    if home is None or incumbent != home or home in proxied or instant_zone == home:
-        st.pop("unheard", None)
-    else:
-        st["unheard"] = (unheard[0] if unheard and now - unheard[1] <= CROSS_GAP_S and unheard[2] == shut_at else now, now, shut_at)
-    walked_out = fresh and st.get("unheard") is not None and now - st["unheard"][0] >= DOOR_WALK_UNHEARD_S
-    if claim is not None and claim in valid and claim != incumbent and claim not in closed and not still and (home is None or walked_out):
-        if home is not None:
-            _let_out[entity] = _shut_in.pop(entity)   # this shutting does not hold it again
-            st.pop("unheard", None)
-        st["probs"] = {claim: 1.0}
-        st.update(zone=claim, since=now, challenge=None, locked=False, clear=None, agree=None, left_at=None, entering=False,
-                  still_since=None, away_since=None, outvoted_since=None)
-        _habits_last[entity] = now
-        return claim, False, speed
-    # While a proxy in its room hears it, the proxies decide (the caller passes
-    # proxied only where the cross-over elector acts): the fix puts a phone 2-3 m
-    # off for minutes and took it straight back out of the room just claimed,
-    # 222 bounces replayed against 29 with this. A proxy anchor still moves it.
-    stay = incumbent in proxied
     if not probs:
         return (incumbent if incumbent is not None else instant_zone), False, speed
     best = max(probs, key=probs.get)
@@ -9412,10 +9181,6 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             held[3] = now
         else:
             _held_out[entity] = [floor_name, best, now, now]
-    # ... but not for good: a proxy just through a wall hears a phone on the couch behind it
-    # (Office proxies 0.3 and 0.65 m in from the Great Room couch held David's phone in the
-    # Office 13 minutes). Once the fix has led elsewhere by the margin this long, it decides again.
-    stay_secs = _tuning(layout, "zone_cross_stay_secs")
     # A room whose shutting nobody saw (closed at start, back from unavailable) may be wrong either
     # way, so a long clear lead lets a thing in, as one lets a thing out. So may any shut room for a
     # thing shut in another: it is behind one of the two doors, and the evidence says which. Michelle,
@@ -9425,31 +9190,6 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     unseen = {z for z, seen in (doors_shut.items() if isinstance(doors_shut, dict) else ()) if not seen}
     either = incumbent == home and (layout.get("thing_classes") or {}).get(entity) not in rooms_mod.PET_CLASSES
     contends = lambda z: z == incumbent or z not in closed or z in unseen or either
-    lead = max(filter(contends, probs), key=probs.get, default=incumbent)
-    out = lead != incumbent and probs[lead] - probs.get(incumbent, 0.0) >= _tuning(layout, "zone_switch_margin")
-    # Shut in one room, the lead behind another shut door: a cycle its room's proxies miss it does not
-    # end the lead. David's phone, 2026-12-05 04:07: by the bed behind the shut Master Bedroom door, the
-    # fix 100% there, shut in Jack's Room, whose proxy heard it most cycles; each miss restarted this
-    # clock and each return cancelled the door's challenge, 104 minutes. Not for an open room: David's
-    # watch, shut in the Office 2026-12-04 22:40, read Kitchen through the wall and would leave in 9 min.
-    # (room, since, last cycle, the shut room led for over a miss or None). A run of misses goes on
-    # too: unheard by its own room's proxies while the fix holds the other shut room is no evidence for it.
-    behind = out and incumbent == home and lead in closed
-    was = st.get("stay_out")
-    if was is not None and (was[0] != incumbent or was[1] < st["since"] or was[3] not in (None, lead)):
-        was = None   # another stay in the room, or misses bridged for another lead
-    if not (out and (stay or behind)):
-        st.pop("stay_out", None)
-    elif not stay:
-        if was is not None and now - was[2] <= CROSS_GAP_S:
-            st["stay_out"] = (incumbent, was[1], now, lead)
-    elif was is None or now - was[2] > CROSS_GAP_S:   # unheard meanwhile: a lead from before is not a lead held
-        st["stay_out"] = (incumbent, now, now, None)
-    else:
-        st["stay_out"] = (incumbent, was[1], now, was[3])
-        if stay_secs > 0 and now - was[1] >= stay_secs:
-            stay = False
-            st["stay_left"] = (incumbent, now)   # the proxies through the wall may not claim it straight back
     if incumbent is None:
         if home is not None and same_shutting and home in valid:
             # Back from a silence or a floor blip behind the door it was shut in: it is still inside, and
@@ -9504,7 +9244,7 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     # A thing resting by a wall splits its evidence and never gets here.
     clear_secs = _tuning(layout, "zone_clear_secs")
     cz = None
-    if clear_secs > 0 and shares and not hold and not still and not lone_secs and not parked and not stay and incumbent != home:
+    if clear_secs > 0 and shares and not hold and not still and not lone_secs and not parked and incumbent != home:
         top = max(shares, key=shares.get)
         depth = _inset_m(zone_polys, top, center, scale)   # 0 outside the room: samples out of every room vote for the nearest
         if (top != incumbent and top not in closed and shares[top] >= ZONE_CLEAR_SHARE
@@ -9526,7 +9266,7 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     # for 28 bounces instead of 18, while pets' bounces more than doubled.
     agree_secs = _tuning(layout, "zone_agree_secs")
     gz = None
-    if agree_secs > 0 and near_point is not None and not hold and not still and not lone_secs and not parked and not stay and incumbent != home \
+    if agree_secs > 0 and near_point is not None and not hold and not still and not lone_secs and not parked and incumbent != home \
             and not _point_in_no_go(center, zone_polys) and not _point_in_no_go(near_point, zone_polys):
         here = Point(center[0], center[1])
         rooms = [(zid, p) for zid, p, _b, no_go in zone_polys if not no_go]
@@ -9658,7 +9398,7 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             shifted = max(0.05, margin + habits_mod.prior_shift(
                 _habits, entity, _habit_zone(floor_name, incumbent), _habit_zone(floor_name, best), now, gain, _local_tz))
             margin = min(shifted, max(margin, 0.9))   # a habit never makes a unanimous challenger unable to win
-    if stay or best == incumbent or probs[best] - probs.get(incumbent, 0.0) < margin:
+    if best == incumbent or probs[best] - probs.get(incumbent, 0.0) < margin:
         st["challenge"] = None
         if best == incumbent:
             st["left_at"] = None

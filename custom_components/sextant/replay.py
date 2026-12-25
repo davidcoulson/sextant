@@ -33,7 +33,7 @@ ROOM_KEYS = (
     "zone_lock_warmup_secs", "zone_unlock_margin", "zone_unlock_secs", "far_move_margin", "far_move_secs",
     "zone_anchor_inset_m", "habit_margin_gain", "motion_settle_secs", "motion_hold_secs",
     "motion_hold_release_m", "motion_hold_release_secs",
-    "zone_clear_secs", "zone_clear_inset_m", "zone_agree_secs", "zone_cross_secs", "zone_cross_floor", "zone_cross_stay_secs", "zone_cross_still_secs", "zone_circle_exit_m", "zone_circle_exit_secs",
+    "zone_clear_secs", "zone_clear_inset_m", "zone_agree_secs", "zone_circle_exit_m", "zone_circle_exit_secs",
 )
 
 
@@ -88,11 +88,6 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
     elect = _elector(core, core._habits if habits is None else habits)
     out = {}
     moved = {}   # the replay's own _last_moving
-    cross = types.FunctionType(core._cross_over.__code__, {**vars(core), "_cross_state": {}}, "_cross_over")
-    still_hold_claim = types.FunctionType(core._cross_still_hold.__code__, cross.__globals__, "_cross_still_hold")
-    last, carried = {}, {}
-    mute = {(f.get("name"), str(rx.get("entity_id"))) for f in lay.get("floor") or [] for rx in f.get("receivers") or [] if rx.get("floor_vote") is False}
-
     spots = {}   # and its own _still_spot
 
     def still_hold(ent, activity, t, lay, point, scale, floor):
@@ -114,20 +109,6 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
         heard = ((r.get("floor_cands") or {}).get(r["floor"]) or {}).get("heard") or []
         near = (proxies.get(str(min(heard, key=lambda h: h[1])[0]))
                 if heard and (lay.get("thing_classes") or {}).get(r["ent"]) in ("phone", "watch") else None)
-        # shortcut: the cross-over elector on the row's own floor only (the log's rows are one floor's), so no floor pull here.
-        claim, proxied = None, ()
-        secs = core._tuning(lay, "zone_cross_secs")
-        if secs > 0 and near is not None:
-            rooms = [(m, (r["floor"], room)) for name, m in heard if (r["floor"], str(name)) not in mute
-                     for room in [next((zid for zid, poly, _b, no_go in polys if not no_go and str(name) in proxies and poly.covers(proxies[str(name)])), None)]
-                     if room is not None]
-            rooms += core._anchor_carry(carried, r["ent"], r.get("anchor"), heard, r["floor"], polys, last.get(r["ent"]), lay, r["t"])
-            got, fired = cross(r["ent"], rooms, (r["floor"], last.get(r["ent"])), secs, r["t"])
-            claim, proxied = (got[1] if fired else None), {key[1] for _m, key in rooms}
-            # The speed the elector reads below (from the logged one; none on an anchor) and the lock it left.
-            if claim is not None and still_hold_claim(r["ent"], got, r["zone_raw"], bool((elect.__globals__["_zone_state"].get(r["ent"]) or {}).get("locked")),
-                                                      None if kf is None else float(r.get("speed") or 0.0), lay, r["t"]):
-                claim = None
         elect.__globals__["_tag_activity"][r["ent"]] = r.get("activity")   # the row's collar and floor odds, not today's
         elect.__globals__["_floor_probability"][r["ent"]] = dict(r.get("floors") or {})
         zone, _locked, _speed = elect(r["ent"], r["floor"], r["zone_raw"], Point(x, y), kf, polys, scale, lay, now=r["t"], anchor_point=anchor,
@@ -135,8 +116,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
                                      still=still_hold(r["ent"], r.get("activity"), r["t"], lay, Point(x, y), scale, r["floor"]),
                                      parks=(lay.get("thing_classes") or {}).get(r["ent"]) in core.UNATTENDED_CLASSES,
                                      slot=core._slot_says(r.get("activity"), r.get("beacon")),
-                                     near_point=near, claim=claim, proxied=proxied)
-        last[r["ent"]] = zone
+                                     near_point=near)
         out.setdefault(r["ent"], []).append((r["t"], r["floor"], zone))
     return out
 
@@ -265,7 +245,7 @@ def resolve(core, layout, row, tuning=None, refs=None):
     once corrections or the fingerprint settings change, and then up to
     SETTINGS_FP_SECS stale. Returns None for a row without replay inputs, else
     {"floors": {floor: {fix, conf, rms_m, prox, score}}, "probs", "pick" (the
-    floor election's), "floor" (after the logged cross-over, which is not replayed)}.
+    floor election's), "floor" (the same: a cross-over floor in an older log's ``xo`` is not read)}.
     """
     rp = row.get("rp")
     if not rp:
@@ -348,7 +328,7 @@ def resolve(core, layout, row, tuning=None, refs=None):
     pick, _challenge = core._elect_floor(probs, el.get("inc"), solved, el.get("ch"), now=now, switch_secs=switch_secs,
                                          margin=margin, scores=scores, held=bool(el.get("held")),
                                          shut_in=bool(el.get("door") or el.get("comp") or el.get("collar")), parked=bool(el.get("park")))
-    out.update(probs=probs, pick=pick, floor=el["xo"] if el.get("xo") in solved else pick)
+    out.update(probs=probs, pick=pick, floor=pick)
     return out
 
 

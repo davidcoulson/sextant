@@ -141,9 +141,8 @@ def test_layout_save_clips_each_spot_to_its_one_room(tmp_path):
     assert xs == {300, 400}
 
 
-def test_the_panels_apply_with_a_stored_removed_setting_succeeds(tmp_path, monkeypatch):
+def test_the_panels_apply_with_a_stored_removed_setting_succeeds(tmp_path):
     """The Tuning page sends every stored key back (sextant-health.js _saveTuning): one that is no longer a setting too."""
-    monkeypatch.setattr(sextant, "REMOVED_TUNING", frozenset({"zone_cross_secs"}))
     hass = _hass_with_layout(tmp_path, {**_layout(), "tuning": {"zone_cross_secs": 4, "zone_switch_secs": 30}})
     conn = _Conn()
     run(ws.ws_tuning_set(hass, conn, {"id": 4, "type": "sextant/tuning/set", "settings": {"zone_cross_secs": 4, "zone_switch_secs": 30},

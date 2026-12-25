@@ -113,18 +113,17 @@ def test_receiver_report_ranks_the_receiver_that_reads_long(tmp_path):
     assert rr.thing_height({"thing_heights": {"cat": 0}, "thing_height": 2}, "cat") == 0.0 and rr.thing_height({"thing_height": 2}, "cat") == 2.0
 
 
-def test_a_proxy_with_no_floor_vote_names_no_room_for_the_cross_over_elector():
-    """A phone sitting in A with B's ceiling light closing in: the light claims B unless its floor vote is off."""
-    def rooms(vote):
-        lay = json.loads(json.dumps(LAYOUT))
-        lay["floor"][0]["receivers"] = [{"entity_id": "a", "cords": {"x": 50, "y": 50}},
-                                        {"entity_id": "light", "cords": {"x": 450, "y": 150}, **({} if vote else {"floor_vote": False})}]
-        lay["thing_classes"] = {"phone": "phone"}
-        lay["tuning"] = {**lay["tuning"], "zone_cross_secs": 4}
-        rows = [{"t": 1000.0 + 3 * i, "ent": "phone", "floor": "F", "cords": [150, 150], "zone_raw": "A", "zone": "A", "anchor": None,
-                 "rms_m": 0.2, "speed": 0.0, "floor_cands": {"F": {"heard": [["a", 2.0], ["light", 3.0 if i < 10 else 0.5]]}}} for i in range(20)]
-        return {room for _t, _f, room in replay.run(sextant, lay, rows)["phone"]}
-    assert rooms(vote=True) == {"A", "B"} and rooms(vote=False) == {"A"}
+def test_a_log_from_before_the_cross_over_went_still_replays():
+    """Rows written while the cross-over elector existed carry ``cross``, and their layout its settings: both are ignored."""
+    lay = {**LAYOUT, "tuning": {**LAYOUT["tuning"], "zone_cross_secs": 4, "zone_cross_floor": True, "zone_cross_stay_secs": 120, "zone_cross_still_secs": 20},
+           "thing_classes": {"cat": "phone"}}
+    rows = [{**r, "cross": ["F", "B"], "floor_cands": {"F": {"heard": [["p1", 1.0]]}}} for r in _rows()]
+    assert replay.run(sextant, lay, rows) == replay.run(sextant, {**lay, "tuning": LAYOUT["tuning"]}, _rows_heard())
+    assert replay.compare(sextant, lay, rows, {"zone_switch_secs": 120})["rows"] == 120
+
+
+def _rows_heard():
+    return [{**r, "floor_cands": {"F": {"heard": [["p1", 1.0]]}}} for r in _rows()]
 
 
 def test_the_replayed_room_election_keeps_its_own_door_and_collar_tables():
