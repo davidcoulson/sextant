@@ -22,7 +22,7 @@ def test_a_short_restart_brings_everything_back():
     snap = runtime.snapshot(
         now,
         kf={"phone": _kf()},
-        zones={"phone": {"floor": "Ground Floor", "zone": "Kitchen", "probs": {"Kitchen": 0.9}, "locked": True, "born": 940.0}},
+        zones={"phone": {"floor": "Ground Floor", "zone": "Kitchen", "probs": {"Kitchen": 0.9}, "locked": True}},
         spots={"phone": {"floor": "Ground Floor", "zone": "Kitchen", "value": ["Peninsula", "Kitchen"], "probs": {"Peninsula": 0.8}}},
         arrivals={"phone": {"floor": "Ground Floor", "x": 1.2, "y": 3.4, "since": 800.0, "provisional": False}},
         rows=_rows(),
@@ -31,7 +31,7 @@ def test_a_short_restart_brings_everything_back():
     assert back["age"] == 30
     assert back["kf"]["phone"]["x"] == [1.0, 2.0, 0.1, -0.2]
     assert back["kf"]["phone"]["P"][2][2] == 4.0
-    assert back["zone"]["phone"]["locked"] is True and back["zone"]["phone"]["born"] == 940.0
+    assert back["zone"]["phone"]["locked"] is True
     assert back["spot"]["phone"]["value"] == ["Peninsula", "Kitchen"]
     assert back["arrivals"]["phone"]["since"] == 800.0      # it did not just arrive
     assert back["last"]["phone"]["zone"] == "Kitchen"
@@ -165,7 +165,7 @@ def test_the_live_dicts_go_out_and_come_back(monkeypatch):
     now = 5000.0
     sextant._kf_position_state["watch"] = _kf(ts=now - 5, floor="Second Floor")
     sextant._zone_state["watch"] = {"floor": "Second Floor", "zone": "Master Bedroom", "since": now - 900,
-                                    "probs": {"Master Bedroom": 0.94}, "locked": True, "born": now - 900,
+                                    "probs": {"Master Bedroom": 0.94}, "locked": True,
                                     "challenge": None, "still_since": now - 800}
     sextant._subzone_state["watch"] = {"floor": "Second Floor", "zone": "Master Bedroom",
                                        "value": ("Alex Bedside Table", "Master Bedroom"),
@@ -350,3 +350,11 @@ def test_a_store_written_with_the_cross_over_and_circle_exit_loads_and_its_keys_
     assert back["zone"]["phone"] == {"floor": "F", "zone": "Kitchen", "probs": {"Kitchen": 0.9}, "locked": True, "since": 900.0}
     again = runtime.snapshot(now + 40, zones=back["zone"], rows=_rows())
     assert not {"stay_out", "stay_left", "unheard", "circle_left", "circle_out"} & set(again["things"]["phone"]["zone"])
+
+
+def test_a_restart_store_with_the_old_born_key_still_loads():
+    snap = runtime.snapshot(1000.0, zones={"phone": {"zone": "Kitchen", "locked": True, "since": 900.0, "born": 880.0}}, rows=_rows())
+    assert snap["things"]["phone"]["zone"]["born"] == 880.0   # as the old code wrote it
+    back = runtime.restore(snap, 1030.0)
+    assert back["zone"]["phone"] == {"zone": "Kitchen", "locked": True, "since": 900.0}
+    assert "born" not in runtime.snapshot(1040.0, zones=back["zone"], rows=_rows())["things"]["phone"]["zone"]

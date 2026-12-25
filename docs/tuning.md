@@ -99,7 +99,6 @@ distances in metres.
 | `park_move_m` | 3 | a thing that cannot move by itself (bag, wallet, keys, tag, headphones, laptop, tablet), once its room locks, is parked where its point was: it leaves that room only when its point stays this far from there for `park_move_secs`. The usual unlock rules and the clear-move shortcut are off for it; a proxy anchor still moves it, and a room left with almost no evidence for 5 minutes lets it go (a wrong first lock, or a move under the distance). Stops a fit that creeps over a room line with no speed from flipping the room. 0 turns it off |
 | `park_move_secs` | 60 | how long a parked thing's point must stay `park_move_m` away before it changes room. A tag with motion slots doesn't wait for this: moving ends the parking at once, and while it says still a point up to `motion_hold_release_m` off doesn't end it |
 | `unattended_move_secs` | 120 | a carried thing (bag, wallet, keys, tag, headphones, laptop, tablet) with no person's phone or watch placed on its floor changes room only after another room leads for this long without a break; the anchor and clear-move shortcuts are off for it. Stops a put-down thing drifting between rooms overnight. 0 turns it off |
-| `zone_lock_warmup_secs` | 120 | no stationary lock until a thing has been tracked this long since a start or floor change |
 | `subzone_switch_secs` | 20 | dwell before a spot change |
 | `subzone_enter_prob` | 0.5 | smoothed share needed to enter a spot |
 | `subzone_unlock_margin` | 1.0 | metres outside a spot before leaving it |

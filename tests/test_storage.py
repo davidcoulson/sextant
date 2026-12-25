@@ -338,7 +338,7 @@ def test_any_layout_save_drops_a_setting_that_no_longer_exists(tmp_path):
     hass = make_hass(tmp_path)
     run(st.load_layout(hass))
     assert "zone_cross_secs" in sextant.REMOVED_TUNING
-    run(st.save_layout(hass, {"floor": [], "tuning": {"zone_cross_secs": 4, "zone_circle_exit_secs": 45, "zone_switch_secs": 12}}))
+    run(st.save_layout(hass, {"floor": [], "tuning": {"zone_cross_secs": 4, "zone_circle_exit_secs": 45, "zone_lock_warmup_secs": 60, "zone_switch_secs": 12}}))
     assert st.get_layout(hass)["tuning"] == {"zone_switch_secs": 12}
     run(st.save_layout(hass, {"floor": [], "tuning": {"zone_cross_floor": False}}))
     assert "tuning" not in st.get_layout(hass)

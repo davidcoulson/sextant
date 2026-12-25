@@ -1055,7 +1055,7 @@ def _new_zone_state(floor_name, now):
     return {
         "floor": floor_name, "zone": None, "since": now, "probs": {},
         "challenge": None, "still_since": None, "moving_since": None,
-        "away_since": None, "outvoted_since": None, "locked": False, "born": now,
+        "away_since": None, "outvoted_since": None, "locked": False,
         "probs_at": None, "clear": None, "park": None, "park_away": None,
     }
 
@@ -1138,10 +1138,6 @@ TUNING_SPEC = {
     "outside_near_m": (1.5, float, 0.1, 10.0),
     "zone_unlock_margin": (1.0, float, 0.0, 20.0),      # m outside the locked zone...
     "zone_unlock_secs": (30.0, float, 0.0, 600.0),      # ...for this long -> unlocked
-    # No lock until a thing has been tracked this long since Sextant started
-    # (or since it changed floor): the first fixes after a restart wander, and
-    # a phone on a kitchen counter was locked into the foyer next door that way.
-    "zone_lock_warmup_secs": (120.0, float, 0.0, 3600.0),
     "subzone_switch_secs": (20.0, float, 0.0, 600.0),
     # Sub-zone election (see _elect_subzone): the smoothed share of the fix's
     # uncertainty that must fall inside a sub-zone before it is entered, and
@@ -1461,7 +1457,7 @@ TUNING_SPEC = {
 # Settings that no longer exist. async_apply_tuning skips one that is sent and drops one that is stored,
 # never an error: an automation may still send it, and the Tuning page sends every stored key back.
 REMOVED_TUNING = frozenset({"zone_cross_secs", "zone_cross_floor", "zone_cross_stay_secs", "zone_cross_still_secs",
-                            "zone_circle_exit_m", "zone_circle_exit_secs"})
+                            "zone_circle_exit_m", "zone_circle_exit_secs", "zone_lock_warmup_secs"})
 
 # Reference fingerprints: receiver-to-receiver ranges, refreshed on a slow
 # cadence at the top of the loop (the receivers do not move).
@@ -9273,7 +9269,6 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
         and now - st["still_since"] >= stationary_secs
         and now - st["since"] >= stationary_secs   # held long enough to mean something
         and best == incumbent                      # and the evidence still says so
-        and now - st.get("born", now) >= _tuning(layout, "zone_lock_warmup_secs")  # not in the settling first minutes
     ):
         st["locked"] = True
         st["left_at"] = None

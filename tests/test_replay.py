@@ -9,7 +9,7 @@ LAYOUT = {"floor": [{"name": "F", "scale": SCALE, "receivers": [{"entity_id": "p
     {"entity_id": "A", "cords": [{"x": 0, "y": 0}, {"x": 300, "y": 0}, {"x": 300, "y": 300}, {"x": 0, "y": 300}]},
     {"entity_id": "B", "cords": [{"x": 300, "y": 0}, {"x": 600, "y": 0}, {"x": 600, "y": 300}, {"x": 300, "y": 300}]},
 ]}], "tuning": {"zone_switch_secs": 0, "zone_switch_margin": 0.05, "zone_prob_smoothing": 1.0,
-                    "far_move_secs": 0, "far_move_margin": 0, "zone_lock_warmup_secs": 3600,
+                    "far_move_secs": 0, "far_move_margin": 0, "stationary_secs": 600,
                     "zone_clear_secs": 0}}   # no far-move dwell, stationary lock or clear-move fast path: the dwell alone
 
 
