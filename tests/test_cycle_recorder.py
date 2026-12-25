@@ -352,7 +352,7 @@ def test_starting_saves_the_window_and_reloads(tmp_path, monkeypatch):
         await call(stop=True)
         await call()   # the defaults
         window = hass._store_backing[_WINDOW]
-        assert window["max_mb"] == 2048 and abs(window["until"] - time.time() - 86400) < 5
+        assert window["max_mb"] == 4096 and abs(window["until"] - time.time() - 86400) < 5
 
     asyncio.run(scenario())
 

@@ -458,7 +458,7 @@ record_cycles:
       name: Size limit
       description: Stop early once one recording holds this many megabytes.
       required: false
-      default: 2048
+      default: 4096
       selector:
         number:
           min: 16

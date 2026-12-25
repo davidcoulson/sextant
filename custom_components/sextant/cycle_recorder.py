@@ -383,7 +383,7 @@ async def _start(hass, data: dict, reload) -> None:
         raise HomeAssistantError("sextant.record_cycles: Sextant cannot reload now; try again in a minute, or restart Home Assistant",
                                  translation_domain=DOMAIN, translation_key="recording_needs_reload")
     await hass.async_add_executor_job(_refuse_full, hass.config.path(FOLDER))
-    await _window(hass).async_save({"until": time.time() + data.get("hours", 24) * 3600, "max_mb": data.get("max_mb", 2048)})
+    await _window(hass).async_save({"until": time.time() + data.get("hours", 24) * 3600, "max_mb": data.get("max_mb", 4096)})
     hass.data[STARTING] = True
     hass.async_create_task(_reload(hass, reload))
 
