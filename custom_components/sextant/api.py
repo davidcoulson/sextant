@@ -13,7 +13,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 
 from . import calibration, world
 from .activity import FAST_WEIGHT
-from .const import ADDON_COMMANDS, ADDON_SERVICES, DOMAIN
+from .const import ADDON_CALIBRATION, ADDON_COMMANDS, ADDON_SERVICES, CALIBRATING_ENTITY_ID, DOMAIN
 from .storage import LAYOUT_LOCK, get_layout, get_layout_for_edit, get_layout_version, load_truth, save_layout
 
 _LOGGER = logging.getLogger(__name__)
@@ -39,6 +39,11 @@ def addon_owns(hass, domain: str) -> bool:
     When that is removed the core reloads itself and makes the sensors again (async_setup_entry)."""
     entries = getattr(getattr(hass, "config_entries", None), "async_entries", None)
     return entries is not None and bool(entries(domain))
+
+
+def calibration_yielded(hass) -> bool:
+    """Whether calibration is Sextant Calibration's, running or not: the core then does none of it."""
+    return addon_owns(hass, ADDON_CALIBRATION)
 
 
 class SextantApi:
@@ -201,11 +206,21 @@ class SextantApi:
     async def release_entities(self, entity_ids) -> None:
         """Unload these of the core's sensors, so an add-on can take them over. Their registry entries stay.
 
+        With the calibrating sensor goes the core's calibration: its run is ended and its window of samples saved
+        first, in the store the add-on reads, and the core forgets both.
+
         Each is tried; then the first error is raised. A second call tries the ones that failed again, but Home
         Assistant raises a failed removal's first error on every later call, so that may take a restart."""
-        sensors = self._hass.data.get("sextant_sensors") or {}
+        entity_ids = list(entity_ids)
+        if CALIBRATING_ENTITY_ID in entity_ids:
+            await calibration.async_shutdown_calibration(self._hass)
+            # Kept, the old samples would be saved over the add-on's when the core unloads or Home Assistant stops.
+            self._hass.data.get(DOMAIN, {}).pop("calibration", None)
+        plain = self._hass.data.get("sextant_sensors") or {}
+        binary = self._hass.data.get("sextant_binary_sensors") or {}
         error = None
         for entity_id in entity_ids:
+            sensors = binary if entity_id in binary else plain
             entity = sensors.pop(entity_id, None)
             # One disabled in the registry was never added to Home Assistant: there is nothing to unload.
             if getattr(entity, "hass", None) is not None:
@@ -233,7 +248,7 @@ def get(hass) -> SextantApi | None:
 
 
 def _registered(hass, kind: str) -> dict:
-    return hass.data.setdefault(REGISTERED, {"commands": {}, "services": {}, "window": {}})[kind]
+    return hass.data.setdefault(REGISTERED, {}).setdefault(kind, {})   # each kind: the dict outlives a code reload
 
 
 def command(hass, name: str) -> Callable | None:

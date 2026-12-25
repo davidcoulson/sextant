@@ -8,6 +8,7 @@ unit tests never exercise. We install lightweight fakes for those in
 dependencies (numpy, scipy, shapely) load for real — the positioning and
 geometry maths under test run against the actual libraries.
 """
+import functools
 import json
 import os
 import sys
@@ -286,9 +287,19 @@ def _install_homeassistant_stubs():
 
     # websocket_api: the decorators are pass-through, messages are plain dicts
     # a fake connection can record.
+    def _refuse_non_admin(user):
+        # Home Assistant's own check; a call no user is named for passes, as most tests make it.
+        if user is not None and not user.is_admin:
+            raise sys.modules["homeassistant.exceptions"].Unauthorized()
+
     def _require_admin(func):
-        func._ws_admin = True  # tests assert which commands carry the gate
-        return func
+        @functools.wraps(func)
+        def gated(hass, connection, msg):
+            _refuse_non_admin(getattr(connection, "user", None))
+            return func(hass, connection, msg)
+
+        gated._ws_admin = True  # tests assert which commands carry the gate
+        return gated
 
     def _websocket_command(schema):
         def deco(func):
@@ -310,7 +321,12 @@ def _install_homeassistant_stubs():
     def _register_admin_service(hass, domain, service, func, schema=None, supports_response=None, **_kw):
         # Recorded so tests can assert which services carry the admin gate.
         hass.data.setdefault("_admin_services", set()).add(service)
-        hass.services.async_register(domain, service, func, schema=schema)
+        @functools.wraps(func)
+        def gated(call):
+            _refuse_non_admin(getattr(call, "user", None))   # Home Assistant looks it up from call.context
+            return func(call)
+
+        hass.services.async_register(domain, service, gated, schema=schema)
 
     _module("homeassistant.helpers.service", async_register_admin_service=_register_admin_service)
     _module(

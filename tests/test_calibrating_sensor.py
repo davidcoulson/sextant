@@ -1,10 +1,13 @@
 """binary_sensor.sextant_calibrating: on while a calibration samples, which the light proxies follow."""
 
 import asyncio
+import types
 
+import sextant
 from sextant import binary_sensor as platform
 from sextant import calibration as cal_mod
 from conftest import make_hass
+from test_setup import _Entry, _full_hass
 
 
 def test_calibrating_follows_the_calibration_state():
@@ -42,3 +45,51 @@ def test_calibrating_pushes_changes_on_its_own_timer(monkeypatch):
     cal["state"] = "done"
     timers[0](None)
     assert writes == [True, False]
+
+
+def _set_up(tmp_path, monkeypatch, *addon):
+    """What the core makes and starts with these config entries of Sextant Calibration."""
+    async def register_panel(_hass, **_kw):
+        pass
+
+    did = []
+
+    def noted(name):
+        async def call(_hass):
+            did.append(name)
+        return call
+
+    monkeypatch.setattr(sextant.panel_custom, "async_register_panel", register_panel)
+    for name in ("async_restore_calibration_state", "async_start_auto_if_enabled"):
+        monkeypatch.setattr(sextant, name, noted(name))
+    entry = _Entry()
+    hass = _full_hass(tmp_path, entry)
+    hass.config_entries.async_entries = lambda domain: {"sextant": [entry], "sextant_calibration": list(addon)}.get(domain, [])
+    added = []
+
+    async def scenario():
+        assert await sextant.async_setup(hass, {}) is True
+        await platform.async_setup_entry(hass, entry, lambda entities, **_kw: added.extend(entities))
+        for task in hass.tasks:
+            task.cancel()
+
+    asyncio.run(scenario())
+    return hass, [e for e in added if isinstance(e, platform.SextantCalibrating)], did
+
+
+def test_with_a_calibration_entry_the_core_makes_no_sensor_and_starts_no_run(tmp_path, monkeypatch):
+    hass, sensors, did = _set_up(tmp_path, monkeypatch, types.SimpleNamespace(entry_id="cal", disabled_by=None))
+    assert sensors == [] and did == [] and hass.data["sextant_binary_sensors"] == {}
+
+
+def test_a_disabled_entry_keeps_the_core_from_running_its_own(tmp_path, monkeypatch):
+    _hass, sensors, did = _set_up(tmp_path, monkeypatch, types.SimpleNamespace(entry_id="cal", disabled_by="user"))
+    assert sensors == [] and did == []
+
+
+def test_without_a_calibration_entry_the_core_makes_the_sensor_and_resumes(tmp_path, monkeypatch):
+    hass, sensors, did = _set_up(tmp_path, monkeypatch)
+    assert len(sensors) == 1 and hass.data["sextant_binary_sensors"] == {"binary_sensor.sextant_calibrating": sensors[0]}
+    assert did == ["async_restore_calibration_state", "async_start_auto_if_enabled"]
+    asyncio.run(sextant.async_unload_entry(hass, _Entry()))
+    assert "sextant_binary_sensors" not in hass.data
