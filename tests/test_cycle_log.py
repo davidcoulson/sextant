@@ -235,6 +235,50 @@ def test_a_unique_id_shaped_like_a_mac_is_learned_too(tmp_path):
     assert_absent(tmp_path, _MAC)
 
 
+_BEACON = f"{_OTHER_ID}_101_20202"   # an iBeacon as Bermuda writes it: UUID, major and minor
+_DASHED = f"{_OTHER_ID[:8]}-{_OTHER_ID[8:12]}-{_OTHER_ID[12:16]}-{_OTHER_ID[16:20]}-{_OTHER_ID[20:]}".upper()
+
+
+@pytest.mark.parametrize("form", [_BEACON, _BEACON.upper(), f"{_DASHED}_101_20202", f"{_DASHED} 101 20202"])
+@pytest.mark.parametrize("name, value", [
+    ("bermuda.async_get_tracked_devices", lambda form: {_MAC: {"name": "Tag", "slug": form, "unique_id": _MAC}}),
+    ("bermuda.async_get_tracked_devices", lambda form: {_MAC: {"name": form, "slug": "tag", "unique_id": _MAC}}),
+    ("bermuda.async_get_findmy_accessories", lambda form: [{"address": _MAC, "name": form, "current_source": None}]),
+    ("store.layout", lambda form: {"thing_ids": {form: _MAC}}),
+    ("store.layout", lambda form: {"thing_names": {"tag": form}}),
+    ("store.layout", lambda form: {"thing_classes": {form: "pet"}, "floor": [{"zones": []}]}),
+])
+def test_a_beacon_id_that_a_thing_is_named_after_is_learned_though_its_id_is_another(tmp_path, name, value, form):
+    """A tag whose iBeacon numbers were changed keeps the slug and the name it got from the old ones."""
+    rec = recording(tmp_path)
+    rec.read(1, "state", (f"sensor.{_BEACON}_sextant_room",), {"s": "Kitchen"})   # queued before anything is known
+    rec.read(1, name, (), value(form))
+    rec.read(1, "state", (f"device_tracker.{_BEACON}_bermuda_tracker",), {"s": "home", "a": {"uuid": _DASHED}})
+    rec.flush()
+    assert_absent(tmp_path, _OTHER_ID)
+    reads = [line["a"]["__t"][0] for line in lines(tmp_path) if line["n"] == "state"]
+    stand_in = re.fullmatch(r"sensor\.(h_[0-9a-f]{16})_sextant_room", reads[0])[1]
+    assert reads[1] == f"device_tracker.{stand_in}_bermuda_tracker", "whole, and the same everywhere"
+
+
+@pytest.mark.parametrize("name, value", [
+    ("bermuda.async_get_tracked_devices", {_MAC: {"name": f"Private BLE Device {_OTHER_ID}", "slug": f"tag_{_OTHER_ID}", "unique_id": _MAC}}),
+    ("store.layout", {"thing_names": {f"tag_{_OTHER_ID}": "Tag"}}),
+])
+def test_a_bare_key_or_uuid_in_a_name_is_learned(tmp_path, name, value):
+    rec = recording(tmp_path)
+    rec.read(1, name, (), value)
+    rec.flush()
+    assert_absent(tmp_path, _OTHER_ID)
+
+
+def test_home_assistants_own_id_of_a_radar_is_not_taken_for_a_things(tmp_path):
+    rec = recording(tmp_path)
+    rec.layout(1, {"floor": [{"radars": [{"device_id": _OTHER_ID}]}]})
+    rec.flush()
+    assert _OTHER_ID in all_text(tmp_path)
+
+
 def test_ids_are_learned_from_a_layout_line(tmp_path):
     rec = recording(tmp_path)
     rec.layout(1, {"thing_ids": {"socks": _DEVICE_ID}, "floor": []})

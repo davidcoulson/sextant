@@ -102,6 +102,24 @@ def test_the_runner_repeats_what_the_recorded_house_published(recorded, played):
     assert _published(out) == _published(live), "record then replay must be exact in a house we control"
 
 
+def test_a_thing_named_after_an_old_beacon_id_replays_under_its_stand_in(tmp_path):
+    slug = "".join(f"{n:02x}" for n in range(0xC0, 0xD0)) + "_101_20202"   # made up; Bermuda's id for the tag now is a MAC
+    done = _python(ROOT / "tests" / "cycle_house.py", tmp_path, 20, slug)
+    assert done.returncode == 0, done.stderr
+    (recording,) = (tmp_path / "sextant_cycle_log").iterdir()
+    assert slug[:32] not in "".join(map(unpacked, recording.iterdir()))
+    done, out = run_recording(recording, tmp_path / "out.jsonl")
+    assert done.returncode == 0, done.stderr
+    assert not [line for line in out if line["k"] in ("miss", "borrowed", "error")]
+    live = (tmp_path / "live.jsonl").read_text()
+    (stand_in,) = {found[1] for line in out if line["k"] == "state" and (found := re.fullmatch(r"sensor\.(h_[0-9a-f]{16})_sextant_room", line["e"]))}
+    assert f"sensor.{slug}_sextant_room" in live
+
+    def without_digests(lines):   # what is saved and signalled holds the slug, so its digest differs
+        return [{key: value for key, value in line.items() if key != "sha"} for line in _published(lines)]
+    assert without_digests(out) == without_digests(map(json.loads, live.replace(slug, stand_in).splitlines()))
+
+
 def test_the_same_recording_twice_gives_the_same_bytes(recorded, played, tmp_path):
     again, _lines = run_recording(recorded[0], tmp_path / "out.jsonl")
     assert again.returncode == 0, again.stderr

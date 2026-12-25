@@ -21,6 +21,7 @@ from test_positioning import _reset_thing_state, _square_layout
 PHONE_ID = "".join(f"{n:02x}" for n in range(0x10, 0x20))
 UNRELATED_KEY = "".join(f"{n:02x}" for n in range(0x30, 0x40))
 CAMERA_KEY = "".join(f"{n:02x}" for n in range(0x70, 0x80))
+TAG = "tag"   # the slug of the tag
 PERSON, GPS = "person.robin", "device_tracker.robins_phone"
 PHONE_WIFI = "device_tracker.robins_phone_wifi"
 
@@ -67,7 +68,7 @@ def set_bermuda(hass, monkeypatch, on, x=2.0, stamp=None):
             monkeypatch.setitem(sys.modules, name, None)
         sextant.bermuda_source.async_invalidate_cache(hass)
         return
-    places = {("phone", PHONE_ID): (x, 3.0), ("tag", "02:00:00:00:03:01"): (8.0, 6.0)}
+    places = {("phone", PHONE_ID): (x, 3.0), (TAG, "02:00:00:00:03:01"): (8.0, 6.0)}
     api = _install_bermuda_api(monkeypatch, _snapshot(places, stamp),
                                types.SimpleNamespace(async_add_listener=lambda cb: lambda: None))
     api.SNAPSHOT_FEATURES = ("tracked_devices",)
@@ -186,7 +187,7 @@ async def house(config_dir, monkeypatch, write):
     return hass, drive
 
 
-if __name__ == "__main__":   # cycle_house.py <folder> <ticks>: live the house there; live.jsonl is what it published
+if __name__ == "__main__":   # cycle_house.py <folder> <ticks> [<the tag's slug>]: live the house there; live.jsonl is what it published
     import pytest
 
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
@@ -198,4 +199,5 @@ if __name__ == "__main__":   # cycle_house.py <folder> <ticks>: live the house t
             await drive(ticks)
             await cycle_recorder.async_close(hass)
 
+    TAG = (*sys.argv, TAG)[3]
     asyncio.run(live(sys.argv[1], int(sys.argv[2])))

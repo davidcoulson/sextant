@@ -135,6 +135,8 @@ _NO_SEPARATORS = {n: None for n in range(0x20, 0x7F) if not chr(n).isalnum() and
 _PREFIX = re.compile(r"^(?:findmy|tile)_")
 # The slug Bermuda gives a device without a name, which is its id.
 _PLACEHOLDER = re.compile(r"bermuda_((?:_?[0-9a-f]){12,})")
+# An iBeacon's UUID or a Private BLE key inside a name, with or without separators, and after a UUID its major and minor.
+_NAMED_AFTER = re.compile(r"(?<![0-9a-f])((?:[0-9a-f][-_: ]?){31}[0-9a-f])(?![0-9a-f])(?:[-_: ]\d{1,5}[-_: ]\d{1,5}(?!\d))?", re.IGNORECASE)
 
 
 def _bare(text: str) -> str:
@@ -181,12 +183,33 @@ def _placeholder_ids(text: str) -> set:
     return out
 
 
+def _texts(value):
+    """Every text in an answer long enough to hold such an id, the keys too."""
+    if isinstance(value, str):
+        if len(value) >= 32:
+            yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _texts(k)
+            if k != "device_id":   # Home Assistant's own id of a radar: as many hex digits, and it follows nobody
+                yield from _texts(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _texts(v)
+
+
+def _ids_in_names(answer) -> set:
+    """The ids things are named after. A thing keeps the slug and the name made from an old id when Bermuda gives it another."""
+    return {found[n] for text in _texts(answer) for found in _NAMED_AFTER.finditer(text) for n in (0, 1)}
+
+
 class Scrubber:
     """Puts one stand-in name in the place of each secret id, however the id is written.
 
     The names are keyed with random bytes that are never written down, so a recording
     cannot be searched for a known id, and two recordings cannot be matched by them.
-    It knows only the ids it is given: a FindMy accessory someone named after its serial number keeps that name.
+    It knows only the ids it is given, and those of a UUID's shape in the names of things (_ids_in_names): a FindMy
+    accessory someone named after its serial number keeps that name.
     """
 
     def __init__(self, secrets=()):
@@ -265,15 +288,15 @@ def _not_macs(addresses) -> list:
 
 
 def _layout_ids(layout) -> list:
-    return list((layout.get("thing_ids") or {}).values()) if isinstance(layout, dict) else []
+    return [*(layout.get("thing_ids") or {}).values(), *_ids_in_names(layout)] if isinstance(layout, dict) else []
 
 
 def _tracked_ids(devices) -> list:
-    return _not_macs(devices or ()) + [dev.get("unique_id") for dev in (devices or {}).values()]
+    return [*_not_macs(devices or ()), *(dev.get("unique_id") for dev in (devices or {}).values()), *_ids_in_names(devices)]
 
 
 def _findmy_ids(accessories) -> list:
-    return _not_macs(acc.get(field) for acc in accessories or () for field in ("address", "current_source"))
+    return [*_not_macs(acc.get(field) for acc in accessories or () for field in ("address", "current_source")), *_ids_in_names(accessories)]
 
 
 # The answers that carry device ids, and where in them.
