@@ -160,8 +160,12 @@ far-move KPI counts by), by `far_move_margin` for `far_move_secs`:
 walking there passes through the rooms between, which a real move shows
 and a fix that jumped does not. A thing slower than `stationary_speed` for
 `stationary_secs` is on a table and its room locks - but only a room it
-has earned, held for that long already and still the best-supported, so a
-first guess after a restart is never frozen. It unlocks after
+has held for that long already and that is still the best-supported, so one
+stray fix does not lock it. A wrong first room that lasts longer than that
+does lock: after a long restart, when a thing first appears or when it
+changes floor. A put-down thing (see Parked below) can then sit in the wrong
+room for some minutes, typically about six, before it corrects. A locked room
+unlocks after
 `zone_unlock_secs` more than `zone_unlock_margin` outside, when it clearly
 moves, or when the locked room has kept under a tenth of the evidence for
 twice `zone_unlock_secs`: the lock holds through jitter on a boundary, not
