@@ -644,6 +644,47 @@ def test_the_end_of_the_window_closes_it_and_says_so(tmp_path, notes, bermuda, c
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("reason", ["overload", "size", "error", "time"])
+def test_an_end_nobody_asked_for_is_a_warning_that_names_the_readers_and_no_value(tmp_path, notes, bermuda, caplog, monkeypatch, reason):
+    async def scenario():
+        hass = await _open(tmp_path)
+        recorder = hass.data[cycle_recorder.DATA]
+        hass.held = []   # nothing is written, so all of it is queued at the end
+
+        async def work(hass):
+            hass.found = [_state("sensor.secret_place", note="where " + "y" * 900)]
+            world.states(hass, "sensor")
+            world.entity_ids(hass, "sensor", "secret")
+            hass.found = [types.SimpleNamespace(entity_id="zone.secret_place", name="secret " + "z" * 300)]
+            world.zones(hass)
+            hass.found = []
+            world.state(hass, "sensor.secret_place")
+            waiting = recorder.recording.waiting
+            if reason == "overload":
+                monkeypatch.setattr(cycle_log, "_MAX_QUEUED", waiting)
+                world.entity_ids(hass, "sensor", "another")
+            else:
+                recorder.recording.close(reason)
+            return waiting
+
+        waiting = await _cycle(work)(hass)
+        _run_held(hass)
+        hass.held = None
+        await _settle()
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        if reason == "time":
+            assert warnings == [] and len(notes) == 1
+            return
+        [said] = warnings
+        assert reason in said and str(_folders(tmp_path)[0]) in said and len(notes) == 1
+        assert re.search(r"states, zones, entity_ids\b", said), "the three that queued the most, most first"
+        queued = int(re.search(r"([\d,]+) characters", said)[1].replace(",", ""))
+        assert waiting <= queued <= waiting + 100
+        assert "secret" not in said and "yyy" not in said and "sensor" not in said
+
+    asyncio.run(scenario())
+
+
 def test_a_close_from_an_executor_thread_is_handled_on_the_loop(tmp_path, notes, bermuda):
     async def scenario():
         hass = await _open(tmp_path)

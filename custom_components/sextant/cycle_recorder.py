@@ -356,6 +356,10 @@ class Recorder:
     async def _finish(self, reason: str) -> None:
         hass = self.hass
         try:
+            if reason != "time":   # nobody asked for this end, and most houses log from WARNING up
+                chars, readers = self.recording.dropped
+                _LOGGER.warning("The cycle recording ended by itself (%s): %s. %s characters were waiting to be written, "
+                                "most of them answers of: %s", reason, self.folder, f"{chars:,}", ", ".join(readers) or "no reader")
             try:
                 await _window(hass).async_save({})
             finally:

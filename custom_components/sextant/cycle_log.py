@@ -364,6 +364,7 @@ class Recording:
     def __init__(self, folder: str, header: dict, scrubber: Scrubber, *, until: float, max_mb: int, on_close=None):
         self.closed: str | None = None
         self._discard = False   # nothing more may be written, whatever it was closed for
+        self.dropped = (0, [])   # at an end that writes no more: the characters then waiting, and the readers with the most of them
         self._folder = folder
         self._scrubber = scrubber
         self._started = self._t = header["started"]
@@ -572,6 +573,17 @@ class Recording:
             f.write(data)
         self._bytes += len(data)
 
+    def _most_queued(self) -> list:
+        """The names of the three readers whose answers fill most of the queue. Names only: the lines are not scrubbed."""
+        try:
+            chars: Counter = Counter()
+            for _t, *line in list(self._queue):   # a copy: flush may be taking from it
+                if len(line) > 1:
+                    chars[json.loads(line[-3])] += _chars(line)
+            return [name for name, _n in chars.most_common(3)]
+        except Exception:  # noqa: BLE001 - the end goes on without them
+            return []
+
     def close(self, reason: str = "stopped") -> None:
         """Stop it from outside. The next flush still writes what is queued, unless the reason is "size", "overload" or "error"."""
         self._end(reason)
@@ -580,6 +592,8 @@ class Recording:
         with self._ending:
             if reason in ("size", "overload", "error"):
                 self._discard = True
+                if not self.closed:
+                    self.dropped = (self.waiting, self._most_queued())
                 self._queue.clear()
             if self.closed:
                 return
