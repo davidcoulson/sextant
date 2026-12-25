@@ -3082,6 +3082,8 @@ async def async_resolve_receiver_addresses(hass) -> bool:
     directory = bermuda_source.async_get_scanner_directory(hass)
     if not directory:
         return False
+    _proxy_names.clear()
+    _proxy_names.update((address, s["name"]) for address, s in directory.items() if s.get("name"))
     layout = get_layout(hass)
     if not isinstance(layout, dict):
         return False
@@ -4638,7 +4640,7 @@ def _forget_thing_state(ent, keep_sighting=False):
     purpose (ws_thing_forget) that memory is the point, and its radar pin,
     robot and error bookkeeping go too."""
     tables = [_kf_position_state, _zone_state, _cross_state, _shut_in, _let_out, _door_out, _held_out, _worn_read, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state, _anchor_heard, _floor_probability,
-              _floor_probability_at, _floor_challenge, _floor_dark_cycles, _floor_since, _floor_arrived, _arrivals]
+              _floor_probability_at, _floor_challenge, _floor_dark_cycles, _floor_since, _floor_arrived, _arrivals, _nearest_proxy]
     if not keep_sighting:
         tables += [_last_seen, _presence_published, _radar_still, _radar_last_pin, _robot_state, _thing_error_counts]
     for table in tables:
@@ -4744,6 +4746,7 @@ async def prune_stale_positions(hass, left=()):
         update_sextant_sensor_state(hass, f"sensor.{ent}_sextant_nearest_room", "unknown", dict(gone))
         update_sextant_sensor_state(hass, f"sensor.{ent}_sextant_spot", "unknown", {"room": "unknown", **gone})
         update_sextant_sensor_state(hass, f"sensor.{ent}_sextant_location", loc_state, {**loc_attrs, **gone})
+        update_sextant_sensor_state(hass, f"sensor.{ent}_sextant_nearest_proxy", "unknown")
 
 # How long a slug Bermuda no longer tracks keeps its settings before the
 # sweep below forgets it: a Bermuda reload or restart, and an untrack undone
@@ -5116,30 +5119,26 @@ def update_sextant_sensor_state(hass, entity_id, state, attributes=None, now=Non
 
 # Another proxy takes "nearest" only when this much closer, so two level ones don't swap every cycle.
 NEAREST_PROXY_SHARE = 0.8
-_nearest_proxy = {}   # thing -> (address, proxy name) last published
-
+_nearest_proxy = {}   # thing -> the proxy last picked: its address, or the slug when it has none
+_proxy_names = {}     # address -> Bermuda's name for it, refreshed with the identities
 
 def _publish_nearest_proxy(hass, eids):
     """The thing's nearest placed proxy, by the name Bermuda's Nearest Scanner gives it."""
     thing = eids["entity"]
-    heard = {r.get("address") or r["entity_id"]: r for f in eids["data"]["floor"]
-             for r in f["receivers"] if "distance" in r}
+    heard = {}   # proxy -> its nearest reading (it may be placed on two floors)
+    for floor in eids["data"]["floor"]:
+        for r in floor["receivers"]:
+            key = r.get("address") or r["entity_id"]
+            if "distance" in r and (key not in heard or r["distance"] < heard[key]["distance"]):
+                heard[key] = r
     name = "unknown"
     if heard:
         best = min(heard, key=lambda k: heard[k]["distance"])
-        last, last_name = _nearest_proxy.get(thing, (None, None))
+        last = _nearest_proxy.get(thing)
         if last in heard and heard[best]["distance"] > heard[last]["distance"] * NEAREST_PROXY_SHARE:
             best = last
-        if best == last:
-            name = last_name
-        else:
-            # Asked only on a change: the directory lists every proxy, too much for every thing every cycle.
-            directory = bermuda_source.async_get_scanner_directory(hass) or {}
-            name = (directory.get(str(best).lower()) or {}).get("name")
-            if name:
-                _nearest_proxy[thing] = (best, name)
-            else:
-                name = heard[best]["entity_id"]   # not remembered: ask again next cycle
+        _nearest_proxy[thing] = best
+        name = _proxy_names.get(best.lower()) or heard[best]["entity_id"]
     else:
         _nearest_proxy.pop(thing, None)
     update_sextant_sensor_state(hass, f"sensor.{thing}_sextant_nearest_proxy", name)
