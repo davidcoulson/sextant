@@ -348,6 +348,13 @@ def test_a_repair_is_written_with_all_it_was_created_with(tmp_path):
                      {"k": "issue", "op": "delete", "id": "dead_tom"}]
 
 
+def test_an_action_is_written_with_its_target(tmp_path):
+    lines = []
+    hass = cycle_standin.build(tmp_path, lines.append)
+    asyncio.run(hass.services.async_call("light", "turn_on", {"v": 1}, target={"area_id": "hall"}))
+    assert lines == [{"k": "call", "domain": "light", "service": "turn_on", "d": {"v": 1}, "target": {"area_id": "hall"}}]
+
+
 def test_a_line_is_the_same_bytes_whatever_order_its_values_were_made_in():
     assert cycle_standin.text({"b": {2: "x", "a": 0.1 + 0.2}, "a": {"y", "x"}}) == '{"a":["x","y"],"b":{"2":"x","a":0.30000000000000004}}'
     assert cycle_standin.text({"at": object()}) == cycle_standin.text({"at": object()})   # no address of an object

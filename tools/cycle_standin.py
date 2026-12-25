@@ -164,7 +164,7 @@ class _Services(_Outside):
         if return_response:   # a question, and nobody is there to answer it
             self._ask("services.async_call", domain, service)
             return None
-        self._out({"k": "call", "domain": domain, "service": service, "d": data})
+        self._out({"k": "call", "domain": domain, "service": service, "d": data, "target": target})
 
 
 class _Components:

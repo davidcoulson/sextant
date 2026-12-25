@@ -242,6 +242,13 @@ def test_a_change_to_what_a_repair_says_fails_the_gate(versions, recorded, other
     assert sorted(line for line in done.stdout.splitlines() if " x " in line) == ["  1 x + issue", "  1 x - issue"]
 
 
+def test_a_changed_target_of_a_call_fails_the_gate(versions, recorded):  # noqa: F811
+    base, head = (_each_cycle(f"await hass.services.async_call('light', 'turn_on', {{}}, target={{'entity_id': 'light.{room}'}})") for room in ("hall", "den"))
+    done = versions(base, head)(recorded[0])
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert sorted(line for line in done.stdout.splitlines() if " x " in line) == ["  60 x + call light", "  60 x - call light"]
+
+
 @pytest.mark.parametrize("base, args, why", [
     ("\n__import__('os').kill(__import__('os').getpid(), 9)\n", (), "the base run was killed by signal 9"),
     ("\nraise SystemExit(7)\n", (), "the base run failed (exit 7)"),
