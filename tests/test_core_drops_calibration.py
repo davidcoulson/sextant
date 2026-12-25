@@ -209,6 +209,18 @@ def test_the_quick_check_of_a_window_still_refuses_what_the_slow_one_did(tmp_pat
     assert got == {"r0|r1": [8.0, 9.5]} and [type(v) for v in got["r0|r1"]] == [float, float]
 
 
+def test_a_remover_answers_nothing_so_home_assistant_takes_it_as_an_unload_callback(tmp_path):
+    """entry.async_on_unload(remover): Home Assistant raises TypeError on a callback that answers something true."""
+    hass = _hass(tmp_path)[0]
+    hass.services.async_remove = lambda domain, name: None
+    hass.data["sextant"]["api"] = a = api.SextantApi(hass)
+    removers = [a.register_command("sextant/calibration/status", lambda hass, msg: {}),
+                a.register_service("start_calibration", lambda call: None),
+                a.range_window_source(dict), a.after_cycle(lambda: None)]
+    assert [remove() for remove in removers] == [None] * 4
+    assert [remove() for remove in removers] == [None] * 4, "and a second time"
+
+
 def test_each_service_an_add_on_may_answer_has_its_fields():
     assert set(api._SERVICE_SCHEMAS) == ADDON_SERVICES
 

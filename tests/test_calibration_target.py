@@ -210,5 +210,8 @@ def test_an_apply_bermuda_did_not_take_is_refused_and_not_announced(monkeypatch,
     run(st.save_layout(hass, _layout()))
     _FakeBermuda().install(monkeypatch)
     monkeypatch.setattr(bermuda_source, "async_set_rssi_offsets", lambda hass, updates: None)
-    with pytest.raises(ValueError, match="did not take"):
+    with pytest.raises(ValueError, match="no offset reached Bermuda") as refused:
         _apply(hass, _result({"kitchen_rrn00_aaaa01": 0.5}))
+    # What it says is so: the layout was saved before the write, as it must be, and that is not undone.
+    assert "layout is saved" in str(refused.value) and "Nothing was written" not in str(refused.value)
+    assert st.get_layout(hass)["bermuda_offset_base"] == {"aa:aa:aa:aa:aa:01": 0.0}

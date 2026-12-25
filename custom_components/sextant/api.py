@@ -107,7 +107,12 @@ class SextantApi:
 
         ``handler(hass, msg)`` answers the result. A later registration of the name replaces this one, and like
         after_cycle's it stays across a reload of Sextant."""
-        return self._register("commands", ADDON_COMMANDS, name, handler)
+        forget = self._register("commands", ADDON_COMMANDS, name, handler)
+
+        def remove() -> None:   # nothing answered: Home Assistant refuses an unload callback that answers something true
+            forget()
+
+        return remove
 
     def register_service(self, name: str, handler: Callable[[ServiceCall], Awaitable[None]]) -> Callable[[], None]:
         """Make the service ``sextant.<name>`` (const.ADDON_SERVICES) and answer it, until the returned remover is

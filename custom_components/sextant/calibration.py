@@ -475,8 +475,9 @@ def _commit_bermuda_offsets(hass, updates: dict) -> None:
     over (the names go back to the caller of _write_floor_corrections), or the next solve adds the same again."""
     if updates and bermuda_source.async_set_rssi_offsets(hass, updates) is None:
         # The API went between the plan and here. What Bermuda had is in the layout, and is what it still has.
-        raise ValueError("Bermuda did not take the offsets: its rssi_offsets API is gone. Nothing was written into "
-                         "Bermuda; apply again when it is back.")
+        raise ValueError("Bermuda did not take the offsets: its rssi_offsets API is gone. The layout is saved, with this "
+                         "floor's factors taken out and what Bermuda had before kept, but no offset reached Bermuda. "
+                         "Apply again when the API is back.")
 
 
 async def _write_floor_corrections(hass, coords, floor, result, *, auto: bool) -> tuple[int, list[str]]:
