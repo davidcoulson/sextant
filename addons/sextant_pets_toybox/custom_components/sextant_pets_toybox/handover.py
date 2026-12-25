@@ -2,11 +2,14 @@
 
 Their registry entries are moved, never made again: the entity id, its history and the user's own changes hang on them.
 """
+import logging
+
 from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN, PARENT
 
+_LOGGER = logging.getLogger(__name__)
 # Sextant keeps each under this id with "sensor." in front, whatever the user renamed it to.
 _UNIQUE_IDS = ("sextant_cat_activity", "sextant_holiday")
 
@@ -19,9 +22,16 @@ def _registered(hass, platform: str) -> list[str]:
 
 
 @callback
-def _move(hass, old: str, new: str, entry_id: str) -> None:
+def _move(hass, old: str, new: str, entry_id: str) -> Exception | None:
+    """Move each that can be moved; the first error, if any."""
+    error = None
     for entity_id in _registered(hass, old):
-        er.async_get(hass).async_update_entity_platform(entity_id, new, new_config_entry_id=entry_id)
+        try:
+            er.async_get(hass).async_update_entity_platform(entity_id, new, new_config_entry_id=entry_id)
+        except Exception as err:  # noqa: BLE001 - one that stays must not keep the other
+            _LOGGER.warning("Could not move %s from %s to %s: %s", entity_id, old, new, err)
+            error = error or err
+    return error
 
 
 async def take_over(hass, entry) -> None:
@@ -31,7 +41,8 @@ async def take_over(hass, entry) -> None:
     if _registered(hass, PARENT):
         # First: the registry refuses to move an entity that is loaded.
         await core(hass).release_entities([f"sensor.{uid}" for uid in _UNIQUE_IDS])
-        _move(hass, PARENT, DOMAIN, entry.entry_id)
+        if error := _move(hass, PARENT, DOMAIN, entry.entry_id):
+            raise error
 
 
 @callback

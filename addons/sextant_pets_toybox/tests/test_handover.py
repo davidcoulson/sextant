@@ -66,9 +66,11 @@ def test_added_while_the_core_runs_the_sensors_change_owner_and_keep_their_ids(t
     house = _with_sensors(tmp_path)
     before = dict(house.registry.entities)
 
+    forwarded = house.hass.config_entries.async_forward_entry_setups
+
     async def forward(entry, platforms):
         assert _owners(house) == _all_on(DOMAIN, "toy")   # or Home Assistant would name the new ones "_2"
-        house.platforms.extend(platforms)
+        await forwarded(entry, platforms)
 
     house.hass.config_entries.async_forward_entry_setups = forward
     assert _set_up(house) is True
@@ -140,6 +142,24 @@ def test_removed_again_the_registry_entries_go_back_and_the_core_is_not_called(t
         assert _owners(house) == _all_on("sextant", "core")
         assert house.moved == IDS
     assert house.reloads == []
+
+
+def test_one_sensor_that_cannot_go_back_does_not_keep_the_other(tmp_path, caplog):
+    house = _with_sensors(tmp_path, platform=DOMAIN)
+    house.registry.states[CAT_ACTIVITY_ENTITY_ID] = {}   # still loaded, so the registry refuses it
+    asyncio.run(toybox.async_remove_entry(house.hass, house.entry))
+    assert house.moved == IDS
+    assert [platform for platform, *_ in _owners(house).values()] == [DOMAIN, "sextant"]
+    assert [r.levelname for r in caplog.records] == ["WARNING"] and CAT_ACTIVITY_ENTITY_ID in caplog.text
+
+
+def test_a_take_over_moves_what_it_can_and_then_waits(tmp_path):
+    house = _with_sensors(tmp_path)
+    house.registry.states[CAT_ACTIVITY_ENTITY_ID] = {}
+    house.hass.data["sextant_sensors"].pop(CAT_ACTIVITY_ENTITY_ID)
+    with pytest.raises(ConfigEntryNotReady, match="migrated"):
+        _set_up(house)
+    assert [platform for platform, *_ in _owners(house).values()] == ["sextant", DOMAIN] and house.platforms == []
 
 
 def test_an_unload_or_a_reload_gives_nothing_back(tmp_path):
