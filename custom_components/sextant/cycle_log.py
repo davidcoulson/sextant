@@ -37,6 +37,9 @@ _MAX_QUEUED = 256 * _MB   # characters waiting for the disk, before the recordin
 # 96 samples each, have about 1,800); measure an entry if readers with much larger ones appear
 _READY_ENTRY = 2000
 _SAME = '{"same":true}'
+# From this many characters on, the text of an answer is remembered, so that the same text again is queued as a pointer to
+# it. A smaller one costs less to queue again than to remember.
+_LARGE = 64 * 1024
 # A dictionary that looks like one of the format's own marks is written as pairs, or it would be read back as the mark.
 _MARKS = {"__t", "__s", "__d", "same"}
 
@@ -281,9 +284,19 @@ _IDS_IN = {
 }
 
 
+class _Again:
+    """A large answer whose text is the one last queued for the same question. It holds that text, not a copy, and
+    flush writes it as it would the copy: whether a line says "same" is decided there, as for any answer."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str):
+        self.text = text
+
+
 def _chars(line) -> int:
-    return sum(len(part) if isinstance(part, str) else len(part.mapping) * _READY_ENTRY
-               for part in line if isinstance(part, (str, Ready)))
+    return sum(len(part) if isinstance(part, str) else len(_SAME) if isinstance(part, _Again) else len(part.mapping) * _READY_ENTRY
+               for part in line if isinstance(part, (str, Ready, _Again)))
 
 
 class Answered:
@@ -365,6 +378,7 @@ class Recording:
         self._chars_written = 0
         self._held = Answered()   # the reads already queued, as (name, arguments)
         self._ready: dict[tuple, tuple] = {}   # name and arguments -> the source of the last Ready answer queued, and _scrubber.learned then
+        self._large: dict[tuple, str] = {}   # name and arguments -> the text of the last large answer queued
         self._newest = 0   # the number of the latest tick or push: they count up
         # Name and arguments -> the last answer, all as written, and the newest tick at the time: flush's own.
         self._last: dict[tuple, tuple] = {}
@@ -418,6 +432,12 @@ class Recording:
         except Exception as err:  # noqa: BLE001 - its text may quote the answer
             why = str(err) if isinstance(err, NotPlain) else type(err).__name__
             raise TypeError(f"The answer of {name} cannot be recorded: {why}") from None
+        if isinstance(text := line[2], str) and len(text) >= _LARGE:
+            # A store read again from tick after tick: one copy in the queue, however often it is asked for.
+            if self._large.get(key) == text:
+                line = (*line[:2], _Again(self._large[key]))
+            else:
+                self._large[key] = text
         self._put(i, late, self._newest, *line)
 
     def skip(self, i, name, args) -> bool:
@@ -445,11 +465,16 @@ class Recording:
         # As text what is not plain: only the report reads these, and an attribute must not stop a recording.
         self._put(_dumps({"k": "pub", **{k: encode(v, as_text=True) for k, v in line.items()}}))
 
+    @property
+    def waiting(self) -> int:
+        """The characters queued and not yet written: what "overload" is measured by."""
+        return self._chars_queued - self._chars_written
+
     def _put(self, *line) -> None:
         self._queue.append((self._t, *line))
         self.queued += 1
         self._chars_queued += _chars(line)
-        if self._chars_queued - self._chars_written > _MAX_QUEUED:
+        if self.waiting > _MAX_QUEUED:
             self._end("overload")
 
     def _written(self, last: dict, i, late, newest, n, a, v) -> str | None:
@@ -501,6 +526,8 @@ class Recording:
     def _write(self, taken: list) -> None:
         batch = []
         for _t, *line in taken:   # a Bermuda that tells no ids, or a device gone before it was asked, still names itself
+            if isinstance(line[-1], _Again):
+                line[-1] = line[-1].text
             if isinstance(line[-1], Ready):
                 line[-1] = _entries(json.loads(line[-3]), line[-1])
             for text in (*line[:-1], *line[-1]) if isinstance(line[-1], list) else line:

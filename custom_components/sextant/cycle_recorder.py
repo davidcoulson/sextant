@@ -40,6 +40,11 @@ LOCK = "sextant_cycle_lock"       # hass.data: held by a start, a stop and an op
 STARTING = "sextant_cycle_starting"   # hass.data: from an accepted start until its reload is over
 FULL_MB = 8192
 FLUSH_SECS = 30   # with no cycle ending, a write is due this often
+# A write is also due each time the queue passes another quarter of the length that ends the recording as "overload",
+# without waiting for a cycle's end: a cycle held up by what it reads is what lets the queue grow. A quarter is far more
+# than a cycle queues (the largest answer known, a pin store of 37 million characters, is a seventh of the limit), and
+# leaves three quarters for what is queued while the write runs.
+WRITE_AT = 4
 LAST_SECS = 10    # how long a stop, an unload and Home Assistant's own stop wait for the last lines
 TEACHES = "bermuda.async_get_tracked_devices"
 # What the engine fires. Not hot_reload: that is reload_code's, and other integrations fire it too.
@@ -105,6 +110,7 @@ class Recorder:
         self._cycles: set = set()    # the numbers of the cycles that have not ended
         self._safe = 0               # what `queued` stood at when Bermuda last answered: no line after that is written
         self._sent = 0               # up to where the last job writes
+        self._quarters = 0           # how many WRITE_ATths of the limit were queued at the last read
         self.folder = ""
         self.recording: cycle_log.Recording | None = None
 
@@ -187,6 +193,10 @@ class Recorder:
         if name == TEACHES and value is not None:   # None: Bermuda is not ready, or too old to say
             self._learn_layout()
             self._safe = self.recording.queued
+        quarters = self.recording.waiting * WRITE_AT // max(cycle_log._MAX_QUEUED, 1)
+        if quarters > self._quarters and not self.recording.closed:
+            self._flush()
+        self._quarters = quarters
 
     @_guarded
     def done(self, i) -> None:

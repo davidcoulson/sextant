@@ -910,6 +910,51 @@ def test_a_recording_that_closes_during_the_cycle_sends_no_job_at_its_end(tmp_pa
     asyncio.run(scenario())
 
 
+def _read_another(hass, k):
+    """A read no earlier one of the tick answers, of some 400 characters."""
+    hass.found = [_state(f"sensor.n{k}", note="x" * 300)]
+    world.states(hass, "sensor", f"n{k}")
+
+
+def test_a_queue_that_grows_while_no_cycle_ends_is_written_before_it_is_too_long(tmp_path, bermuda, monkeypatch):
+    async def scenario():
+        hass = await _open(tmp_path)
+        recording = hass.data[cycle_recorder.DATA].recording
+        monkeypatch.setattr(cycle_log, "_MAX_QUEUED", 4000)
+        hass.held = []
+        jobs = []
+
+        def work(hass):
+            for k in range(40):   # 16,000 characters, and the cycle does not end
+                _read_another(hass, k)
+                if hass.held:
+                    assert 4000 / cycle_recorder.WRITE_AT <= recording.waiting < 4000
+                    jobs.append(_run_held(hass))
+
+        _cycle(work)(hass)
+        assert recording.closed is None, "it ended as overload"
+        assert len(jobs) >= 3 and set(jobs) == {1}
+        _run_held(hass)
+        assert sum(line["k"] == "read" for line in _lines(tmp_path)) == 40
+
+    asyncio.run(scenario())
+
+
+def test_a_long_queue_asks_a_silent_bermuda_once_a_quarter_not_at_every_read(tmp_path, monkeypatch, notes):
+    async def scenario():
+        asked = []
+        api = _install_bermuda_api(monkeypatch, {"version": 1, "devices": {}})
+        api.SNAPSHOT_FEATURES = ("tracked_devices",)
+        api.async_get_tracked_devices = lambda hass: asked.append(1)   # answers None: nothing may be written
+        hass = await _open(tmp_path)
+        monkeypatch.setattr(cycle_log, "_MAX_QUEUED", 4000)
+        _cycle(lambda hass: [_read_another(hass, k) for k in range(40)])(hass)
+        assert hass.data[cycle_recorder.DATA].recording.closed == "overload"
+        assert len(asked) == cycle_recorder.WRITE_AT - 1
+
+    asyncio.run(scenario())
+
+
 def test_a_job_due_while_one_is_running_is_skipped_and_the_next_takes_its_lines(tmp_path, bermuda):
     async def scenario():
         hass = await _open(tmp_path)

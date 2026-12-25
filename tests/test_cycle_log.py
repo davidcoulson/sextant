@@ -1350,6 +1350,64 @@ def test_a_big_answer_asked_for_again_outside_every_tick_is_queued_once(tmp_path
     assert rec.queued == 6
 
 
+# --- the same large answer in tick after tick --------------------------------------------- #
+
+
+def _pin_store(first=0):
+    """A store's answer, some 120,000 characters of it, and a new object each time it is loaded."""
+    return {"marks": [{"id": n, "samples": [0.25] * 100} for n in range(first, first + 240)], "next_id": 7}
+
+
+def _bodies(rec) -> int:
+    """How many whole answers of that size wait in the queue."""
+    return sum(isinstance(line[-1], str) and len(line[-1]) > 100_000 for line in rec._queue)
+
+
+def test_a_large_answer_read_again_from_tick_after_tick_is_queued_once(tmp_path, monkeypatch):
+    size = len(json.dumps(_pin_store(), separators=(",", ":")))
+    monkeypatch.setattr(cycle_log, "_MAX_QUEUED", int(size * 7.3))   # as the real limit stands to the real pin store
+    rec = recording(tmp_path)
+    for i in range(1, 9):
+        rec.tick(i, "radar", _START + i, float(i))
+        rec.read(i, "store.truth", (), _pin_store())
+    assert rec.closed is None, "eight copies were over the limit"
+    assert _bodies(rec) == 1 and rec.waiting < 2 * size
+    rec.flush()
+    assert rec.waiting == 0
+    reads = [line["v"] for line in lines(tmp_path) if line["k"] == "read"]
+    assert reads[0] == _pin_store() and len(reads) == (1 if cycle_log.zstd else 8) and all(v == {"same": True} for v in reads[1:])
+    r = reader(tmp_path)
+    assert [r.answer(line["i"], "store.truth", (), None) for line in r.ticks()] == [_pin_store()] * 8
+
+
+def test_a_large_answer_that_changes_is_queued_whole_each_time_it_does(tmp_path):
+    rec = recording(tmp_path)
+    loads = [_pin_store(), _pin_store(), _pin_store(1), _pin_store(1), _pin_store(), _pin_store()]
+    for i, store in enumerate(loads, 1):
+        rec.tick(i, "radar", _START + i, float(i))
+        rec.read(i, "store.truth", (), store)
+        rec.read(i, "store.other", (), store)   # another question's answer is its own
+    assert _bodies(rec) == 6
+    rec.flush()
+    r = reader(tmp_path)
+    assert [r.answer(line["i"], "store.truth", (), None) for line in r.ticks()] == loads
+
+
+def test_a_large_answer_read_again_after_an_id_was_learned_is_written_under_the_new_name(tmp_path):
+    scrubber = cycle_log.Scrubber([])
+    rec = cycle_log.Recording(str(tmp_path / "rec"), {"started": _START}, scrubber, until=_START + 9, max_mb=1)
+    store = lambda: {**_pin_store(), "of": f"tag {_DEVICE_ID}"}
+    rec.tick(1, "radar", _START, 0.0)
+    rec.read(1, "store.truth", (), store())
+    rec.flush()
+    scrubber.add([_DEVICE_ID])
+    rec.tick(2, "radar", _START + 1, 1.0)
+    rec.read(2, "store.truth", (), store())
+    assert _bodies(rec) == 0
+    rec.flush()
+    assert [line["v"]["of"] for line in lines(tmp_path) if line["k"] == "read"] == [f"tag {_DEVICE_ID}", "tag " + scrubber.stand_in(_DEVICE_ID)]
+
+
 @pytest.mark.parametrize("name", ["async_get_readings", "async_get_readings_by_address"])
 def test_the_readings_asked_for_in_a_loop_do_not_fill_the_queue(tmp_path, monkeypatch, name):
     fake_bermuda._install_featureful_api(monkeypatch, fake_bermuda._snapshot())
