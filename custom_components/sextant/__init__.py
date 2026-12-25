@@ -1483,6 +1483,9 @@ TUNING_SPEC = {
     # the scrubber, timeline, Activity and the stability KPI - is always for
     # administrators; a stored value is ignored.)
 }
+# Settings that no longer exist. async_apply_tuning skips one that is sent and drops one that is stored,
+# never an error: an automation may still send it, and the Tuning page sends every stored key back.
+REMOVED_TUNING = frozenset()
 
 # Reference fingerprints: receiver-to-receiver ranges, refreshed on a slow
 # cadence at the top of the loop (the receivers do not move).
@@ -10652,13 +10655,16 @@ async def async_apply_tuning(hass, settings, reset=False, keep_maps=False):
     Validation is strict here where a human is typing, and lenient in
     _tuning where the store is read: an unknown key or an out-of-range
     value is refused with the allowed range, rather than silently ignored
-    later. ``reset`` drops every override first; ``keep_maps`` spares the
+    later. A key in REMOVED_TUNING is skipped, sent or stored. ``reset`` drops every override first; ``keep_maps`` spares the
     map-valued ones, which the panel cannot edit and so cannot send back.
     Shared by the
     sextant.set_tuning service and the panel's websocket command.
     """
     updates = {}
     for key, value in (settings or {}).items():
+        if key in REMOVED_TUNING:   # an automation or the panel sending a stored one back: not an error
+            _LOGGER.info("sextant.set_tuning: %s is no longer a setting; skipped", key)
+            continue
         if key not in TUNING_SPEC:
             raise HomeAssistantError(f"unknown tuning key {key!r}; known: {', '.join(sorted(TUNING_SPEC))}", translation_domain=DOMAIN, translation_key="unknown_tuning_key", translation_placeholders={"key": repr(key), "known": ", ".join(sorted(TUNING_SPEC))})
         coerced = _coerce_tuning(key, value, None)
@@ -10677,7 +10683,8 @@ async def async_apply_tuning(hass, settings, reset=False, keep_maps=False):
         if not isinstance(data, dict):
             raise HomeAssistantError("No Sextant layout saved yet; place proxies first.", translation_domain=DOMAIN, translation_key="no_layout_place")
         stored = data.get("tuning")
-        tuning = dict(stored) if isinstance(stored, dict) else {}  # a hand-edited non-map is dropped
+        # a hand-edited non-map is dropped, and so is a setting that no longer exists
+        tuning = {k: v for k, v in stored.items() if k not in REMOVED_TUNING} if isinstance(stored, dict) else {}
         if reset:
             tuning = {k: v for k, v in tuning.items() if keep_maps and k in TUNING_SPEC and TUNING_SPEC[k][1] is dict}
         tuning.update(updates)
