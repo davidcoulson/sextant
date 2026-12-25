@@ -136,6 +136,12 @@ def test_the_asks_are_counted_and_the_borrowed_stand_beside_the_misses(tmp_path)
     assert "person.robin" in named[named.index("BORROWED"):named.index("Errors of the engine")]
 
 
+def test_what_the_recording_is_too_old_for_comes_first(tmp_path):
+    pair = _pair(tmp_path, {}, [{"k": "unknown", "i": None, "n": "registry.has", "asks": 1200}, END])
+    assert _json(*pair)["unknown"] == {"registry.has": 1200}
+    assert _report(*pair).stdout.startswith("NOT COMPARED: the recording is older than registry.has (1,200 asks). What depends on it is not proven.\n")
+
+
 def test_versions_reads_and_untapped(pair):
     out = _json(*pair)
     assert out["reads"] == {"state": 5}

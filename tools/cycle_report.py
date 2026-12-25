@@ -9,6 +9,7 @@ both sides have. A run that stopped early is compared as far as it went.
 The run writes one `miss` line for each question the recording could not answer in a tick, and one `borrowed` line for each
 it answered with what another tick read later, with how often it was asked there. The output of an older runner does not
 say how often: then the lines are counted, and the number is "at least".
+What the run asked through a reader newer than the recording comes before all else: nothing here says a word about it.
 A run that was killed is reported as far as its output goes, marked INCOMPLETE.
 
 --kept is the folder `cycle_run.py --keep` left the engine's own files in: its election log, if the recorded house has
@@ -314,11 +315,13 @@ def report(recording: str, run: str, kept: str | None = None, ids: bool = False)
     if not os.path.isfile(run):
         raise Refused("the second argument is not a file")
     reader = _own_cycle_log().Reader(recording)
-    last, errors, asked, counted = 0, Counter(), set(), {}
+    last, errors, unknown, asked, counted = 0, Counter(), {}, set(), {}
     for line in _run_lines(run):
         last = max(last, line["i"] or 0)
         if line["k"] == "error":
             errors[line["where"]] += 1
+        elif line["k"] == "unknown":
+            unknown[line["n"]] = line["asks"]
         elif line["k"] == "untapped":
             asked.add(line["what"])
             if "n" in line:   # written when the run is over
@@ -335,7 +338,7 @@ def report(recording: str, run: str, kept: str | None = None, ids: bool = False)
     found = _compare(reader, run, last, complete)
     here = {"python": platform.python_version(), **{name: importlib.metadata.version(name) for name in ("numpy", "shapely")}}
     agreement = _agreement(found, ids)   # first: it takes what names entities out of `found`
-    return {"complete": complete, "last_tick": last, **found, **agreement, "errors": dict(errors.most_common()),
+    return {"complete": complete, "last_tick": last, "unknown": unknown, **found, **agreement, "errors": dict(errors.most_common()),
             "untapped": dict(sorted(untapped.items(), key=lambda item: -(item[1]["asks"] or 0))),
             "rules": _rules(kept) if kept else None,
             "sextant": reader.header.get("sextant"),
@@ -362,6 +365,9 @@ def _asks(readers) -> str:
 
 def _text(out: dict, ids: bool):
     """The report, line by line. The misses come first: with many of them the rest means little."""
+    if out["unknown"]:
+        newer = ", ".join(f"{name} ({asks:,} asks)" for name, asks in out["unknown"].items())
+        yield f"NOT COMPARED: the recording is older than {newer}. What depends on it is not proven."
     none = "none" if out["complete"] else "none, as far as the output goes"
     if out["complete"] is False:
         yield f"INCOMPLETE: the run did not finish. Its output ends at tick {out['last_tick']:,} of {out['recorded_ticks']:,}, and all below is only of what is there."

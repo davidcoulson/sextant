@@ -16,7 +16,7 @@ import pytest
 
 from sextant import cycle_log
 from test_cycle_log import unpacked
-from test_cycle_run import ROOT, _engine_copy, _python, _rewritten, recorded  # noqa: F401 - the last is a fixture
+from test_cycle_run import ROOT, _engine_copy, _python, _rewritten, older, recorded  # noqa: F401 - the last is a fixture
 import cycle_gate  # isort: skip - tools/ is on the path from test_cycle_run on
 
 # After each cycle, one more thing.
@@ -120,6 +120,20 @@ def test_a_new_unanswered_read_is_exit_2_unless_it_is_excused(versions, recorded
     done = gate(recorded[0], "--allow", key)
     assert done.returncode == 0, done.stdout + done.stderr
     assert f"Excused by '{key}': 0 on the base, " in done.stdout and ", 0 on this checkout" not in done.stdout
+
+
+def test_what_an_older_recording_cannot_prove_is_said_with_the_verdict(versions, recorded, tmp_path):  # noqa: F811
+    recording = older(recorded[0], tmp_path / "rec")
+    said = "NOT COMPARED: this recording is older than registry.battery; what depends on it is not proven.\n"
+    gate = versions()
+    for against in (("--base", "HEAD"), ("--self",)):
+        done = gate(recording, against=against)
+        assert done.returncode == 0, done.stdout + done.stderr
+        lines = done.stdout.splitlines(keepends=True)
+        assert said in lines[-5:-1] and [line.split()[7] for line in lines[-5:-1]] == [
+            "registry.battery;", "registry.device_count;", "registry.device_name;", "registry.has;"]
+    both = gate(recording, recorded[0], "--ticks", "12").stdout
+    assert f"{recorded[0].name}: NOT COMPARED" not in both and f"\nrec: {said}" in both, "of several, which one"
 
 
 @pytest.mark.parametrize("base, head", [(1, 3), (3, 1)])
@@ -412,7 +426,7 @@ def test_the_same_lines_in_another_order_or_number_differ(tmp_path):
 
 def test_the_help_says_what_the_key_of_every_kind_is():
     said = _python(ROOT / "tools" / "cycle_gate.py", "--help").stdout
-    assert not [kind for kind in cycle_gate.SUBJECT if kind != "error" and f" {kind} <" not in said]
+    assert not [kind for kind in cycle_gate.SUBJECT if kind not in ("error", "unknown") and f" {kind} <" not in said]
 
 
 def test_the_key_of_every_kind_and_what_the_screen_gets_of_it():
@@ -429,6 +443,7 @@ def test_the_key_of_every_kind_and_what_the_screen_gets_of_it():
         "borrowed state person.robin": ({"k": "borrowed", "n": "state", "a": ["person.robin"], "asks": 2}, "borrowed state"),
         "miss history ('robin', [1])": ({"k": "miss", "n": "history", "a": "('robin', [1])"}, "miss history"),
         "untapped states.get person.robin": ({"k": "untapped", "what": "states.get person.robin"}, "untapped states.get"),
+        "unknown registry.has": ({"k": "unknown", "n": "registry.has", "asks": 3}, "unknown registry.has"),
         "absent robot": ({"k": "error", "where": "robot", "what": "this code has no push of that name"}, "absent robot"),
         "error cycle": ({"k": "error", "where": "cycle", "what": "robin"}, "error cycle"),
     }
@@ -442,7 +457,7 @@ def test_a_pattern_is_the_whole_key_with_only_a_star_special(tmp_path):
     excused = lambda *allow: _compare(tmp_path, base, [], *allow).excused  # noqa: E731
     assert excused("state sensor.a", "state sensor.a*", "state sensorxa", 'miss history ["a"]') == {
         "state sensor.a": [1, 0], "state sensor.a*": [2, 0], "state sensorxa": [0, 0], 'miss history ["a"]': [1, 0]}
-    for wrong in ("*", "stat* sensor.a", "error cycle", "state", "state "):
+    for wrong in ("*", "stat* sensor.a", "error cycle", "unknown registry.has", "state", "state "):
         with pytest.raises(argparse.ArgumentTypeError):
             cycle_gate._pattern(wrong)
 
@@ -457,6 +472,15 @@ def test_what_is_asked_around_the_recording_is_new_only_if_the_base_never_asked_
     found = _compare(tmp_path, asked("x", 1, 3), asked("y", 2, 3))
     assert found.code() == 2 and [(sign, line["i"]) for sign, line, _text in found.new.first] == [("+", 2)], "once, with the tick that asked"
     assert len(found.gone) == 1 and _compare(tmp_path, asked("x", 1, 3), []).code() == 0
+
+
+def test_a_reader_the_recording_never_knew_is_no_failure_and_no_question(tmp_path):
+    unknown = [{"i": None, "k": "unknown", "n": "registry.has", "asks": 3}]
+    for base, head in (([], unknown), (unknown, []), (unknown, [{**unknown[0], "asks": 9}])):
+        found = _compare(tmp_path, base, head)
+        assert found.code() == 0 and not found.new and not found.gone
+        assert found.beside() == ["NOT COMPARED: this recording is older than registry.has; what depends on it is not proven."]
+    assert _compare(tmp_path, [], []).beside() == []
 
 
 @pytest.mark.parametrize("kind", ["miss", "borrowed"])

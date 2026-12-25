@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -600,11 +601,21 @@ def test_the_header(tmp_path):
         await _open(tmp_path)
         header = json.loads((_folders(tmp_path)[0] / "header.json").read_text())
         assert set(header) == {"format", "contract", "sextant", "python", "numpy", "shapely", "homeassistant",
-                               "tz", "lat", "lon", "started", "until", "max_mb"}
+                               "tz", "lat", "lon", "started", "until", "max_mb", "readers"}
+        assert header["readers"] == sorted(world.READERS)
         assert header["format"] == (2 if cycle_log.zstd else 1) and header["contract"] == world.CONTRACT and header["sextant"] == "1.2.3"
         assert (header["tz"], header["lat"], header["lon"], header["max_mb"]) == ("UTC", 1.0, 2.0, 100)
 
     asyncio.run(scenario())
+
+
+def test_the_header_names_the_readers_of_modules_the_start_has_not_imported_yet():
+    # In a process of its own: here every module is imported by now.
+    asked = "import conftest; from sextant import cycle_recorder; print(*cycle_recorder._readers())"
+    done = subprocess.run([sys.executable, "-c", asked], cwd=Path(__file__).parent, capture_output=True, text=True, timeout=60)
+    engine = Path(__file__).parents[1] / "custom_components" / "sextant"
+    held = {name for path in engine.glob("*.py") for name in re.findall(r'^@(?:world\.)?reads\("([^"]+)"', path.read_text(), re.MULTILINE)}
+    assert len(held) >= 48 and done.stdout.split() == sorted(held), done.stderr
 
 
 def test_a_layout_line_for_each_version(tmp_path, bermuda):

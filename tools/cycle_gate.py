@@ -7,10 +7,12 @@ this checkout (cycle_run.py, once each, at the same time) and compare the two ou
 This checkout is played as it stands on the disk, uncommitted changes too, and both sides by this checkout's runner.
 --self plays it twice instead, and fails on any difference: a run that is not repeatable can prove nothing.
 
-What is published are the lines of every kind but `miss`, `borrowed` and `untapped`, which are the questions a run asked
+What is published are the lines of every kind but `unknown` and `miss`, `borrowed` and `untapped`, the questions a run asked
 and got no answer to, or only one that another tick read later (`borrowed`). Published lines have to be the same, in the
 same order, tick by tick. Of the questions, one more on this side fails; one fewer is said, and fails nothing by itself.
 How often the same one is asked is no difference, nor when an `untapped` one is first asked, but with --self.
+An `unknown` line names a reader that is newer than the recording: both sides went on with its default, so what depends
+on it was NOT COMPARED. That fails nothing, and is said with the verdict every time.
 
 --allow leaves the lines whose key matches out of the comparison, on both sides, and says how many there were on each.
 A line's key is its kind, a space, and what it is about:
@@ -21,7 +23,7 @@ A line's key is its kind, a space, and what it is about:
     borrowed <reader> <its arguments, as of a miss>
     untapped <what was asked> <its arguments that are text>
     absent <tick or push>    (one of the recording that this side's code does not have)
-A pattern is a whole key, where * stands for any text; its kind is written out. No pattern excuses an engine error.
+A pattern is a whole key, where * stands for any text; its kind is written out. No pattern excuses an engine error or an `unknown`.
     --allow "state sensor.robin_old"    --allow "miss entries.addon sextant_new"
 A pattern that excused nothing in any of the recordings fails: take it out of the command.
 
@@ -55,9 +57,10 @@ from cycle_run import HERE, Refused
 
 SIDES = ("base", "head")   # the head is this checkout
 QUESTIONS = ("miss", "borrowed", "untapped")
+UNEXCUSED = ("error", "unknown")   # no pattern is of these
 # Kind -> where a line of it says what it is about. A `call`, a `miss` and a `borrowed` say it in two fields (_key).
 SUBJECT = {"state": "e", "entity": "e", "event": "ev", "issue": "id", "signal": "n", "save": "key",
-           "untapped": "what", "error": "where", "absent": "where", "call": None, "miss": None, "borrowed": None}
+           "untapped": "what", "unknown": "n", "error": "where", "absent": "where", "call": None, "miss": None, "borrowed": None}
 SHOWN = 20
 # The runner's words for a tick or push the code does not have (cycle_run._play). It writes them as an `error` line.
 ABSENT = ("this code has no tick of that name", "this code has no push of that name")
@@ -99,9 +102,9 @@ def _nameless(line: dict) -> str:
 
 def _pattern(text: str):
     kind, _, about = text.partition(" ")
-    if kind not in SUBJECT or kind == "error" or not about:
+    if kind not in SUBJECT or kind in UNEXCUSED or not about:
         raise argparse.ArgumentTypeError(
-            f"{text!r} is not a kind ({', '.join(k for k in SUBJECT if k != 'error')}), a space, and what the line is about")
+            f"{text!r} is not a kind ({', '.join(k for k in SUBJECT if k not in UNEXCUSED)}), a space, and what the line is about")
     return text, re.compile(".*".join(map(re.escape, text.split("*"))), re.DOTALL)
 
 
@@ -110,7 +113,7 @@ def _pattern(text: str):
 
 def _tick(line: dict) -> float:
     """Its tick. Outside them are what the engine says as it is loaded, and the counts at the end."""
-    return line["i"] if line["i"] is not None else math.inf if line["k"] == "untapped" else -1
+    return line["i"] if line["i"] is not None else math.inf if line["k"] in ("untapped", "unknown") else -1
 
 
 def _by_tick(path, side: int):
@@ -147,6 +150,7 @@ class Comparison:
         self.kinds, self.left_out, self.errors = Counter(), Counter(), Counter()
         self.differ, self.new, self.gone = Found(), Found(), Found()
         self.excused = {text: [0, 0] for text, _regex in patterns}
+        self.unknown = set()
         around = {}, {}   # by side, the first line of each `untapped` question: it is written at its first ask alone
         both = heapq.merge(*(_by_tick(path, side) for side, path in enumerate(outputs)), key=lambda part: part[:2])
         for _at, parts in itertools.groupby(both, lambda part: part[0]):
@@ -154,6 +158,10 @@ class Comparison:
             for _tick_, side, lines in parts:
                 for line, text in lines:
                     key, kind = _key(line), _kind(line)
+                    if kind == "unknown":
+                        self.unknown.add(line["n"])
+                        if not strict:
+                            continue
                     if excuses := [name for name, regex in patterns if regex.fullmatch(key)]:
                         self.left_out[kind] += 1
                         for name in excuses:
@@ -187,9 +195,13 @@ class Comparison:
     def code(self) -> int:
         return 1 if self.differ or self.errors else 2 if self.new else 0
 
+    def beside(self) -> list:
+        """What has to be read with the verdict, whatever that is."""
+        return [f"NOT COMPARED: this recording is older than {name}; what depends on it is not proven." for name in sorted(self.unknown)]
+
     def text(self, values: bool):
         yield "Compared, both sides together: " + ", ".join(f"{self.kinds[kind]} {kind}" for kind in SUBJECT if self.kinds[kind])
-        if never := [kind for kind in SUBJECT if not self.kinds[kind] + self.left_out[kind] and kind not in (*QUESTIONS, "error", "absent")]:
+        if never := [kind for kind in SUBJECT if not self.kinds[kind] + self.left_out[kind] and kind not in (*QUESTIONS, *UNEXCUSED, "absent")]:
             yield f"This recording says nothing about: {', '.join(never)}"
         for name, (base, head) in self.excused.items():
             yield f"Excused by {name!r}: {base} on the base, {head} on this checkout"
@@ -275,7 +287,7 @@ def gate(args, work: str) -> int:
     os.makedirs(folder, mode=0o700, exist_ok=True)
     codes = [None if args.self else _base_code(args.base, work), None]
     options = [] if args.ticks is None else ["--ticks", str(args.ticks)]
-    results, excused, left_out = set(), Counter(), 0
+    results, excused, left_out, beside = set(), Counter(), 0, []
     for recording in args.recordings:
         print(f"== {recording}", flush=True)
         found = Comparison(_run_both(recording, codes, options, folder, work), args.allow, strict=args.self)
@@ -285,10 +297,12 @@ def gate(args, work: str) -> int:
         excused.update({name: sum(counts) for name, counts in found.excused.items()})
         left_out += found.left_out.total()
         results.add(found.code())
+        beside += [f"{Path(recording).resolve().name}: {said}" if len(args.recordings) > 1 else said for said in found.beside()]
     unused = [name for name, _regex in args.allow if not excused[name]]
     for name in unused:
         print(f"UNUSED: --allow {name!r} excused nothing")
     code = next((code for code in (1, 2) if code in results), 1 if unused else 0)
+    print("".join(f"{said}\n" for said in beside), end="")
     print(("FAILED" if code == 1 else "Nothing published differs" + (f" apart from {left_out} excused lines" if left_out else "")) + f": exit {code}")
     return code
 

@@ -135,6 +135,30 @@ def test_a_changed_answer_of_each_reader_of_the_registries_is_played_back(record
     assert later["Loft AP"] > points["Loft AP"], "no change in their number: the access points are looked up again after a minute"
 
 
+NEW = ("registry.battery", "registry.device_count", "registry.device_name", "registry.has")
+
+
+def older(recording, to):
+    """The recording as release 2026.12.24.7 would have made it: no list of readers, and nothing of those that came later."""
+    _rewritten(recording, to, lambda line: None if line["k"] == "read" and line["n"] in NEW else line)
+    header = json.loads((to / "header.json").read_text())
+    del header["readers"]
+    (to / "header.json").write_text(json.dumps(header))
+    return to
+
+
+def test_a_reader_newer_than_the_recording_is_named_once_and_is_no_miss(recorded, played, tmp_path):
+    assert not [line for line in played[1] if line["k"] == "unknown"]
+    done, out = run_recording(older(recorded[0], tmp_path / "rec"), tmp_path / "out.jsonl")
+    assert done.returncode == 0, done.stderr
+    assert not [line for line in out if line["k"] in ("miss", "borrowed", "error")]
+    unknown = [at for at, line in enumerate(out) if line["k"] == "unknown"]
+    assert [(out[at]["i"], out[at]["n"]) for at in unknown] == [(None, name) for name in NEW], "after the ticks, by name"
+    assert all(out[at]["asks"] > 0 for at in unknown)
+    assert unknown == list(range(unknown[0], unknown[0] + 4)) and out[unknown[0] - 1]["i"] is not None and out[unknown[-1] + 1]["k"] == "untapped"
+    assert _follows_the_registries(out)[:3] == ({"phone"}, False, False), "the defaults"
+
+
 def test_a_thing_named_after_an_old_beacon_id_replays_under_its_stand_in(tmp_path):
     slug = "".join(f"{n:02x}" for n in range(0xC0, 0xD0)) + "_101_20202"   # made up; Bermuda's id for the tag now is a MAC
     done = _python(ROOT / "tests" / "cycle_house.py", tmp_path, 20, slug)

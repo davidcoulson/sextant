@@ -681,15 +681,31 @@ def _line(text: str) -> dict:
     return line
 
 
+# The readers of release 2026.12.24.7, for the recordings made before their header held the list. Never add to it.
+_READERS_BEFORE = frozenset("""
+    adverts.in_use_now adverts.worn_now bermuda.async_api_available bermuda.async_get_findmy_accessories
+    bermuda.async_get_readings bermuda.async_get_readings_by_address bermuda.async_get_scanner_ages
+    bermuda.async_get_scanner_directory bermuda.async_get_scanner_ranging bermuda.async_get_snapshot_distance_pairs
+    bermuda.async_get_tracked_device_prefixes bermuda.async_get_tracked_devices bermuda.dump bermuda.hold
+    config.has_recorder device_trackers entity_ids entries.addon entries.mobile_app entries.options entries.roborock
+    entries.unifi history.last_charge last_state registry.access_points registry.entities registry.phones
+    registry.radars registry.robot_map registry.wifi service.ecovacs.raw_get_positions
+    service.roborock.get_vacuum_current_position state states store.fp_gains store.fp_refs store.habits store.layout
+    store.runtime store.truth store.wifi_heat tags.beacons_now tags.levels_now zones""".split())
+
+
 class Reader:
     """The source of world.py in a replay: walk `ticks()`, and ask for the answers of the line it last gave.
     It holds a few lines at a time, whatever the length of the recording. `misses` counts the reads it could not
-    answer, `borrowed` those it answered with what another tick read (see answer)."""
+    answer, `borrowed` those it answered with what another tick read (see answer), and `unknown`, by name, the reads
+    through a reader that is newer than the recording: no answer of it can be there, so that is no miss."""
 
     def __init__(self, folder: str):
         self._folder = folder
         with open(os.path.join(folder, "header.json"), encoding="utf-8") as f:
             self.header = decode(json.load(f))
+        self._readers = frozenset(self.header.get("readers", _READERS_BEFORE))
+        self.unknown: Counter = Counter()
         self.misses: Counter = Counter()
         self.borrowed: Counter = Counter()   # the answers taken from a tick that was still at work: see answer()
         # An answer is held as the text of its JSON.
@@ -798,6 +814,9 @@ class Reader:
             counted[name, repr(args)] += 1
 
     def answer(self, i, name, args, default):
+        if name not in self._readers:
+            self.unknown[name] += 1
+            return default
         key = _dumps([name, encode(args)])
         text = self._inside.get(i, {}).get(key)
         if text is None and key not in self._before:

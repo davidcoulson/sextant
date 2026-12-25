@@ -17,7 +17,8 @@ The output is a JSON object a line, `i` the number of its tick and `k` its kind.
 and the like), `event`, `call`, `issue`, `signal` and `save`. What went wrong: `error`. And what it asked and the recording did
 not answer for that tick: `miss` (it went on with a default) and `borrowed` (it got what a tick still at work read later:
 cycle_log.Reader.answer), one line for each question in a tick, with `asks`, how often it was asked there. They stand
-at the end of the tick, sorted, the misses first. `untapped` is what it asked of Home Assistant around the recording: a
+at the end of the tick, sorted, the misses first. `unknown` is a reader newer than the recording, which was answered with its
+default: a line for each at the end of the run, with its `asks`. `untapped` is what it asked of Home Assistant around the recording: a
 line the first time, and one with the count `n` at the end of the run.
 
 The output holds rooms, positions and GPS fixes of real people. It goes only to --out, which only its owner can
@@ -217,6 +218,8 @@ async def _play(reader, source, hass, lines, step, limit) -> dict:
         if done % 500 == 0:
             print(f"{done} ticks, {time.monotonic() - started:.0f} s, {sum(reader.misses.values())} misses", file=sys.stderr, flush=True)
     lines.i = None
+    for name, asks in sorted(reader.unknown.items()):
+        lines({"k": "unknown", "n": name, "asks": asks})
     for what, count in sorted(hass.untapped.items()):
         lines({"k": "untapped", "what": what, "n": count})
     return took

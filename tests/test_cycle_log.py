@@ -13,6 +13,7 @@ import tracemalloc
 import types
 from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -34,6 +35,12 @@ needs_zstd = pytest.mark.skipif(cycle_log.zstd is None, reason="format 2 needs P
 def format_1(monkeypatch):
     """What a Python without zstd writes."""
     monkeypatch.setattr(cycle_log, "zstd", None)
+
+
+@pytest.fixture(autouse=True)
+def made_up_readers(monkeypatch):
+    """The headers here hold no list of readers, and some of the readers are made up."""
+    monkeypatch.setattr(cycle_log, "_READERS_BEFORE", cycle_log._READERS_BEFORE | {"big", "never", "room", "sum"})
 
 
 def recording(tmp_path, *, secrets=(), until=_START + 86400, max_mb=100, on_close=None, header=None):
@@ -1014,19 +1021,19 @@ def fill(rec):
     rec.tick(1, "cycle", _START, 0.0)
     rec.layout(1, {"floor": [1]})
     rec.read(1, "state", ("sensor.x",), {"s": "on"})
-    rec.read(1, "big", (), cycle_log.Ready(big))
+    rec.read(1, "zones", (), cycle_log.Ready(big))
     rec.published({"t": _START, "ev": "sextant_moved", "d": {"to": "Office"}})
     rec.flush()
     rec.push(2, "exit_door", ("lock.front",), _START + 1, 1.0)
     rec.read(2, "state", ("sensor.x",), {"s": "on"})
     rec.tick(3, "cycle", _START + 2, 2.0)
-    rec.read(3, "big", (), cycle_log.Ready(dict(big)))
+    rec.read(3, "zones", (), cycle_log.Ready(dict(big)))
     rec.read(3, "state", ("sensor.x",), {"s": "off"})
     rec.flush()
 
 
 def assert_filled(r):
-    seen = [(line["k"], line["i"], r.answer(line["i"], "state", ("sensor.x",), None), r.answer(line["i"], "big", (), None)) for line in r.ticks()]
+    seen = [(line["k"], line["i"], r.answer(line["i"], "state", ("sensor.x",), None), r.answer(line["i"], "zones", (), None)) for line in r.ticks()]
     big = {"phone|a": {"distance": 1.5, "age": None, "hist": [-70, -71]}, "tag|b": {"distance": None, "age": 2.0}}
     assert seen == [("tick", 1, {"s": "on"}, big), ("push", 2, {"s": "on"}, big), ("tick", 3, {"s": "off"}, big)]
     assert r.misses == {} and r.layout_at(3) == {"floor": [1]}
@@ -1046,7 +1053,7 @@ def test_format_2_round_trips(tmp_path, ended):
     frame = cycle_log.zstd.ZstdDecompressor()
     frame.decompress((tmp_path / "rec" / "0000.jsonl.zst").read_bytes())
     assert frame.eof == ended   # one frame for all the flushes
-    assert [(line["i"], line["n"]) for line in lines(tmp_path) if line["k"] == "read"] == [(1, "state"), (1, "big"), (3, "state")]
+    assert [(line["i"], line["n"]) for line in lines(tmp_path) if line["k"] == "read"] == [(1, "state"), (1, "zones"), (3, "state")]
     assert_filled(r)
 
 
@@ -1755,3 +1762,22 @@ def test_a_reader_asked_with_a_list_does_not_stop_the_recording(tmp_path, house,
     house.rec.flush()
     r = reader(tmp_path)
     assert [r.answer(line["i"], "sum", (numbers,), None) for line, numbers in zip(r.ticks(), ([1, 2], [1, 2], [3]))] == [3, 3, 3]
+
+
+def test_a_reader_newer_than_the_recording_gets_the_default_and_is_counted_apart(tmp_path):
+    # A header from before it held the list: that recording knows what release 2026.12.24.7 read.
+    for folder, header, new, known in (("old", {}, "registry.has", "state"), ("listed", {"readers": ["registry.has"]}, "state", "registry.has")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "header.json").write_text(json.dumps(header))
+        reader = cycle_log.Reader(str(tmp_path / folder))
+        assert [reader.answer(1, new, ("sensor.a",), "the default") for _ in range(2)] == ["the default"] * 2
+        assert reader.unknown == {new: 2} and not reader.misses
+        assert reader.answer(1, known, ("sensor.a",), 7) == 7 and reader.misses == {(known, ("sensor.a",)): 1}
+
+
+def test_the_readers_of_the_release_before_the_list_are_44():
+    engine = Path(cycle_log.__file__).parent
+    before = importlib.util.spec_from_file_location("cycle_log_as_it_is", engine / "cycle_log.py")
+    module = importlib.util.module_from_spec(before)
+    before.loader.exec_module(module)
+    assert len(module._READERS_BEFORE) == 44 and not {"registry.device_name", "registry.has", "registry.battery", "registry.device_count"} & module._READERS_BEFORE
