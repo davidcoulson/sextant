@@ -1,6 +1,6 @@
 """sensor.<thing>_sextant_nearest_proxy: the closest placed proxy, held against near-ties."""
-from custom_components import sextant as core
-from custom_components.sextant import bermuda_source
+import sextant as core
+from sextant import bermuda_source
 
 
 def test_nearest_proxy_name_and_hold(monkeypatch):
