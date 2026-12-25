@@ -1,16 +1,19 @@
 """The two sensors: what they are called, and when they are worked out and written."""
 import asyncio
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
 import sextant
 from conftest import make_hass
 from homeassistant.exceptions import PlatformNotReady
+from homeassistant.helpers import device_registry as dr
 from homeassistant.util import dt as dt_util
 from sextant import api
 from sextant import sensor as core_sensor
 from sextant_pets_toybox import sensor
+from sextant_pets_toybox.const import CORE_DEVICE
 
 CATS = {"thing_classes": {"socks": "cat", "meg": "cat"}}
 
@@ -21,6 +24,8 @@ def _house(tmp_path, monkeypatch, points):
     monkeypatch.setattr(sextant, "_cat_activity", points)
     monkeypatch.setattr(sensor.time, "time", lambda: 1000.0)
     hass.data["sextant"] = {"layout": CATS, "api": api.SextantApi(hass)}
+    core = SimpleNamespace(entry_id="core")
+    hass.config_entries = SimpleNamespace(async_entries=lambda domain, **_k: [core] if domain == "sextant" else [])
     return hass
 
 
@@ -45,18 +50,30 @@ def test_each_sensor_looks_like_the_core_s(ours, cores):
         assert getattr(ours, field) == getattr(cores, field), field
     assert ours._attr_native_value is cores.native_value is None
     assert getattr(ours, "_attr_extra_state_attributes", {}) == cores.extra_state_attributes
-    # The identifiers and nothing else.
-    assert ours._attr_device_info == {"identifiers": cores._attr_device_info["identifiers"]} == {"identifiers": {("sextant", "sextant_system")}}
+    # Its own device info would make a second device: the platform sets the core's as device_entry.
+    assert getattr(ours, "_attr_device_info", None) is None
+    assert cores._attr_device_info["identifiers"] == {CORE_DEVICE}
 
 
-def test_the_platform_adds_both_and_waits_for_the_core(tmp_path, monkeypatch):
+def test_the_platform_puts_both_on_the_core_s_device(tmp_path, monkeypatch):
     hass, added = _house(tmp_path, monkeypatch, {}), []
+    device = dr.async_get(hass).add({CORE_DEVICE})
     asyncio.run(sensor.async_setup_entry(hass, None, added.extend))
     assert [e.entity_id for e in added] == ["sensor.sextant_cat_activity", "sensor.sextant_holiday"]
-    del hass.data["sextant"]["api"]
+    assert all(e.device_entry is device for e in added)
+
+
+@pytest.mark.parametrize("missing", ["api", "device", "entry"])
+def test_the_platform_waits_for_the_core(tmp_path, monkeypatch, missing):
+    hass, added = _house(tmp_path, monkeypatch, {}), []
+    dr.async_get(hass).add({("sextant", "another")} if missing == "device" else {CORE_DEVICE})
+    if missing == "api":
+        del hass.data["sextant"]["api"]
+    if missing == "entry":
+        hass.config_entries.async_entries = lambda *a, **k: []
     with pytest.raises(PlatformNotReady):
         asyncio.run(sensor.async_setup_entry(hass, None, added.extend))
-    assert len(added) == 2
+    assert added == []
 
 
 def test_the_cat_sensor_is_unknown_until_the_first_cycle(tmp_path, monkeypatch):

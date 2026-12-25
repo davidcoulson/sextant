@@ -4,19 +4,28 @@ import time
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.core import callback
 from homeassistant.exceptions import PlatformNotReady
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.util import dt as dt_util
 
-from . import core
+from . import _parent_entries, core
 from .board import cat_board, holiday
+from .const import CORE_DEVICE
 
 
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
     """Make both sensors."""
-    if core(hass) is None:   # it began a reload since the entry's check, and the cat sensor registers with it
+    registry = dr.async_get(hass)
+    device = next((found for parent in _parent_entries(hass)
+                   if (found := registry.async_get_device_by_identifier(CORE_DEVICE, parent.entry_id))), None)
+    # No api: it began a reload since the entry's check, and the cat sensor registers with it.
+    if core(hass) is None or device is None:
         raise PlatformNotReady("Waiting for Sextant")
-    async_add_entities([ToyboxCatActivitySensor(), ToyboxHolidaySensor()])
+    sensors = [ToyboxCatActivitySensor(), ToyboxHolidaySensor()]
+    for sensor in sensors:
+        # Not device_info: a device belongs to one config entry, so that would make a second one.
+        sensor.device_entry = device
+    async_add_entities(sensors)
 
 
 class _ToyboxSensor(SensorEntity):
@@ -24,8 +33,6 @@ class _ToyboxSensor(SensorEntity):
 
     _attr_should_poll = False
     _attr_native_value = None
-    # The core device's identifiers and nothing else.
-    _attr_device_info = DeviceInfo(identifiers={("sextant", "sextant_system")})
 
     async def async_will_remove_from_hass(self) -> None:
         self._stop()

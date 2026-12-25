@@ -7,3 +7,5 @@ PARENT_NAME = "Sextant"
 PARENT_URL = "https://github.com/davidcoulson/sextant"
 MIN_SEXTANT = "2026.12.24.5"
 INTERFACES = (1,)
+# The identifier of the core's own device, which the sensors sit on.
+CORE_DEVICE = ("sextant", "sextant_system")
