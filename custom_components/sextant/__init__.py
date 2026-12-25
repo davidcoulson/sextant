@@ -1566,6 +1566,7 @@ def _set_truth_marks(marks):
     """Replace the marks the fingerprint matcher draws references from."""
     _truth_marks[:] = list(marks or [])
     _mark_ref_cache["key"] = None
+    _auto_pin_declined.clear()
 
 
 _kept_pin_tried = {}   # mark id -> when it last tried fresh readings
@@ -4646,7 +4647,7 @@ def _forget_thing_state(ent, keep_sighting=False):
     tables = [_kf_position_state, _zone_state, _cross_state, _shut_in, _let_out, _door_out, _held_out, _worn_read, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state, _anchor_heard, _floor_probability,
               _floor_probability_at, _floor_challenge, _floor_dark_cycles, _floor_since, _floor_arrived, _arrivals, _nearest_proxy, _nearest_proxy_challenge]
     if not keep_sighting:
-        tables += [_last_seen, _presence_published, _radar_still, _radar_last_pin, _robot_state, _thing_error_counts]
+        tables += [_last_seen, _presence_published, _radar_still, _radar_last_pin, _auto_pin_declined, _robot_state, _thing_error_counts]
     for table in tables:
         table.pop(ent, None)
     getattr(update_trilateration_and_zone, "last_floor", {}).pop(ent, None)
@@ -5293,6 +5294,9 @@ _radar_pushed = None          # what the subscribers were last sent, to send onl
 # thing -> {"radar", "cords", "since"} while one target and that thing stay still
 _radar_still = {}
 _radar_last_pin = {}
+# Thing -> where the pin file had its last automatic pins when one was declined for being too near them, though the
+# pins in memory had none that near. Emptied when the pins change.
+_auto_pin_declined = {}
 
 
 def _radar_specs(hass, now=None):
@@ -5647,6 +5651,15 @@ async def _radar_auto_pins(hass, layout, targets, rows, now, seen_by=None):
         _radar_still.pop(ent, None)
 
 
+def _auto_pins(marks, ent):
+    return [m for m in marks if m.get("entity") == ent and str(m.get("source") or "").startswith(AUTO_PIN_SOURCE)]
+
+
+def _auto_pin_too_near(pins, target, scale):
+    x, y = target["cords"]
+    return any(m.get("floor") == target["floor"] and math.hypot(m["x"] - x, m["y"] - y) < AUTO_PIN_MIN_GAP_M * scale for m in pins)
+
+
 async def _add_auto_pin(hass, ent, target, scale, now, frame=None):
     """Record an automatic location pin at a radar target. False when there
     are too few recent cycles to pin, or a recent pin is already that close."""
@@ -5656,13 +5669,19 @@ async def _add_auto_pin(hass, ent, target, scale, now, frame=None):
     if len(samples) < truth_mod.MIN_SAMPLES:
         return False
     x, y = target["cords"]
+    # Someone in their usual seat is declined on every radar tick, and the file holds every pin's samples: the pins
+    # in memory are the file's, so they decide it without a load.
+    if _auto_pin_too_near(_auto_pin_declined.get(ent) or _auto_pins(_truth_marks, ent)[-5:], target, scale):
+        return False
     async with TRUTH_LOCK:  # the Tune page edits the same file
         if frame is not None and _frame_epoch.get(target["floor"], 0) != frame:
             return False   # an import moved the floor since the target was seen
         store = await load_truth(hass)
         marks = store.setdefault("marks", [])
-        mine = [m for m in marks if m.get("entity") == ent and str(m.get("source") or "").startswith(AUTO_PIN_SOURCE)]
-        if any(m.get("floor") == target["floor"] and math.hypot(m["x"] - x, m["y"] - y) < AUTO_PIN_MIN_GAP_M * scale for m in mine[-5:]):
+        mine = _auto_pins(marks, ent)
+        if _auto_pin_too_near(mine[-5:], target, scale):
+            # The file is not what is in memory (a start that could not read it): remembered, or the next tick loads it again.
+            _auto_pin_declined[ent] = [{k: m[k] for k in ("floor", "x", "y") if k in m} for m in mine[-5:]]
             return False
         mark = {"id": int(store.get("next_id") or 1), "entity": ent, "floor": target["floor"], "x": round(float(x), 2),
                 "y": round(float(y), 2), "t": now, "samples": samples,

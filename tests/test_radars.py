@@ -107,6 +107,7 @@ def _hass(tmp_path, target_xy_in=(0.0, 39.37), active="on", speed_mph=0.0):
     sextant._radar_tracker = radars.Tracker()
     sextant._radar_pushed = None
     sextant._radar_still.clear(); sextant._radar_last_pin.clear()
+    sextant._set_truth_marks([])   # as at a start with no pins
     sextant.apitricords = []
     return hass, states
 
@@ -191,6 +192,68 @@ def test_one_still_target_and_one_still_thing_become_a_pin_once(tmp_path, monkey
     assert (marks[0]["x"], marks[0]["y"]) == (500.0, 800.0)
     _cycle(hass, layout, t0 + 200)                                     # within the half hour
     assert len(run(st.load_truth(hass))["marks"]) == 1
+
+
+def _declined_pin(tmp_path, monkeypatch):
+    """A phone still at a spot it was pinned at, with the half hour since that pin over (or Sextant reloaded):
+    (hass, layout, when, how often the pin store was loaded since)."""
+    hass, _ = _hass(tmp_path)
+    monkeypatch.setattr(sextant._truth_buffer, "samples", lambda ent, since=None, floor=None: [{"t": 0, "floors": {}}] * 5)
+    layout = st.get_layout(hass)
+    t0 = time.time()
+    _cycle(hass, layout, t0)
+    _cycle(hass, layout, t0 + 61)
+    assert len(run(st.load_truth(hass))["marks"]) == 1
+    sextant._radar_last_pin.clear()
+    loads = []
+
+    async def load(hass, strict=False):
+        loads.append(1)
+        return await st.load_truth(hass, strict)
+
+    monkeypatch.setattr(sextant, "load_truth", load)
+    return hass, layout, t0 + 61, loads
+
+
+@pytest.mark.parametrize("in_memory", [True, False], ids=["pins in memory", "memory out of step with the file"])
+def test_a_declined_auto_pin_does_not_load_the_pin_store_on_every_radar_tick(tmp_path, monkeypatch, in_memory):
+    hass, layout, t, loads = _declined_pin(tmp_path, monkeypatch)
+    if not in_memory:
+        sextant._truth_marks.clear()   # as after a start that could not read the file
+    for n in range(1, 21):
+        _cycle(hass, layout, t + 4 * n)
+    assert len(loads) <= 1
+    assert len(run(st.load_truth(hass))["marks"]) == 1, "within a metre of the last one: still declined"
+
+
+@pytest.mark.parametrize("in_memory", [True, False], ids=["pins in memory", "memory out of step with the file"])
+def test_a_declined_auto_pin_is_taken_once_the_pins_or_the_spot_allow_it(tmp_path, monkeypatch, in_memory):
+    hass, layout, t, loads = _declined_pin(tmp_path, monkeypatch)
+    if not in_memory:
+        sextant._truth_marks.clear()
+    _cycle(hass, layout, t + 4)
+    assert len(run(st.load_truth(hass))["marks"]) == 1
+    store = run(st.load_truth(hass))
+    store["marks"][0]["x"] += 150.0                                    # the pin is moved 1.5 m away, as the Tune page saves one
+    run(st.save_truth(hass, store))
+    sextant._set_truth_marks(store["marks"])
+    _cycle(hass, layout, t + 8)
+    assert len(run(st.load_truth(hass))["marks"]) == 2, "no pin within a metre any more"
+
+
+def test_a_declined_auto_pin_is_taken_once_the_person_sits_elsewhere(tmp_path, monkeypatch):
+    hass, layout, t, loads = _declined_pin(tmp_path, monkeypatch)
+    sextant._truth_marks.clear()                                       # so the decline is the one remembered from the file
+    _cycle(hass, layout, t + 4)
+    hass.states.get("sensor.t1y").state = str(39.37 * 3)               # 3 m ahead of the radar now: 2 m from the pin
+    sextant.apitricords = [_thing("phone", (520, 610), at=t + 8)]
+    sextant._radar_specs_cache["at"] = t + 8
+    run(sextant._radar_cycle(hass, layout, now=t + 8))                 # starts the still clock again
+    sextant.apitricords = [_thing("phone", (520, 610), at=t + 70)]
+    sextant._radar_specs_cache["at"] = t + 70
+    run(sextant._radar_cycle(hass, layout, now=t + 70))
+    marks = run(st.load_truth(hass))["marks"]
+    assert len(marks) == 2 and (marks[1]["x"], marks[1]["y"]) == (500.0, 600.0)
 
 
 def test_a_moving_target_makes_no_pin(tmp_path, monkeypatch):
