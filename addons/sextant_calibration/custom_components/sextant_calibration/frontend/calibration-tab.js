@@ -3,7 +3,7 @@
  *
  * Loaded when the tab is opened. Lit and the widgets are the panel's own, handed to define: no second copy of either.
  */
-import { worse } from "./calibration-model.js";
+import { pageState, worse } from "./calibration-model.js";
 
 /** Define the tab's element with the panel's Lit and widgets, once a page: its tag name. */
 export function define({ lit, ui }) {
@@ -11,6 +11,7 @@ export function define({ lit, ui }) {
   if (customElements.get(TAG)) return TAG;
   const { LitElement, html, css, nothing } = lit;
   const { sharedStyles, widgetStyles, fmtAge, fmtNum, fmtLen, toast, callWS, confirmAsync, uiField, uiSwitch, uiButton, proxyName } = ui;
+  const kept = pageState();
   // Out of this element and the panel's wrapper around it.
   const changed = () => new CustomEvent("layout-changed", { bubbles: true, composed: true });
 
@@ -24,15 +25,9 @@ export function define({ lit, ui }) {
       _calDuration: { state: true },
     };
 
-    constructor() {
-      super();
-      this._cal = null;
-      this._busy = null;
-      this._calDuration = 600;
-    }
-
     connectedCallback() {
       super.connectedCallback();
+      kept.show(this);
       this._poll();
       this._onVisible = () => { if (document.visibilityState === "visible") this._poll(); };
       this._timer = setInterval(this._onVisible, 10000);
@@ -41,6 +36,7 @@ export function define({ lit, ui }) {
 
     disconnectedCallback() {
       super.disconnectedCallback();
+      kept.hide(this);
       clearInterval(this._timer);
       document.removeEventListener("visibilitychange", this._onVisible);
     }
@@ -48,18 +44,18 @@ export function define({ lit, ui }) {
     async _poll() {
       if (!this.hass) return;
       const cal = await this.hass.callWS({ type: "sextant/calibration/status" }).catch(() => null);
-      if (cal) this._cal = cal;
+      if (cal) kept.set(this, { _cal: cal });
     }
 
     /** The floor calibration acts on: the one picked in the header. */
     get _calFloor() { return this.floor || this._cal?.floor || this.data?.layout?.floor?.[0]?.name || null; }
 
     async _calAction(action, extra = {}) {
-      this._busy = action;
+      kept.set(this, { _busy: action });
       const r = await callWS(this, this.hass, { type: "sextant/calibration/action", action, ...extra });
-      this._busy = null;
+      kept.set(this, { _busy: null });
       if (r) {
-        this._cal = r;
+        kept.set(this, { _cal: r });
         if (action === "apply") { toast(this, `Applied corrections to ${r.applied} proxy(ies)`); this.dispatchEvent(changed()); }
         else if (action === "reset") { toast(this, `Reset ${r.reset} proxy(ies)`); this.dispatchEvent(changed()); }
       }
@@ -84,7 +80,7 @@ export function define({ lit, ui }) {
             ${cal.error ? html`<span class="pill bad">${cal.error}</span>` : nothing}
           </div>
           <div class="row">
-            ${uiField({ label: "Duration (s)", type: "number", min: 60, max: 3600, step: 30, value: this._calDuration, onChange: (v) => { this._calDuration = Number(v); }, style: "width: 130px" })}
+            ${uiField({ label: "Duration (s)", type: "number", min: 60, max: 3600, step: 30, value: this._calDuration, onChange: (v) => { kept.set(this, { _calDuration: Number(v) }); }, style: "width: 130px" })}
             ${uiButton({ label: "Start run", kind: "primary", disabled: sampling || !!this._busy, onClick: () => this._calAction("start", { floor, duration: this._calDuration }) })}
             ${uiButton({ label: "Cancel", kind: "text", disabled: !!this._busy, onClick: () => this._calAction("cancel") })}
             <span class="chips">${uiSwitch({ label: "Auto calibration", checked: cal.mode === "auto", onChange: (v) => this._calAction("auto", { enabled: v }) })}</span>
@@ -96,7 +92,7 @@ export function define({ lit, ui }) {
               onClick: async () => { if (!bad || await confirmAsync(`This solve made ${floor} worse: error ×${fmtNum(cur.error_factor_before, 2)} → ×${fmtNum(cur.error_factor_after, 2)}. Corrections that make the fit worse are absorbing placement error, not radio bias. Apply anyway?`, { ok: "Apply anyway", danger: true })) this._calAction("apply", { floor }); } })}
             ${uiButton({ label: "Reset", kind: "danger", disabled: !!this._busy, onClick: async () => { if (await confirmAsync(`Reset corrections on ${floor}?`, { ok: "Reset", danger: true })) this._calAction("reset", { floor }); } })}
           </div>
-          ${Object.entries(results).map(([name, r]) => html`<details ?open=${name === floor}>
+          ${Object.entries(results).map(([name, r]) => html`<details ?open=${kept.isOpen(name, name === floor)} @toggle=${(e) => kept.putRow(name, name === floor, e.target.open)}>
             <summary>${name}: ${r.pairs_used} pairs, error ×${fmtNum(r.error_factor_before, 2)} → ×${fmtNum(r.error_factor_after, 2)}${worse(r) ? html` <span class="pill warn">would not help: do not apply</span>` : nothing}${r.low_confidence?.length ? html` <span class="pill warn">${r.low_confidence.length} low confidence</span>` : nothing}${decision(name)}${verdict(r)}</summary>
             <div class="wrap"><table><tr><th>Proxy</th><th class="num">Factor</th><th class="num">≈ dB</th></tr>
               ${Object.entries(r.receivers || {}).sort((a, b) => Math.abs(b[1] - 1) - Math.abs(a[1] - 1)).map(([slug, f]) => html`<tr><td>${proxyName(this.data, slug)}${(r.low_confidence || []).includes(slug) ? html` <span class="pill warn">low</span>` : nothing}</td><td class="num">${fmtNum(f, 3)}</td><td class="num">${fmtNum(r.rx_bias_db_equident?.[slug], 1)}</td></tr>`)}

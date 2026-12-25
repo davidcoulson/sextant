@@ -2,7 +2,7 @@
 import { test, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { register, tab, worse } from "../../custom_components/sextant_calibration/frontend/calibration-model.js";
+import { pageState, register, tab, worse } from "../../custom_components/sextant_calibration/frontend/calibration-model.js";
 
 const CORE = new URL("../../../../custom_components/sextant/frontend/", import.meta.url);
 const MINE = new URL("../../custom_components/sextant_calibration/frontend/", import.meta.url);
@@ -34,6 +34,31 @@ test("a solve the self-test does not confirm is worse", () => {
   assert.equal(worse({ error_factor_before: 1.2, error_factor_after: 1.3 }), true);
   assert.equal(worse({ error_factor_before: 1.3, error_factor_after: 1.2 }), false);
   assert.equal(worse(undefined), false);
+});
+
+test("what the page holds outlives its element, and an answer that comes late reaches the element shown by then", () => {
+  const kept = pageState(), first = {}, second = {};
+  kept.show(first);
+  assert.deepEqual(first, { _cal: null, _busy: null, _calDuration: 600 });
+  kept.set(first, { _calDuration: 1800 });
+  kept.set(first, { _busy: "solve" });
+  kept.hide(first);
+  kept.show(second);
+  assert.deepEqual(second, { _cal: null, _busy: "solve", _calDuration: 1800 });
+  kept.set(first, { _busy: null, _cal: IDLE });   // the first one's solve is done
+  assert.deepEqual(second, { _cal: IDLE, _busy: null, _calDuration: 1800 });
+  kept.set(second, { _calDuration: 60 });
+  assert.equal(first._calDuration, 1800);
+});
+
+test("a row stays as it was put, until picking a floor opens or closes it", () => {
+  const { isOpen, putRow } = pageState();
+  assert.deepEqual([isOpen("Ground", true), isOpen("Second", false)], [true, false]);
+  putRow("Ground", true, false);
+  putRow("Second", false, true);
+  assert.deepEqual([isOpen("Ground", true), isOpen("Second", false)], [false, true]);
+  assert.deepEqual([isOpen("Ground", false), isOpen("Second", true)], [false, true]);   // Second is picked
+  assert.deepEqual([isOpen("Ground", true), isOpen("Second", false)], [false, true]);   // and Ground again
 });
 
 test("registering twice leaves one tab, the later one", () => {
@@ -115,16 +140,22 @@ async function page({ cal = IDLE, floor = "Ground", answer = {}, confirmed = tru
   } }));
   Page.prototype.createRenderRoot = () => ({ querySelector: () => null });
   Page.prototype.performUpdate = () => {};
-  const el = new Page();
-  Object.assign(el, { data: DATA, floor, hass: { callWS: async (m) => { seen.sent.push(m); return m.type.endsWith("/status") ? cal : { ...cal, ...answer }; } } });
+  const make = () => Object.assign(new Page(), { data: DATA, floor, hass: { callWS: async (m) => { seen.sent.push(m); return m.type.endsWith("/status") ? cal : { ...cal, ...answer }; } } });
+  const el = make();
   el.addEventListener("layout-changed", (e) => seen.events.push([e.bubbles, e.composed]));
-  seen.el = el;
-  seen.buttons = () => { buttons = {}; el.render(); return buttons; };
+  Object.assign(seen, { el, make });
+  seen.buttons = () => { buttons = {}; seen.el.render(); return buttons; };
   return seen;
 }
 /** What a render draws, as text: no event handlers, and no indentation. */
 const drawnText = (v) => (Array.isArray(v) ? v.map(drawnText).join("") : v?.strings ? v.strings.map((s, i) => s + drawnText(v.values[i])).join("")
-  : ["undefined", "function"].includes(typeof v) ? "" : String(v)).replace(/\s+/g, " ");
+  : ["undefined", "function"].includes(typeof v) ? "" : String(v)).replace(/ @\w+=/g, "").replace(/\s+/g, " ");
+/** The first floor's row, as a render draws it: whether it is open, and the user's own click on it. */
+const row = (el) => {
+  const find = (v) => (Array.isArray(v) ? v.map(find).find(Boolean) : v?.strings?.[0].startsWith("<details") ? v : v?.values && find(v.values));
+  const [open, toggled] = find(el.render()).values;
+  return { open, put: (to) => toggled({ target: { open: to } }) };
+};
 const settle = () => new Promise((done) => { setImmediate(done); });
 const STATUS = { type: "sextant/calibration/status" };
 const action = (name, extra) => ({ type: "sextant/calibration/action", action: name, ...extra });
@@ -172,6 +203,39 @@ test("each control sends its action for the floor picked in the header", async (
   assert.deepEqual(p.said, ["Applied corrections to 2 proxy(ies)", "Reset 3 proxy(ies)"]);
   assert.deepEqual(p.asked, ["Reset corrections on Ground?"]);
   assert.deepEqual(p.events, [[true, true], [true, true]]);   // out of the panel's wrapper, for the apply and the reset only
+});
+
+test("coming back to the tab finds it as it was left: the duration, a solve still running, the status, the rows", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const p = await page({ cal: { ...IDLE, results: { Ground: RESULT } } });
+    p.el.connectedCallback();
+    await settle();
+    p.buttons()["Duration (s)"].onChange("1800");
+    let solved;
+    p.el.hass = { callWS: () => new Promise((done) => { solved = done; }) };
+    p.buttons()["Solve now"].onClick();
+    p.el.disconnectedCallback();
+    const old = p.el;
+    p.el = p.make();
+    p.el.connectedCallback();
+    assert.match(drawnText(p.el.render()), /pairs sampled/);   // before its first poll is answered
+    assert.equal(p.buttons()["Duration (s)"].value, 1800);
+    assert.equal(p.buttons()["Start run"].disabled, true);
+    await settle();
+    assert.equal(p.buttons()["Solve now"].disabled, true);
+    row(old).put(false);
+    assert.equal(row(p.el).open, false);
+    solved({ ...IDLE, results: { Ground: BAD } });
+    await settle();
+    assert.equal(p.buttons()["Start run"].disabled, false);
+    assert.ok(p.buttons()["Apply anyway"]);   // the solve's own answer
+    p.sent.length = 0;
+    p.buttons()["Start run"].onClick();
+    await settle();
+    assert.deepEqual(p.sent, [action("start", { floor: "Ground", duration: 1800 })]);
+    p.el.disconnectedCallback();
+  } finally { mock.timers.reset(); }
 });
 
 test("a refused action is said, changes nothing, and frees the buttons", async () => {

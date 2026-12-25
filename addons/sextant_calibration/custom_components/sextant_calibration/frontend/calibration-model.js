@@ -23,3 +23,17 @@ export function register(mine) {
 export function worse(r) {
   return r?.selftest ? r.selftest.new_m > Math.min(r.selftest.none_m, r.selftest.current_m ?? Infinity) : !!r && r.error_factor_after > r.error_factor_before;
 }
+
+/** What the tab's page holds beyond its inputs. The panel makes the element anew at each visit, so it is kept here. */
+export function pageState() {
+  const state = { _cal: null, _busy: null, _calDuration: 600 }, shown = new Set(), rows = new Map();
+  return {
+    show(el) { shown.add(el); Object.assign(el, state); },
+    hide(el) { shown.delete(el); },
+    /** A change from an element, which can be gone by the time its answer comes: the one shown now gets it too. */
+    set(from, change) { Object.assign(state, change); for (const el of new Set([from, ...shown])) Object.assign(el, change); },
+    /** Whether a floor's row is open: as the user put it, unless picking a floor has changed what it does by itself. */
+    isOpen(name, picked) { const row = rows.get(name); return row?.picked === picked ? row.open : picked; },
+    putRow(name, picked, open) { rows.set(name, { picked, open }); },
+  };
+}
