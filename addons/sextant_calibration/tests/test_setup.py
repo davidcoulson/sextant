@@ -40,7 +40,7 @@ def _house(tmp_path, *, on_disk=None, release=MIN_SEXTANT, interface=INTERFACES[
     core = types.SimpleNamespace(entry_id="core", domain="sextant", state=ConfigEntryState[state], disabled_by=None)
     own = types.SimpleNamespace(entry_id="cal", domain=DOMAIN, state=None, disabled_by=None)
     house = types.SimpleNamespace(hass=hass, core=core, cores=[core, own], entry=_Entry(), reloads=[], listeners={}, api=None,
-                                  platforms=[])
+                                  platforms=[], static=[])
 
     async def forward(entry, platforms):
         house.platforms.extend(platforms)
@@ -51,6 +51,10 @@ def _house(tmp_path, *, on_disk=None, release=MIN_SEXTANT, interface=INTERFACES[
             house.platforms.remove(platform)
         return True
 
+    async def serve(configs):
+        house.static.extend(configs)
+
+    hass.http = types.SimpleNamespace(async_register_static_paths=serve)
     if release is not None:
         hass.data["sextant"] = {}
         house.api = hass.data["sextant"]["api"] = api.SextantApi(hass)
@@ -202,8 +206,9 @@ def test_unload_leaves_none_of_its_own_data(tmp_path):
     assert asyncio.run(calibration.async_unload_entry(house.hass, house.entry)) is True
     for stop in house.entry.on_unload:   # as Home Assistant does after it
         stop()
+    paths = {f"{DOMAIN}_static_paths": {f"/{DOMAIN}/{calibration._CODE_VERSION}"}}   # which Home Assistant cannot take back
     house.hass.data.pop(f"{DOMAIN}_store")   # stays for good: its lock keeps overlapping saves in order
-    assert {k: v for k, v in house.hass.data.items() if k.startswith(DOMAIN)} == flags
+    assert {k: v for k, v in house.hass.data.items() if k.startswith(DOMAIN)} == flags | paths
     assert house.listeners == {} and house.platforms == []
     house.cores.clear()
     _changed(house, "REMOVED")

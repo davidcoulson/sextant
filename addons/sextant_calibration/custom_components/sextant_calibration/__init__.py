@@ -14,7 +14,7 @@ from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-from . import handover, requires
+from . import handover, requires, resources
 from .const import DOMAIN, INTERFACES, MIN_SEXTANT, PARENT, PARENT_NAME, PARENT_URL
 
 _LOGGER = logging.getLogger(__name__)
@@ -158,6 +158,7 @@ async def async_setup_entry(hass, entry) -> bool:
     # Last of what can fail, so nothing after it leaves the platform behind.
     entry.runtime_data = None   # what binary_sensor.py says of its own setup, not what it said the time before
     try:
+        await resources.async_load(hass, entry, _CODE_VERSION)
         await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
         # Home Assistant only logs what a platform raises. The entry would be loaded, with no sensor.
         # shortcut: not seen when the platform fails in Home Assistant's own retry of it (binary_sensor.py), have it reload the entry if that happens
@@ -191,7 +192,7 @@ async def async_setup_entry(hass, entry) -> bool:
 
 
 async def async_unload_entry(hass, entry) -> bool:
-    """What it adds to hass.data goes here, as reload_code leaves it to this unload.
+    """What it adds to hass.data goes here, as reload_code leaves it to this unload; the static paths stay (resources.py).
 
     Never the flags "<domain>_reloading" and "<domain>_reload_blocked": they are reload_code's."""
     await _stop(hass)

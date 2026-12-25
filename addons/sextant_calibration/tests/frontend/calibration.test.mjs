@@ -1,0 +1,240 @@
+// The Calibration tab: how it registers, and its page, alone and beside the core's own.
+import { test, beforeEach, mock } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { register, tab, worse } from "../../custom_components/sextant_calibration/frontend/calibration-model.js";
+
+const CORE = new URL("../../../../custom_components/sextant/frontend/", import.meta.url);
+const MINE = new URL("../../custom_components/sextant_calibration/frontend/", import.meta.url);
+
+// Enough of a browser to define the elements and call their methods: nothing is drawn.
+globalThis.HTMLElement = class extends EventTarget {};
+globalThis.document = Object.assign(new EventTarget(), { createTreeWalker: () => ({}), createComment: () => ({}), visibilityState: "visible" });
+globalThis.window = new EventTarget();
+const defined = new Map();
+globalThis.customElements = {
+  get: (name) => defined.get(name),
+  define(name, cls) { if (defined.has(name)) throw new Error(`${name} is already defined`); defined.set(name, cls); },
+};
+const lit = await import(new URL("lit.js", CORE)), ui = await import(new URL("sextant-ui.js", CORE));
+const { panelTabs, tabTag, tabs } = await import(new URL("sextant-addons.js", CORE));
+
+let told;
+beforeEach(() => {
+  delete globalThis.sextantAddons;
+  told = 0;
+  globalThis.window = new EventTarget();
+  window.addEventListener("sextant-addons", () => { told++; });
+});
+
+test("a solve the self-test does not confirm is worse", () => {
+  assert.equal(worse({ selftest: { none_m: 1.0, current_m: 0.8, new_m: 0.9 } }), true);
+  assert.equal(worse({ selftest: { none_m: 1.0, current_m: null, new_m: 0.9 } }), false);
+  assert.equal(worse({ selftest: { none_m: 1.0, current_m: null, new_m: 0.9 }, error_factor_before: 1.2, error_factor_after: 1.3 }), false);
+  assert.equal(worse({ error_factor_before: 1.2, error_factor_after: 1.3 }), true);
+  assert.equal(worse({ error_factor_before: 1.3, error_factor_after: 1.2 }), false);
+  assert.equal(worse(undefined), false);
+});
+
+test("registering twice leaves one tab, the later one", () => {
+  const before = { id: "before" }, after = { id: "after" }, again = { ...tab };
+  globalThis.sextantAddons = { interface: 1, pictures: [], tabs: [null, before] };
+  register(tab);
+  globalThis.sextantAddons.tabs.push(after);
+  register(again);
+  const made = globalThis.sextantAddons.tabs;
+  assert.equal(made.length, 4);
+  [null, before, again, after].forEach((t, i) => assert.equal(made[i], t));
+  assert.equal(told, 2);   // the panel looks again
+});
+
+test("a missing or malformed add-ons global does not throw", () => {
+  register(tab);
+  assert.deepEqual(globalThis.sextantAddons, { interface: 1, pictures: [], tabs: [tab] });
+  const older = globalThis.sextantAddons = { interface: 1, pictures: [] };   // made by an add-on from before tabs
+  register(tab);
+  assert.deepEqual(older, { interface: 1, pictures: [], tabs: [tab] });
+  const odd = globalThis.sextantAddons = { tabs: {} };
+  register(tab);
+  assert.deepEqual(odd, { tabs: {} });
+  const warn = mock.method(console, "warn", () => {});
+  try {
+    globalThis.sextantAddons = "text";
+    register(tab);
+    assert.equal(globalThis.sextantAddons, "text");
+    assert.equal(warn.mock.callCount(), 1);
+  } finally { warn.mock.restore(); }
+});
+
+test("the tab says where it goes", () => {
+  assert.deepEqual([tab.id, tab.admin, tab.setup, tab.floors], ["calibration", true, true, true]);
+  assert.deepEqual([tab.label, tab.icon], ["Calibration", "mdi:tune-vertical"]);
+});
+
+test("every page loads only the entry and the model, and the page's code takes nothing from the core itself", async () => {
+  const imports = (name) => [...readFileSync(new URL(name, MINE), "utf8").matchAll(/^import .*from "(.*)";$|\bimport\("(.*)"\)|^import "(.*)";$/gm)].map((m) => m[1] ?? m[2] ?? m[3]);
+  assert.deepEqual(imports("sextant-calibration.js"), ["./calibration-model.js"]);
+  assert.deepEqual(imports("calibration-model.js"), ["./calibration-tab.js"]);   // in load, when the tab is opened
+  assert.deepEqual(imports("calibration-tab.js"), ["./calibration-model.js"]);
+  await import(new URL("sextant-calibration.js", MINE));
+  assert.deepEqual(globalThis.sextantAddons.tabs, [tab]);
+  assert.equal(defined.has("sextant-calibration-tab"), false);
+});
+
+test("the core's panel shows it in place of its own, and loads its element once", async () => {
+  register(tab);
+  const core = { modes: [["live", "Live", "i"], ["calibration", "Core's", "i"]], setup: ["calibration"], floors: new Set(), admin: new Set() };
+  const shown = panelTabs(core);
+  assert.deepEqual(shown.modes, [["live", "Live", "i"], ["calibration", "Calibration", "mdi:tune-vertical"]]);
+  assert.ok(shown.floors.has("calibration") && shown.admin.has("calibration") && shown.setup.includes("calibration"));
+  assert.equal(await tabTag(tabs()[0], { lit, ui }), "sextant-calibration-tab");
+  const element = defined.get("sextant-calibration-tab");
+  assert.equal(await tab.load({ lit, ui }), "sextant-calibration-tab");   // a second version of the module on the page
+  assert.equal(defined.get("sextant-calibration-tab"), element);
+});
+
+const DATA = { layout: { floor: [{ name: "Ground", receivers: [] }, { name: "Second", receivers: [] }] } };
+const RESULT = { pairs_used: 20, error_factor_before: 1.3, error_factor_after: 1.1, receivers: { a: 0.9, b: 1.4 }, rx_bias_db_equident: { a: 1, b: -2 },
+  low_confidence: ["b"], missing_no_data: ["c"], missing_unmatched: ["d"] };
+const BAD = { ...RESULT, error_factor_after: 1.5, selftest: { none_m: 1, current_m: 0.8, new_m: 0.9, truth: { marks: 4, none_m: 2, current_m: 1, new_m: 1.5 } } };
+const IDLE = { state: "idle", mode: "off", pair_counts: { "a|b": 3 }, receiver_count: 2, results: {}, floor: "Second" };
+
+/** A page with stand-ins for what draws or asks: its buttons by label, what it sent and said, and the answers to give. */
+async function page({ cal = IDLE, floor = "Ground", answer = {}, confirmed = true } = {}) {
+  const { define } = await import(new URL("calibration-tab.js", MINE));
+  const seen = { sent: [], said: [], asked: [], events: [] };
+  let buttons = {};
+  defined.delete("sextant-calibration-tab");
+  const Page = defined.get(define({ lit, ui: {
+    ...ui,
+    uiButton: (b) => { buttons[b.label] = b; return ""; },
+    uiSwitch: (b) => { buttons[b.label] = b; return ""; },
+    uiField: (b) => { buttons[b.label] = b; return ""; },
+    toast: (host, text) => seen.said.push(text),
+    confirmAsync: async (text) => { seen.asked.push(text); return confirmed; },
+  } }));
+  Page.prototype.createRenderRoot = () => ({ querySelector: () => null });
+  Page.prototype.performUpdate = () => {};
+  const el = new Page();
+  Object.assign(el, { data: DATA, floor, hass: { callWS: async (m) => { seen.sent.push(m); return m.type.endsWith("/status") ? cal : { ...cal, ...answer }; } } });
+  el.addEventListener("layout-changed", (e) => seen.events.push([e.bubbles, e.composed]));
+  seen.el = el;
+  seen.buttons = () => { buttons = {}; el.render(); return buttons; };
+  return seen;
+}
+/** What a render draws, as text: no event handlers, and no indentation. */
+const drawnText = (v) => (Array.isArray(v) ? v.map(drawnText).join("") : v?.strings ? v.strings.map((s, i) => s + drawnText(v.values[i])).join("")
+  : ["undefined", "function"].includes(typeof v) ? "" : String(v)).replace(/\s+/g, " ");
+const settle = () => new Promise((done) => { setImmediate(done); });
+const STATUS = { type: "sextant/calibration/status" };
+const action = (name, extra) => ({ type: "sextant/calibration/action", action: name, ...extra });
+
+test("the status is asked when the page opens, then every 10 s while it is visible, until it closes", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const { el, sent } = await page();
+    el.connectedCallback();
+    await settle();
+    assert.deepEqual(sent, [STATUS]);
+    assert.match(drawnText(el.render()), /pairs sampled/);
+    mock.timers.tick(10000);
+    assert.equal(sent.length, 2);
+    document.visibilityState = "hidden";
+    mock.timers.tick(20000);
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(sent.length, 2);
+    document.visibilityState = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(sent.length, 3);
+    await settle();
+    el.hass = { callWS: async () => { throw new Error("gone"); } };
+    mock.timers.tick(10000);
+    await settle();
+    assert.match(drawnText(el.render()), /pairs sampled/);   // a poll that fails keeps what is shown
+    el.hass = { callWS: async (m) => { sent.push(m); } };
+    el.disconnectedCallback();
+    mock.timers.tick(20000);
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(sent.length, 3);
+  } finally { mock.timers.reset(); document.visibilityState = "visible"; }
+});
+
+test("each control sends its action for the floor picked in the header", async () => {
+  const p = await page({ cal: { ...IDLE, results: { Ground: RESULT } }, answer: { applied: 2, reset: 3 } });
+  await p.el._poll();
+  p.sent.length = 0;
+  p.buttons()["Duration (s)"].onChange("120");
+  for (const label of ["Start run", "Cancel", "Solve now", "Apply corrections", "Reset"]) { p.buttons()[label].onClick(); await settle(); }
+  p.buttons()["Auto calibration"].onChange(true);
+  await settle();
+  assert.deepEqual(p.sent, [action("start", { floor: "Ground", duration: 120 }), action("cancel"), action("solve", { floor: "Ground" }),
+    action("apply", { floor: "Ground" }), action("reset", { floor: "Ground" }), action("auto", { enabled: true })]);
+  assert.deepEqual(p.said, ["Applied corrections to 2 proxy(ies)", "Reset 3 proxy(ies)"]);
+  assert.deepEqual(p.asked, ["Reset corrections on Ground?"]);
+  assert.deepEqual(p.events, [[true, true], [true, true]]);   // out of the panel's wrapper, for the apply and the reset only
+});
+
+test("a refused action is said, changes nothing, and frees the buttons", async () => {
+  const p = await page({ cal: { ...IDLE, results: { Ground: RESULT } } });
+  await p.el._poll();
+  p.el.hass = { callWS: async () => { throw new Error("no such floor"); } };
+  // callWS is the panel's own, whose toast needs a page to write on
+  const lines = [];
+  globalThis.document.createElement = () => ({ setAttribute() {}, appendChild(c) { if (c.textContent) lines.push(c.textContent); }, children: [], remove() {} });
+  p.el.renderRoot = { querySelector: () => null, appendChild() {} };
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    p.buttons()["Apply corrections"].onClick();
+    assert.equal(p.buttons()["Apply corrections"].disabled, true);
+    await settle();
+  } finally { mock.timers.reset(); delete globalThis.document.createElement; }
+  assert.deepEqual(lines, ["no such floor"]);
+  assert.equal(p.buttons()["Apply corrections"].disabled, false);
+  assert.deepEqual([p.said, p.events], [[], []]);
+});
+
+test("a solve that is worse is applied only after a yes, and a reset too", async () => {
+  for (const confirmed of [false, true]) {
+    const p = await page({ cal: { ...IDLE, results: { Ground: BAD } }, confirmed });
+    await p.el._poll();
+    p.sent.length = 0;
+    p.buttons()["Apply anyway"].onClick();
+    await settle();
+    p.buttons().Reset.onClick();
+    await settle();
+    assert.equal(p.asked.length, 2);
+    assert.deepEqual(p.sent.map((m) => m.action), confirmed ? ["apply", "reset"] : []);
+  }
+});
+
+test("without a floor picked it is the run's floor, else the layout's first", async () => {
+  const p = await page({ floor: null });
+  p.buttons();
+  assert.equal(p.el._calFloor, "Ground");
+  await p.el._poll();
+  assert.equal(p.el._calFloor, "Second");
+});
+
+// The core still has its own page: the two must agree until it drops it (then this test goes with it).
+test("the page is the core's own, in every state", async () => {
+  await import(new URL("sextant-health.js", CORE));
+  const theirs = defined.get("sextant-health");
+  defined.delete("sextant-calibration-tab");
+  const mine = defined.get(await tab.load({ lit, ui }));
+  const now = Date.now() / 1000;
+  mock.timers.enable({ apis: ["Date"], now: now * 1000 });
+  try {
+    const drawn = (Page, cal, floor, busy) => drawnText(Object.assign(Object.create(Page.prototype, Object.fromEntries(
+      ["hass", "data", "floor", "section", "_cal", "_busy", "_calDuration"].map((k) => [k, { writable: true }]))),
+    { hass: {}, data: DATA, floor, section: "calibration", _cal: cal, _busy: busy, _calDuration: 600 }).render());
+    const decided = (action) => ({ auto_decisions: { Ground: { action, reason: "why" } } });
+    const states = [null, IDLE, { ...IDLE, error: "it broke" }, { ...IDLE, state: "sampling", seconds_left: 90 },
+      { ...IDLE, mode: "auto", state: "sampling", started_at: now - 60, first_solve_after: 600 },
+      { ...IDLE, mode: "auto", started_at: now - 9000, last_solved_at: now - 60, results: { Ground: BAD, Second: RESULT }, ...decided("apply") },
+      { ...IDLE, results: { Ground: RESULT }, ...decided("revert") }, { ...IDLE, results: { Ground: BAD }, ...decided("hold") }];
+    for (const cal of states) for (const floor of ["Ground", "Second", null]) for (const busy of [null, "solve"]) {
+      assert.equal(drawn(mine, cal, floor, busy), drawn(theirs, cal, floor, busy));
+    }
+    assert.match(drawn(mine, states[5], "Ground", null), /would not help/);
+  } finally { mock.timers.reset(); }
+});
