@@ -11,7 +11,7 @@ device, nested beneath its Bermuda device:
 | `sensor.<device>_sextant_floor` | the elected floor |
 | `sensor.<device>_sextant_room` | the elected room, with hysteresis and the stationary lock |
 | `sensor.<device>_sextant_nearest_room` | the nearest room on that floor, instantaneous |
-| `sensor.<device>_sextant_nearest_proxy` | the name of the placed proxy that reads the device closest (the name Bermuda's Nearest Scanner shows); another takes over only when 20% closer; `unknown` when none hears it |
+| `sensor.<device>_sextant_nearest_proxy` | the name of the placed proxy that reads the device closest (the name Bermuda's Nearest Scanner shows); `unknown` when none hears it. Another proxy takes over only after it has read 20% closer for `nearest_proxy_secs` (120 s) without a break, or at once when the held one is no longer heard |
 | `sensor.<device>_sextant_spot` | the spot inside the room, `unknown` when in none; attribute `room` |
 
 `_sextant_location` is the whole answer in one entity, at the finest

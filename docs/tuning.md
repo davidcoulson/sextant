@@ -153,6 +153,7 @@ distances in metres.
 | `fingerprint_marks_scope` | `class` | whose location pins place a thing: `own`, `class` (also things of its class) or `all` |
 | `history_hours` | 6 | hours of position history kept (scrubber, timeline, Activity), 1 to 168 |
 | `stale_after_secs` | 120 | unheard this long, a thing is drawn as a ghost on Live (display only) |
+| `nearest_proxy_secs` | 120 | another proxy takes over a thing's nearest-proxy sensor only after it has read 20% closer for this long without a break; changes that sensor only, not rooms or positions. 0 turns the hold off |
 | `mmwave_fusion` | on | a thing whose Bluetooth fix is near an mmWave target is placed on the target |
 | `mmwave_auto_pins` | on | one still target and one still thing make a location pin |
 | `mmwave_pair_m` | 1.5 | how near a thing's Bluetooth fix must be to claim a target |
@@ -179,7 +180,8 @@ development, and only an administrator can call it.
   time is over starts a new one. Sextant never deletes them, and does not start
   another while the folder holds more than 8192 MB.
 - To stop early, call it with `stop: true`. It also stops, with a notification, if
-  the disk cannot keep up, Bermuda does not answer or something fails.
+  the disk cannot keep up, Bermuda does not answer or something fails. The log
+  then has a warning that says why and what was waiting to be written.
 - It needs the Bermuda fork's API to be answering: lines are written only once
   Bermuda has said which ids to replace, so without it the recording stops early,
   with the same notification as for a slow disk.

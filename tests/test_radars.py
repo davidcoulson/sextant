@@ -14,6 +14,7 @@ import pytest
 import sextant
 from sextant import radars
 from sextant import storage as st
+from sextant import ws
 from conftest import make_hass
 
 
@@ -107,6 +108,7 @@ def _hass(tmp_path, target_xy_in=(0.0, 39.37), active="on", speed_mph=0.0):
     sextant._radar_tracker = radars.Tracker()
     sextant._radar_pushed = None
     sextant._radar_still.clear(); sextant._radar_last_pin.clear()
+    sextant._set_truth_marks([])   # as at a start with no pins
     sextant.apitricords = []
     return hass, states
 
@@ -191,6 +193,101 @@ def test_one_still_target_and_one_still_thing_become_a_pin_once(tmp_path, monkey
     assert (marks[0]["x"], marks[0]["y"]) == (500.0, 800.0)
     _cycle(hass, layout, t0 + 200)                                     # within the half hour
     assert len(run(st.load_truth(hass))["marks"]) == 1
+
+
+_CONN = types.SimpleNamespace(send_result=lambda *args: None, send_error=lambda *args: None)
+
+
+def _declined_pin(tmp_path, monkeypatch):
+    """A phone still at a spot it was pinned at, with the half hour since that pin over (or Sextant reloaded):
+    (hass, layout, when, how often the pin store was loaded since)."""
+    hass, _ = _hass(tmp_path)
+    monkeypatch.setattr(sextant._truth_buffer, "samples", lambda ent, since=None, floor=None: [{"t": 0, "floors": {}}] * 5)
+    layout = st.get_layout(hass)
+    t0 = time.time()
+    _cycle(hass, layout, t0)
+    _cycle(hass, layout, t0 + 61)
+    assert len(run(st.load_truth(hass))["marks"]) == 1
+    sextant._radar_last_pin.clear()
+    loads = []
+
+    async def load(hass, strict=False):
+        loads.append(1)
+        return await st.load_truth(hass, strict)
+
+    monkeypatch.setattr(sextant, "load_truth", load)
+    return hass, layout, t0 + 61, loads
+
+
+@pytest.mark.parametrize("in_memory", [True, False], ids=["pins in memory", "memory out of step with the file"])
+def test_a_declined_auto_pin_does_not_load_the_pin_store_on_every_radar_tick(tmp_path, monkeypatch, in_memory):
+    hass, layout, t, loads = _declined_pin(tmp_path, monkeypatch)
+    if not in_memory:
+        sextant._truth_marks.clear()   # as after a start that could not read the file
+    for n in range(1, 21):
+        _cycle(hass, layout, t + 4 * n)
+    assert len(loads) == (0 if in_memory else 1), "memory decides it; where it cannot, the file does, once"
+    assert len(run(st.load_truth(hass))["marks"]) == 1, "within a metre of the last one: still declined"
+
+
+@pytest.mark.parametrize("in_memory", [True, False], ids=["pins in memory", "memory out of step with the file"])
+def test_a_declined_auto_pin_is_taken_once_the_pins_or_the_spot_allow_it(tmp_path, monkeypatch, in_memory):
+    hass, layout, t, loads = _declined_pin(tmp_path, monkeypatch)
+    if not in_memory:
+        sextant._truth_marks.clear()
+    _cycle(hass, layout, t + 4)
+    assert len(run(st.load_truth(hass))["marks"]) == 1
+    [old] = run(st.load_truth(hass))["marks"]
+    run(ws.ws_truth_delete(hass, _CONN, {"id": 1, "type": "sextant/truth/delete", "mark_id": old["id"]}))   # in the Tune page
+    _cycle(hass, layout, t + 8)
+    [new] = run(st.load_truth(hass))["marks"]
+    assert new["id"] != old["id"], "no pin within a metre any more"
+
+
+def test_a_pin_deleted_while_a_radar_tick_arrives_does_not_cost_that_tick_its_pin(tmp_path, monkeypatch):
+    """The Tune page holds the lock while it saves: the tick waits for it, as it did when it loaded the file itself."""
+    hass, layout, t, loads = _declined_pin(tmp_path, monkeypatch)
+    [old] = run(st.load_truth(hass))["marks"]
+
+    async def scenario():
+        lock, saving, go_on = asyncio.Lock(), asyncio.Event(), asyncio.Event()   # of this loop
+        for module in (sextant, st, ws):
+            monkeypatch.setattr(module, "TRUTH_LOCK", lock)
+
+        async def slow(hass, data):
+            saving.set()
+            await go_on.wait()
+            await st.save_truth(hass, data)
+
+        monkeypatch.setattr(ws, "save_truth", slow)
+        delete = asyncio.create_task(ws.ws_truth_delete(hass, _CONN, {"id": 1, "type": "sextant/truth/delete", "mark_id": old["id"]}))
+        await saving.wait()
+        sextant.apitricords = [_thing("phone", (520, 810), at=t + 4)]
+        sextant._radar_specs_cache["at"] = t + 4
+        tick = asyncio.create_task(sextant._radar_cycle(hass, layout, now=t + 4))   # the only one before the person gets up
+        for _ in range(5):
+            await asyncio.sleep(0)
+        go_on.set()
+        await asyncio.gather(delete, tick)
+
+    run(scenario())
+    [new] = run(st.load_truth(hass))["marks"]
+    assert new["id"] != old["id"]
+
+
+def test_a_declined_auto_pin_is_taken_once_the_person_sits_elsewhere(tmp_path, monkeypatch):
+    hass, layout, t, loads = _declined_pin(tmp_path, monkeypatch)
+    sextant._truth_marks.clear()                                       # so the decline is the one remembered from the file
+    _cycle(hass, layout, t + 4)
+    hass.states.get("sensor.t1y").state = str(39.37 * 3)               # 3 m ahead of the radar now: 2 m from the pin
+    sextant.apitricords = [_thing("phone", (520, 610), at=t + 8)]
+    sextant._radar_specs_cache["at"] = t + 8
+    run(sextant._radar_cycle(hass, layout, now=t + 8))                 # starts the still clock again
+    sextant.apitricords = [_thing("phone", (520, 610), at=t + 70)]
+    sextant._radar_specs_cache["at"] = t + 70
+    run(sextant._radar_cycle(hass, layout, now=t + 70))
+    marks = run(st.load_truth(hass))["marks"]
+    assert len(marks) == 2 and (marks[1]["x"], marks[1]["y"]) == (500.0, 600.0)
 
 
 def test_a_moving_target_makes_no_pin(tmp_path, monkeypatch):

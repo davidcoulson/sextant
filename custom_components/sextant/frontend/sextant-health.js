@@ -88,6 +88,7 @@ const TUNING_LABELS = {
   zone_circle_exit_secs: ["Out of the room for (s)", "how long the dot must stay that far out of its room before the room follows it; 0 is off"],
   zone_cross_floor: ["Proxies move the floor too", "the room the proxies name may be on another floor, and takes the floor with it; off counts the elected floor's proxies only"],
   zone_agree_secs: ["Agreed move after (s)", "a phone or watch changes room once its fix and its nearest proxy have both been in the new room this long; 0 turns it off"],
+  nearest_proxy_secs: ["Nearest proxy sensor holds for (s)", "another proxy takes over the nearest-proxy sensor only after it has read 20% closer this long without a break; 0 turns the hold off"],
   park_move_secs: ["Parked move after (s)", "how long the point must stay that far away before a parked thing changes room"],
   unattended_move_secs: ["Put-down move after (s)", "a bag, laptop or case with no person's phone or watch on its floor changes room only after another room leads this long without a break; 0 turns it off"],
   subzone_switch_secs: ["Spot switch dwell (s)", "a spot change waits this long"],
@@ -1018,7 +1019,7 @@ class SextantHealth extends LitElement {
         "door_hold_max_secs", "door_settle_secs", "door_entry_grace_secs", "door_arrival_secs", "door_leave_secs", "door_pet_out_secs", "door_floor_margin", "sensor_gone_secs", "sensor_stuck_secs"]],
       ["Robots and mmWave", ["robot_poll_secs", "mmwave_fusion", "mmwave_auto_pins", "mmwave_rooms", "mmwave_pair_m", "mmwave_merge_m", "mmwave_tick_s", "mmwave_verify_s", "mmwave_hold_s"]],
       ["Calibration", ["calibration_target", "correction_close_fade", "correction_fade_near_m", "correction_fade_far_m"]],
-      ["History and display", ["history_hours", "stale_after_secs", "away_after_secs", "restore_state_secs", "election_log_hours"]],
+      ["History and display", ["history_hours", "nearest_proxy_secs", "stale_after_secs", "away_after_secs", "restore_state_secs", "election_log_hours"]],
     ];
     const known = new Set(groups.flatMap((g) => g[1]));
     const rest = Object.keys(spec).filter((k) => !known.has(k));

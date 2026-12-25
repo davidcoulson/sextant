@@ -123,6 +123,11 @@ def _legacy_calib_path(hass) -> Path:
     return Path(hass.config.path("www/sextant_maps")) / "sextant_calibration_state.json"
 
 
+# Not inside hass.data["sextant"], which reload_code drops whole (this key is on _reset_runtime_state's keep list):
+# a version an add-on took before a reload must never come again for another layout.
+LAYOUT_VERSION = "sextant_layout_version"
+
+
 def _bucket(hass) -> dict:
     return hass.data.setdefault(DOMAIN, {})
 
@@ -163,11 +168,11 @@ def get_layout_version(hass) -> int:
     as long as this counter hasn't moved, with no need to hash or diff the
     layout content itself.
     """
-    return _bucket(hass).get("layout_version", 0)
+    return hass.data.get(LAYOUT_VERSION, 0)
 
 
 def _bump_layout_version(hass) -> None:
-    _bucket(hass)["layout_version"] = _bucket(hass).get("layout_version", 0) + 1
+    hass.data[LAYOUT_VERSION] = hass.data.get(LAYOUT_VERSION, 0) + 1
 
 
 def get_layout_for_edit(hass):

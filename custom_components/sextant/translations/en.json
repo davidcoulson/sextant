@@ -322,6 +322,9 @@
     "addon_needs_restart": {
       "message": "{integration} was not reloaded: {entries} failed to migrate or to unload earlier. Restart Home Assistant"
     },
+    "calibration_not_running": {
+      "message": "Sextant Calibration is not running. See Repairs."
+    },
     "unknown_tuning_key": {
       "message": "unknown tuning key {key}; known: {known}"
     },

@@ -38,10 +38,17 @@ CAT_ACTIVITY_ENTITY_ID = "sensor.sextant_cat_activity"
 HOLIDAY_ENTITY_ID = "sensor.sextant_holiday"
 # The add-on that takes over those two, by its integration domain (api.addon_owns).
 ADDON_TOYBOX = "sextant_pets_toybox"
+# The add-on that measures the proxies against each other and corrects their ranges.
+ADDON_CALIBRATION = "sextant_calibration"
 # What the user knows each as.
-ADDON_NAMES = {ADDON_TOYBOX: "Sextant Pets Toybox"}
+ADDON_NAMES = {ADDON_TOYBOX: "Sextant Pets Toybox", ADDON_CALIBRATION: "Sextant Calibration"}
 # Sextant itself first, then its add-ons: all that sextant.reload_code will reload.
-FAMILY = ("sextant", ADDON_TOYBOX)
+FAMILY = ("sextant", ADDON_TOYBOX, ADDON_CALIBRATION)
+# The websocket commands and the sextant.* services an add-on may answer (api.py): no others.
+ADDON_COMMANDS = frozenset({"sextant/calibration/status", "sextant/calibration/action"})
+ADDON_SERVICES = frozenset({"start_calibration", "cancel_calibration", "apply_corrections", "reset_corrections", "set_auto_calibration"})
+# On while a calibration run samples, which the light proxies follow.
+CALIBRATING_ENTITY_ID = "binary_sensor.sextant_calibrating"
 GLOBAL_ENTITY_IDS = frozenset({ACCURACY_ENTITY_ID, UNTRACKED_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID})
 # The iBeacon UUID every calibration probe advertises (README, "make each probe advertise"), lower-case
 # hex without dashes. Bermuda names such a beacon <uuid>_<major>_<minor>; it is never a device to track.
