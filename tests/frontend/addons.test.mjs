@@ -1,7 +1,7 @@
 // The panel tabs an add-on registers (sextant-addons.js). Its picture resolvers are tested in where.test.mjs.
 import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { tabs, panelTabs } from "../../custom_components/sextant/frontend/sextant-addons.js";
+import { tabs, panelTabs, allowed, shown, tabTag, said } from "../../custom_components/sextant/frontend/sextant-addons.js";
 
 const CORE = { modes: [["live", "Live", "i1"], ["proxies", "Proxies", "i2"], ["calibration", "Calibration", "i3"]],
   setup: ["proxies", "calibration"], floors: new Set(["live", "calibration"]), admin: new Set(["proxies", "calibration"]) };
@@ -58,5 +58,64 @@ test("the later of two tabs with one id is the one used", () => {
   const later = tab({ label: "Later" });
   globalThis.sextantAddons = { interface: 1, pictures: [], tabs: [tab(), later] };
   assert.deepEqual(tabs(), [later]);
-  assert.equal(panelTabs(CORE).addon.get("calibration"), later);
+  assert.deepEqual(panelTabs(CORE).addon.get("calibration"), later);
+});
+
+test("a tab's fields are read once, into a plain copy that is the same one each time", () => {
+  let reads = 0;
+  const flaky = {};
+  for (const [key, value] of Object.entries(tab({ label: "Once" }))) {
+    let read = false;   // a getter that answers once and throws after that
+    Object.defineProperty(flaky, key, { enumerable: true, get() { reads++; if (read) throw new Error(key); read = true; return value; } });
+  }
+  globalThis.sextantAddons = { interface: 1, pictures: [], tabs: [flaky] };
+  const [first] = tabs();
+  assert.equal(first.label, "Once");
+  assert.deepEqual(panelTabs(CORE).modes.at(-1), ["calibration", "Once", "mdi:new"]);
+  assert.equal(tabs()[0], first);
+  assert.equal(reads, 7);
+  assert.ok(Object.isFrozen(first) && first !== flaky);
+});
+
+test("an admin-only tab in the place of Live is not what a user who is no administrator gets", () => {
+  const tables = panelTabs(CORE, [tab({ id: "live", label: "Lab" })]);
+  assert.deepEqual(allowed(tables, true).map(([id]) => id), ["live", "proxies", "calibration"]);
+  assert.deepEqual(allowed(tables, false), []);
+  assert.equal(shown("live", allowed(tables, true)), "live");
+  assert.equal(shown("live", allowed(tables, false)), null);   // nothing this user may see: no page, not the tab
+
+  const open = panelTabs({ ...CORE, modes: [...CORE.modes, ["occupancy", "Occupancy", "i4"]] }, [tab({ id: "live" })]);
+  assert.equal(shown("live", allowed(open, false)), "occupancy");
+  assert.equal(shown("calibration", allowed(open, false)), "occupancy");
+  // With no add-on: the page asked for, or Live.
+  assert.equal(shown("proxies", allowed(CORE, true)), "proxies");
+  assert.equal(shown("proxies", allowed(CORE, false)), "live");
+  assert.equal(shown("gone", allowed(CORE, true)), "live");
+});
+
+test("a tab that failed to load is asked again at its next opening, and one that loaded is not", async () => {
+  const thrown = [Object.create(null), new Error("no network"), undefined];
+  let asked = 0;
+  const flaky = tab({ load: async () => { if (asked++ < thrown.length) throw thrown[asked - 1]; return "x-tab"; } });
+  for (const err of thrown) {
+    const got = await tabTag(flaky, {}, () => true).then(() => assert.fail("loaded"), (e) => e);
+    assert.equal(got, err);
+    assert.equal(typeof said(got), "string");
+  }
+  assert.equal(await tabTag(flaky, {}, () => true), "x-tab");
+  assert.equal(await tabTag(flaky, {}, () => true), "x-tab");
+  assert.equal(asked, 4);
+
+  const undefinedYet = tab({ load: () => "x-later" });
+  await assert.rejects(tabTag(undefinedYet, {}, () => false), /no element is defined as x-later/);
+  assert.equal(await tabTag(undefinedYet, {}, () => true), "x-later");
+  for (const answer of [5, "", null, Object.create(null)]) await assert.rejects(tabTag(tab({ load: () => answer }), {}, () => true));
+});
+
+test("an error is said as text whatever was thrown", () => {
+  assert.equal(said(new Error("no network")), "no network");
+  assert.equal(said("plain"), "plain");
+  for (const odd of [Object.create(null), { get message() { throw new Error("x"); } }, undefined, Symbol("s")]) {
+    assert.ok(said(odd).length > 0);
+  }
 });

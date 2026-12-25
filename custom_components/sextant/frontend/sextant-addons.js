@@ -24,6 +24,7 @@
 //   load({ lit, ui })  define the tab's element and answer its tag name, or a promise of it. Asked once, when the tab
 //     is first opened (again only after a failure). lit and ui are the panel's own lit.js and sextant-ui.js: use
 //     them rather than import a second copy.
+// The panel reads a tab's fields once: to change a tab, register a new object under its id.
 // The panel sets hass, data (the answer of sextant/layout/get), floor, expert and narrow on the element, before it is
 // shown and at every change. The element fires "layout-changed", bubbling and composed, after it changes the layout.
 
@@ -69,16 +70,23 @@ export function pictureEntities(entry) {
 }
 
 const text = (v) => typeof v === "string" && v !== "";
-const wellFormed = (t) => {
+// A registered tab is someone else's object, and a field of it may be a getter: each is read once, here, into a plain
+// frozen copy, which is all the panel uses. One copy per registered object, so the panel knows a tab it has opened.
+const described = new WeakMap();
+const describe = (t) => {
   try {
-    return text(t.id) && t.id !== "setup" && text(t.label) && text(t.icon) && typeof t.load === "function"
-      && [t.admin, t.setup, t.floors].every((v) => typeof v === "boolean");
-  } catch { return false; }
+    if (described.has(t)) return described.get(t);
+    const d = Object.freeze({ id: t.id, label: t.label, icon: t.icon, admin: t.admin, setup: t.setup, floors: t.floors, load: t.load });
+    if (!(text(d.id) && d.id !== "setup" && text(d.label) && text(d.icon) && typeof d.load === "function"
+      && [d.admin, d.setup, d.floors].every((v) => typeof v === "boolean"))) return null;
+    described.set(t, d);
+    return d;
+  } catch { return null; }
 };
 
-/** The well-formed tabs, the later of two with one id. */
+/** The well-formed tabs as plain copies, the later of two with one id. */
 export function tabs() {
-  return [...new Map(list("tabs").filter(wellFormed).map((t) => [t.id, t])).values()];
+  return [...new Map(list("tabs").map(describe).filter(Boolean).map((t) => [t.id, t])).values()];
 }
 
 /** The panel's tables of its tabs ({ modes, setup, floors, admin }) with the add-ons' tabs in them, and those by id. */
@@ -91,4 +99,34 @@ export function panelTabs(core, added = tabs()) {
   // An add-on's tab says for itself which of these it is in, also in the place of one of the core's.
   const which = (ids, key) => [...[...ids].filter((id) => !addon.has(id)), ...added.filter((t) => t[key]).map((t) => t.id)];
   return { modes, setup: which(core.setup, "setup"), floors: new Set(which(core.floors, "floors")), admin: new Set(which(core.admin, "admin")), addon };
+}
+
+/** The modes of panelTabs' tables that this user may open. */
+export const allowed = ({ modes, admin }, isAdmin) => (isAdmin ? modes : modes.filter(([id]) => !admin.has(id)));
+
+/** This mode when it is one of these, else the one to show in its place: Live, the first when Live is not one of
+ * them (an add-on's tab for administrators took its place), or null when there is none. */
+export const shown = (mode, modes) => [mode, "live", modes[0]?.[0]].find((want) => modes.some(([id]) => id === want)) ?? null;
+
+/** An error as text for the page, whatever was thrown. */
+export function said(err) {
+  try { return String(err?.message || err); } catch { return "an error that cannot be shown"; }
+}
+
+// Each tab's tag name, as a promise: kept for the page, as an element is defined only once.
+const tags = new WeakMap();
+
+/** The tag name of a tab's element (tabs() gives the tab), loaded once for the page. A load that failed is forgotten,
+ * so the next opening of the tab tries again. */
+export function tabTag(tab, ctx, defined = (tag) => customElements.get(tag)) {
+  if (!tags.has(tab)) {
+    const asked = (async () => {
+      const tag = await tab.load(ctx);
+      if (!text(tag) || !defined(tag)) throw new Error(`no element is defined as ${said(tag)}`);
+      return tag;
+    })();
+    tags.set(tab, asked);
+    asked.catch(() => { if (tags.get(tab) === asked) tags.delete(tab); });
+  }
+  return tags.get(tab);
 }

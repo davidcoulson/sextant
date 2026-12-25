@@ -20,7 +20,7 @@ import { signalColour, distanceColour, SextantMap, thingColor, thingHue, stalene
 import { sharedStyles, widgetStyles, fmtAge, fmtNum, toast, confirmAsync, ensureHaComponents, uiSelect, uiButton, callWS, sortFloors, thingName, proxyName, fmtLen, fmtSpeed, classIcon, pronounsFor, uiIconButton, uiSegmented, uiMenu, expertMode, setExpertMode, isImperial, mapOverlayStyles, renderScaleBar, signalLegend, mapUrlFor, retryWait, loadLayout, subscribePositions } from "./sextant-ui.js";
 import { personGroups, petBattery, PET_CLASSES } from "./sextant-groups.js";
 import { spotInRoom, askStrimmer } from "./sextant-occupancy-data.js";
-import { panelTabs } from "./sextant-addons.js";
+import { panelTabs, allowed, shown, tabTag, said } from "./sextant-addons.js";
 
 // What this page is running: the version of the files it was loaded from
 // (sextant-version.js), not the one in its URL - see that file.
@@ -112,7 +112,7 @@ class SextantPanel extends LitElement {
     this._mode = (() => { try { const m = localStorage.getItem("sextant.mode") || "live"; return MODE_ALIASES[m] || m; } catch { return "live"; } })();
     this._expert = expertMode();
     // The remembered page may be an add-on's that has not registered yet: Live until it does (_onAddons).
-    if (!this._modes().some(([id]) => id === this._mode)) { this._awaited = this._mode; this._mode = "live"; }
+    if (!this._modes().some(([id]) => id === this._mode)) { this._awaited = this._mode; this._mode = shown("live", this._modes()); }
     this._data = null;
     this._positions = { positions: [], offline_receivers: [], stamp: 0 };
     this._now = Date.now() / 1000;
@@ -153,8 +153,9 @@ class SextantPanel extends LitElement {
     // Here, not connectedCallback: hass can arrive later, and with a new connection after a re-login.
     if (changed.has("hass")) askStrimmer(this.hass?.connection);
     // A page remembered in this browser may be one this user cannot open (an
-    // admin used it last): Live instead, as the tabs offer.
-    if (changed.has("hass") && this.hass?.user && !this._modes().some(([id]) => id === this._mode)) this._mode = "live";
+    // admin used it last): Live instead, as the tabs offer. At every render, not only when hass changes: an
+    // add-on's tab for administrators can take the place of the open page, or of Live itself, at any time.
+    if (this.hass?.user) this._mode = shown(this._mode, this._modes());
   }
 
   updated(changed) {
@@ -219,8 +220,7 @@ class SextantPanel extends LitElement {
   _tabs() { return panelTabs({ modes: MODES, setup: SETUP_MODES, floors: FLOOR_MODES, admin: ADMIN_MODES }); }
 
   _modes() {
-    const { modes, admin } = this._tabs();
-    return (this._isAdmin() ? modes : modes.filter(([id]) => !admin.has(id))).filter(([id]) => this._expert || !EXPERT_MODES.includes(id));
+    return allowed(this._tabs(), this._isAdmin()).filter(([id]) => this._expert || !EXPERT_MODES.includes(id));
   }
 
   /** An add-on registered: draw its tab, and open it if it is the remembered page and nobody has picked another. */
@@ -245,7 +245,7 @@ class SextantPanel extends LitElement {
 
   async _setMode(target) {
     const { mode: wanted, thing } = typeof target === "string" ? { mode: target } : (target || {});
-    const mode = this._modes().some(([id]) => id === wanted) ? wanted : "live";
+    const mode = shown(wanted, this._modes());
     if (this._mode === "edit" && mode !== "edit" && !(await this._mayLeaveEdit(`Leave the floor plan`))) return;
     this._awaited = null;
     this._mode = mode;
@@ -433,6 +433,8 @@ class SextantPanel extends LitElement {
 
   _renderMode() {
     if (!this._data && !this._error) return html`<div class="empty">Loading…</div>`;
+    // Every page this user had is now an add-on's tab for administrators.
+    if (!this._mode) return html`<div class="empty">No page of Sextant is open to you. Ask an administrator.</div>`;
     const tab = this._tabs().addon.get(this._mode);
     if (tab) {
       return html`<sextant-addon-tab .tab=${tab} .expert=${this._expert} .hass=${this.hass} .data=${this._data} .floor=${this._floor} .narrow=${this.narrow}
@@ -2493,9 +2495,6 @@ class SextantLive extends LitElement {
   `];
 }
 
-// Each add-on tab's tag name, as a promise: kept for the page, as an element is defined only once.
-const addonTags = new WeakMap();
-
 /** The page of an add-on's tab: loads it, and passes on what the panel gives its own pages. */
 class SextantAddonTab extends LitElement {
   static properties = {
@@ -2511,21 +2510,25 @@ class SextantAddonTab extends LitElement {
 
   willUpdate(changed) {
     if (changed.has("tab")) this._open(this.tab);
-    if (this._page) Object.assign(this._page, { hass: this.hass, data: this.data, floor: this.floor, expert: this.expert, narrow: this.narrow });
+    if (!this._page) return;
+    try {   // the element is the add-on's, and so are its setters
+      Object.assign(this._page, { hass: this.hass, data: this.data, floor: this.floor, expert: this.expert, narrow: this.narrow });
+    } catch (err) { this._failed(this.tab, err); }
   }
 
   async _open(tab) {
     this._page = this._error = null;
     try {
-      if (!addonTags.has(tab)) addonTags.set(tab, (async () => tab.load({ lit, ui }))());
-      const tag = await addonTags.get(tab);
-      if (!customElements.get(tag)) throw new Error(`no element is defined as ${tag}`);
+      const tag = await tabTag(tab, { lit, ui });
       if (this.tab === tab) this._page = document.createElement(tag);
-    } catch (err) {
-      addonTags.delete(tab);   // opening the tab again tries again
-      console.error(`sextant add-on tab ${tab.id}`, err);
-      if (this.tab === tab) this._error = `The ${tab.label} page did not load: ${err?.message || err}`;
-    }
+    } catch (err) { this._failed(tab, err); }
+  }
+
+  _failed(tab, err) {
+    try { console.error(`sextant add-on tab ${tab.id}`, err); } catch { /* an error that cannot be printed */ }
+    if (this.tab !== tab) return;
+    this._page = null;
+    this._error = `The ${tab.label} page did not load: ${said(err)}`;
   }
 
   render() { return this._page || html`<div class="empty">${this._error || "Loading…"}</div>`; }
