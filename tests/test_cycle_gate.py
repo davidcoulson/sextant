@@ -401,6 +401,33 @@ def test_out_gets_the_outputs_only_from_the_gate_s_own_folder_also_when_it_is_st
     assert not list(kept.glob("*.new")) and {stat.S_IMODE(path.stat().st_mode) for path in kept.iterdir()} == {0o600}
 
 
+def test_an_out_that_cannot_be_written_is_refused_before_anything_is_played(versions, recorded, tmp_path):  # noqa: F811
+    kept = tmp_path / "kept"
+    kept.mkdir(mode=0o500)
+    done = versions()(recorded[0], "--out", kept)
+    assert done.returncode == 4 and "--out cannot be written" in done.stderr and "base" not in done.stdout, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("head, code, why", [("", 0, ""), ("\nraise SystemExit(7)\n", 4, "the head run failed (exit 7)")], ids=["verdict", "refusal"])
+def test_a_file_that_cannot_be_copied_to_out_is_named_and_changes_no_outcome(versions, recorded, tmp_path, head, code, why):  # noqa: F811
+    kept, name = tmp_path / "kept", recorded[0].name
+    (kept / f"{name}-base.jsonl" / "in the way").mkdir(parents=True)
+    done = versions(head=head)(recorded[0], "--ticks", 12, "--out", kept)
+    assert done.returncode == code and why in done.stderr, done.stdout + done.stderr
+    assert f"{name}-base.jsonl could not be" in done.stderr and str(kept) not in done.stderr
+    assert {f"{name}-base.jsonl.screen", f"{name}-head.jsonl.screen"} <= {path.name for path in kept.iterdir()}
+    assert not list(kept.glob("*.new"))
+
+
+def test_an_earlier_output_does_not_stay_beside_the_screen_of_a_run_that_left_none(versions, recorded, tmp_path):  # noqa: F811
+    kept, name = tmp_path / "kept", recorded[0].name
+    kept.mkdir()
+    (kept / f"{name}-head.jsonl").write_text("of an earlier gate")
+    done = versions(head="\nCONTRACT = 99\n", module="world")(recorded[0], "--out", kept)
+    assert done.returncode == 4 and (kept / f"{name}-head.jsonl.screen").exists(), done.stdout + done.stderr
+    assert not (kept / f"{name}-head.jsonl").exists()
+
+
 def test_two_recordings_in_one_command(versions, recorded, tmp_path):  # noqa: F811
     other = shutil.copytree(recorded[0], tmp_path / "other")
     done = versions(head=_each_cycle("hass.states.get('sensor.x')"))(recorded[0], other)
@@ -702,7 +729,8 @@ def test_an_engine_error_before_the_restart_is_said_with_the_verdict(versions, r
     assert "ENGINE ERRORS in the base's run up to tick 40" in done.stdout and "Robin" not in done.stdout + done.stderr
 
 
-def test_damage_only_the_base_s_run_up_to_the_restart_comes_by_gives_no_verdict(versions, recorded, tmp_path):  # noqa: F811
+def _damaged_before_the_restart(recorded, tmp_path):
+    """A copy of the recording with one damaged answer that only a run up to a restart at 40 asks for."""
     recording = shutil.copytree(recorded[0], tmp_path / "rec")
     (path,) = recording.glob("*.jsonl.*")
     texts = unpacked(path).splitlines(keepends=True)
@@ -716,5 +744,12 @@ def test_damage_only_the_base_s_run_up_to_the_restart_comes_by_gives_no_verdict(
                   if lines[at]["n"] == "bermuda.async_get_readings" and 4 < (lines[at]["i"] or 0) < 20 and lines[after]["v"] != {"same": True})
     texts[broken] = texts[broken].replace('"v":{', '"v":{{', 1)
     path.write_bytes((cycle_log.zstd if path.suffix == ".zst" else gzip).compress("".join(texts).encode()))
-    done = versions()(recording, "--restart-at", 40, "--ticks", 50)
-    assert done.returncode == 4 and "an answer of bermuda.async_get_readings" in done.stderr, done.stdout + done.stderr
+    return recording
+
+
+@pytest.mark.parametrize("saved", [True, False], ids=["and saved", "and saved nothing"])
+def test_damage_only_the_base_s_run_up_to_the_restart_comes_by_gives_no_verdict(versions, recorded, tmp_path, saved):  # noqa: F811
+    recording = _damaged_before_the_restart(recorded, tmp_path)
+    gate = versions() if saved else versions(base=_saves("out['things'] = {}"), module="runtime")
+    done = gate(recording, "--restart-at", 40, "--ticks", 50)
+    assert done.returncode == 4 and "the recording is DAMAGED: an answer of bermuda.async_get_readings" in done.stderr, done.stdout + done.stderr

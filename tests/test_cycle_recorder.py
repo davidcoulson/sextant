@@ -472,7 +472,7 @@ def test_stop_closes_the_recording_without_a_reload(tmp_path, monkeypatch, bermu
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("waiting_for", ["window", "header"])
+@pytest.mark.parametrize("waiting_for", ["window", "readers", "header"])
 def test_a_stop_while_the_recording_is_opening_leaves_nothing_recording(tmp_path, monkeypatch, bermuda, waiting_for):
     async def scenario():
         hass, call, _reloads = await _service(tmp_path, monkeypatch)
@@ -493,8 +493,10 @@ def test_a_stop_while_the_recording_is_opening_leaves_nothing_recording(tmp_path
             return answer
 
         monkeypatch.setattr(cycle_recorder.Store, "async_load", slow_load)
-        if waiting_for == "header":
-            hass.async_add_executor_job = lambda fn, *args: held(executor(fn, *args))
+        attached, record = [], world.record
+        monkeypatch.setattr(world, "record", lambda sink: (attached.append(sink), record(sink)))
+        job = {"readers": "_readers", "header": "_create"}.get(waiting_for)
+        hass.async_add_executor_job = lambda fn, *args: held(executor(fn, *args)) if fn.__name__ == job else executor(fn, *args)
         opening = asyncio.create_task(cycle_recorder.async_open(hass, "1.2.3"))
         await reached.wait()
         stopping = asyncio.create_task(call(stop=True))   # it waits for the opening to notice it
@@ -502,6 +504,7 @@ def test_a_stop_while_the_recording_is_opening_leaves_nothing_recording(tmp_path
         gate.set()
         await opening
         await stopping
+        assert attached == []   # not even until the queued stop got the lock
         assert world.mode == "off" and cycle_recorder.DATA not in hass.data and hass.bus.listeners == []
         assert not hass._store_backing[_WINDOW]
         # And the stop is spent: the next start records.

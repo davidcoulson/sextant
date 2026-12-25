@@ -337,6 +337,12 @@ def _groups(saved: dict) -> dict:
     return dict(groups)
 
 
+def _lost(damage) -> str:
+    """Why `damage` lines leave nothing to decide by, or nothing if they are only of the recording's end."""
+    lost = [line for line in damage if not line["last"]]
+    return "the recording is " + " ".join(map(damaged, lost)) if lost else ""
+
+
 def _saved_by(recording: str, code, restart: int, work: str) -> tuple:
     """What the base has saved before tick `restart`: its folder, what to say of it with the verdict, and its `damage` lines,
     for an answer that is damaged shows only to a run that asks for it. The folder is in `work`, wherever the outputs go:
@@ -350,11 +356,12 @@ def _saved_by(recording: str, code, restart: int, work: str) -> tuple:
     with open(os.path.join(folder, "before.jsonl"), encoding="utf-8") as f:
         damage = [line for line in map(json.loads, f) if line["k"] == "damage"]
     state = Path(stores, f"{STORES['store.runtime']}.json")
+    lost = _lost(damage)   # it may be why nothing was saved
     if not state.exists():
-        raise Refused(f"--restart-at {restart}: the base had saved no state by then, so there is nothing to restore")
+        raise Refused(lost or f"--restart-at {restart}: the base had saved no state by then, so there is nothing to restore")
     saved = json.loads(state.read_text(encoding="utf-8"))
     if not saved["things"]:
-        raise Refused(f"--restart-at {restart}: what the base had saved by then holds no things, so there is nothing to restore")
+        raise Refused(lost or f"--restart-at {restart}: what the base had saved by then holds no things, so there is nothing to restore")
     groups = sorted(_groups(saved).items())
     said = [f"SAVED by the base before tick {restart}, entries by group: " + ", ".join(f"{name} {n}" for name, n in groups if n)
             + ". Any other group is not tested."]
@@ -367,17 +374,26 @@ def _saved_by(recording: str, code, restart: int, work: str) -> tuple:
 
 
 def _export(paths, folder: str) -> None:
-    """Copy those of `paths` that are there into `folder`, each in its place whole: another gate may be writing to it too."""
+    """Copy each of `paths` into `folder`, in its place whole: another gate may be writing to it too. Where a run left
+    a screen and no output, an earlier output there goes, or it would pass for this run's. A file that fails is named
+    and the rest go on: what was found stands."""
     for path in paths:
-        if os.path.exists(path):
-            fd, new = tempfile.mkstemp(dir=folder, suffix=".new")   # its owner's alone, and a name of its own
-            try:
-                with os.fdopen(fd, "wb") as to, open(path, "rb") as f:
-                    shutil.copyfileobj(f, to)
-                os.replace(new, os.path.join(folder, os.path.basename(path)))
-            finally:
-                if os.path.exists(new):
-                    os.unlink(new)
+        kept = os.path.join(folder, os.path.basename(path))
+        try:
+            if os.path.exists(path):
+                fd, new = tempfile.mkstemp(dir=folder, suffix=".new")   # its owner's alone, and a name of its own
+                try:
+                    with os.fdopen(fd, "wb") as to, open(path, "rb") as f:
+                        shutil.copyfileobj(f, to)
+                    os.replace(new, kept)
+                finally:
+                    if os.path.exists(new):
+                        os.unlink(new)
+            elif os.path.exists(f"{path}.screen") and os.path.exists(kept):
+                os.unlink(kept)
+        except OSError as err:
+            print(f"cycle_gate: --out: {os.path.basename(path)} could not be written ({type(err).__name__}); "
+                  "what is there by that name is not of this run", file=sys.stderr)
 
 
 def _outputs(recording: str, folder: str) -> list:
@@ -402,7 +418,11 @@ def gate(args, work: str) -> int:
     if args.out and any(Path(args.out).resolve().is_relative_to(Path(recording).resolve()) for recording in args.recordings):
         raise Refused("--out is inside a recording")
     if args.out:
-        os.makedirs(args.out, mode=0o700, exist_ok=True)
+        try:   # found out now, not after an hour of playing
+            os.makedirs(args.out, mode=0o700, exist_ok=True)
+            tempfile.TemporaryFile(dir=args.out).close()
+        except OSError as err:
+            raise Refused(f"--out cannot be written ({type(err).__name__})") from None
     codes = [None if args.self else _base_code(args.base, work), None]
     options = [] if args.ticks is None else ["--ticks", str(args.ticks)]
     results, excused, left_out, beside = set(), Counter(), 0, []
@@ -419,8 +439,8 @@ def gate(args, work: str) -> int:
                 _export([path for out in _outputs(recording, work) for path in (out, f"{out}.screen")], args.out)
         found = Comparison(outputs, args.allow, strict=args.self)
         found.damage.update((line["what"], line) for line in damage)
-        if lost := [line for line in found.damage.values() if not line["last"]]:
-            raise Refused("the recording is " + " ".join(map(damaged, lost)))
+        if lost := _lost(found.damage.values()):
+            raise Refused(lost)
         if not (found.kinds.keys() | found.left_out.keys()) - {*QUESTIONS, "unknown"}:
             raise Refused("neither run published anything: nothing was compared")
         print("\n".join(found.text(args.show_values)), flush=True)
@@ -450,7 +470,7 @@ def main() -> int:
     parser.add_argument("--ticks", type=int, help="stop both runs after this many ticks and pushes")
     parser.add_argument("--restart-at", type=int, metavar="N", help="compare what both sides make of a restart at this tick, from what the base had saved")
     parser.add_argument("--show-values", action="store_true", help="print the differing lines whole: they say where people were")
-    parser.add_argument("--out", metavar="folder", help="keep the outputs here, as <recording>-base.jsonl and -head.jsonl, with what each run said (.screen)")
+    parser.add_argument("--out", metavar="folder", help="keep the outputs here, as <recording>-base.jsonl and -head.jsonl, with what each run said (.screen); where a run left no output, an earlier one there is removed")
     args = parser.parse_args()
     if args.self and args.allow:
         parser.error("--self excuses nothing: leave out --allow")

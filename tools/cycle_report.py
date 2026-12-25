@@ -191,6 +191,7 @@ def _compare(reader, run, began: int, last: int, complete) -> dict:
                 ours.says(held["e"], state)
             elif held["k"] == "entity" and held["op"] == "remove":
                 ours.says(held["e"], None)
+                behind.pop(held["e"], None)
             elif held["k"] in unanswered:
                 asks, questions, in_ticks = unanswered[held["k"]][held["n"]]
                 asks.append(held.get("asks"))

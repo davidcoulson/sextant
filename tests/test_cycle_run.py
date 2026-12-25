@@ -28,6 +28,7 @@ from test_cycle_log import unpacked
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import cycle_run  # noqa: E402
+import cycle_run  # noqa: E402
 import cycle_standin  # noqa: E402
 
 TICKS = 60
@@ -921,6 +922,16 @@ def test_a_restarted_run_says_where_it_began(recorded, dumped, played, tmp_path)
     assert not [line for line in played[1] if line["k"] == "from"]
 
 
+def test_an_engine_that_fails_to_load_leaves_the_bytecode_folder_as_it_was(monkeypatch):
+    def fails(name):
+        raise SyntaxError(name)
+    monkeypatch.setattr(cycle_run.importlib, "import_module", fails)
+    monkeypatch.setattr(sys, "pycache_prefix", "as it was")
+    with pytest.raises(SyntaxError):
+        cycle_run._load_engine(None, print)
+    assert sys.pycache_prefix == "as it was"
+
+
 def test_bytecode_of_an_earlier_edit_is_not_run(recorded, tmp_path):
     # An edit of the same size in the same second: Python takes the bytecode of the one before for its own.
     code = _engine_copy(tmp_path)
@@ -928,7 +939,8 @@ def test_bytecode_of_an_earlier_edit_is_not_run(recorded, tmp_path):
     plain = world.read_text()
     world.write_text(plain + "\nCONTRACT = 98\n")
     then = world.stat()
-    py_compile.compile(str(world))
+    # By its time, whatever SOURCE_DATE_EPOCH would have it be.
+    py_compile.compile(str(world), invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
     world.write_text(plain + "\nCONTRACT = 99\n")
     os.utime(world, ns=(then.st_atime_ns, then.st_mtime_ns))
     done, _out = run_recording(recorded[0], tmp_path / "out.jsonl", "--code", code)

@@ -363,6 +363,14 @@ def test_a_name_the_house_takes_back_later_counts_as_unplaced_from_then_on(tmp_p
     assert out["entities"]["unplaced"] == {"device_tracker": unplaced - 1}
 
 
+def test_a_removed_entity_is_no_longer_where_the_fix_had_it(tmp_path):
+    tracker, at = "device_tracker.robin_sextant", {"latitude": 1.0, "longitude": 2.0, "gps_accuracy": 10}
+    lines = [_said(1, tracker, latitude=1.0, longitude=2.0, location_accuracy=10, location_name=None),
+             {"k": "entity", "i": 3, "op": "remove", "e": tracker}, {"k": "miss", "i": 9, "n": "zones", "a": []}, END]
+    out = _json(*_pair(tmp_path, {0: {tracker: ("home", at)}, 2: {tracker: ("Work", at)}}, lines))
+    assert out["entities"]["unplaced"] == {}
+
+
 def test_the_run_is_read_from_one_file_whatever_takes_its_place_meanwhile(tmp_path, monkeypatch):
     lines = [_said(1, ROOM, state="Kitchen"), {"k": "miss", "i": 9, "n": "zones", "a": []}, END]
     recording, run = _pair(tmp_path, {0: {ROOM: "Kitchen"}}, lines)
