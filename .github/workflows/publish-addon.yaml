@@ -41,6 +41,11 @@ jobs:
     name: Build and publish
     runs-on: ubuntu-latest
     environment: addons
+    # One publish of an add-on at a time; the next one waits. A dry run has a group of its own: as the newest in
+    # line it could take a waiting publish's place.
+    concurrency:
+      group: ${{ inputs.dry_run && github.run_id || inputs.addon }}
+      cancel-in-progress: false
     steps:
       - name: Check the inputs
         env:   # as data: never pasted into the script
@@ -82,15 +87,22 @@ jobs:
         run: |
           [ -n "$GH_TOKEN" ] || { echo "::error::The secret ADDON_PUBLISH_TOKEN is missing from the environment addons"; exit 1; }
           repo="davidcoulson/${ADDON//_/-}"
+          commit="$(git rev-parse HEAD)"   # of Sextant, which the tree was built from
           export GIT_TERMINAL_PROMPT=0
           gh auth setup-git   # git asks gh for the token, so it is in no URL and no file
           git clone --quiet "https://github.com/$repo.git" install \
             || { echo "::error::Cannot read $repo: does it exist, and does the token cover it?"; exit 1; }
           cd install
           # By number, field by field: 2026.12.10.1 is newer than 2026.12.9.1.
-          newest="$(git tag | grep -E '^[0-9]+(\.[0-9]+)+$' | sort -V | tail -n 1)"
-          if [ "$VERSION" = "$newest" ] || [ "$(printf '%s\n' "$newest" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+          is_last() { [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]; }
+          newest="$({ git tag | grep -E '^[0-9]+(\.[0-9]+)+$' || true; } | sort -V | tail -n 1)"
+          if [ "$VERSION" = "$newest" ] || ! is_last "$VERSION" "$newest"; then
             echo "::error::$VERSION is not newer than $newest, which $repo has already"; exit 1
+          fi
+          # A publish that stopped between the push and the release has no tag yet. The same version may finish it.
+          pushed="$(jq -r .version "custom_components/$ADDON/manifest.json" 2> /dev/null || true)"
+          if [[ "$pushed" =~ ^[0-9]+(\.[0-9]+)+$ ]] && ! is_last "$VERSION" "$pushed"; then
+            echo "::error::$VERSION is older than $pushed, which was pushed to $repo but not released"; exit 1
           fi
           # Everything but .github is replaced, so a file the add-on dropped goes from here too.
           git rm -rq --ignore-unmatch -- . ':!.github'
@@ -99,7 +111,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # Nothing to commit when an earlier try pushed and then failed to release.
-          git diff --cached --quiet || git commit -qm "Sextant $VERSION"
+          # release.yaml reads Source-Commit, to tell whether the add-on has changed since.
+          git diff --cached --quiet || git commit -qm "Sextant $VERSION" -m "Source-Commit: $commit"
           git push --quiet origin HEAD
           gh release create "$VERSION" "../build/$ADDON.zip" -R "$repo" --target "$(git rev-parse HEAD)" \
             --title "$VERSION" --notes "Built from https://github.com/davidcoulson/sextant/releases/tag/$VERSION"

@@ -79,17 +79,20 @@ touches `frontend/` needs a page reload, not a Home Assistant restart; the
 panel asks for a restart only when the Python sources on disk differ from
 the ones that were loaded.
 
-The same workflow then publishes each add-on in `addons/` that changed since
-the previous release, or that has no release yet, to its own install
+The same workflow then publishes each add-on in `addons/` to its own install
 repository (`sextant_pets_toybox` to `davidcoulson/sextant-pets-toybox`), with
-the same version. An add-on whose `MIN_SEXTANT` is newer than the release is
-refused, and so is a version no newer than the install repository's newest. If a
-publish fails, Sextant's own release stands: run the failed job again, or run
-"Publish an add-on" by hand from the release's tag. A pre-release publishes no
-add-on. The next release does not make up for either when the add-on has not
-changed since the tag before it, so then publish it by hand. To see what
-would be published, run `tools/build_addon.sh sextant_pets_toybox <version>
-<new folder>`.
+the same version, unless nothing it is built from (its folder, `LICENSE` and
+`tools/build_addon.sh`) has changed since its newest release there. Each
+publish commit names the Sextant commit it was built from (`Source-Commit:`),
+and that is what the workflow compares with. An add-on whose `MIN_SEXTANT` is
+newer than the release is refused, and so is a version older than what the
+install repository holds, or one it has already released. If a publish fails,
+Sextant's own release stands: run the failed job again, or run "Publish an
+add-on" by hand from the release's tag. The same version finishes a publish
+that stopped between its push and its release. A pre-release publishes no
+add-on. The next release makes up for either. To see what would be published,
+run `tools/build_addon.sh sextant_pets_toybox <version> <new folder>`; it
+builds only files git tracks, so `git add` a new one first.
 
 While developing, the `sextant.reload_code` action (admins only) replaces
 that restart: it unloads Sextant, imports the Python files from disk again

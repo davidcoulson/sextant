@@ -52,10 +52,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0   # the previous tag, to compare with
+          fetch-depth: 0   # the commits the add-ons were published from
           persist-credentials: false
 
-      - name: Compare with the previous release
+      - name: Compare with what is published
         id: find
         env:
           TAG: ${{ github.event.release.tag_name }}   # as data: never pasted into the script
@@ -63,16 +63,24 @@ jobs:
           version="${TAG#v}"
           [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "Release tag $TAG is not a version"; exit 1; }
           export GIT_TERMINAL_PROMPT=0
-          previous="$(git describe --tags --abbrev=0 "refs/tags/$TAG^" || true)"
           addons=()
           for dir in addons/*/; do
             [ -d "$dir" ] || continue
             addon="$(basename "$dir")"
             [[ "$addon" =~ ^[a-z0-9_]+$ ]] || { echo "::error::A folder in addons/ is not an add-on's name"; exit 1; }
-            # Left out only when it is the same as in the previous release and its install repository has a release.
-            if [ -n "$previous" ] && git diff --quiet "refs/tags/$previous" "refs/tags/$TAG" -- "$dir" \
-              && git ls-remote --exit-code --tags "https://github.com/davidcoulson/${addon//_/-}.git" > /dev/null; then
-              echo "$addon: no change since $previous"
+            # The Sextant commit its newest release was built from. Of the release, not of the last push: a publish
+            # that stopped between the two is still to be made. Empty when there is none; reading it takes no token.
+            source=""
+            published="$(mktemp -d)"
+            if git clone --quiet --bare "https://github.com/davidcoulson/${addon//_/-}.git" "$published"; then
+              newest="$({ git -C "$published" tag | grep -E '^[0-9]+(\.[0-9]+)+$' || true; } | sort -V | tail -n 1)"
+              [ -z "$newest" ] || source="$(git -C "$published" log -1 --grep='^Source-Commit: ' \
+                --format='%(trailers:key=Source-Commit,valueonly)' "refs/tags/$newest" --)"
+            fi
+            # Left out only when nothing it is built from has changed since that commit.
+            if [[ "$source" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$source" "refs/tags/$TAG" \
+              && git diff --quiet "$source" "refs/tags/$TAG" -- "$dir" LICENSE tools/build_addon.sh; then
+              echo "$addon: no change since $newest"
             else
               echo "$addon: to publish"
               addons+=("$addon")

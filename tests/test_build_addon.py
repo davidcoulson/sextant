@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import textwrap
 import zipfile
@@ -106,6 +107,132 @@ def test_the_brand_images_are_the_cores():
     assert "icon.png" in mine and mine == cores
 
 
+def test_only_what_git_tracks_is_built(tmp_path):
+    """Built by hand, whatever lies in the add-on's folder would be published with it."""
+    repo = tmp_path / "repo"
+    ignored = shutil.ignore_patterns("__pycache__", ".pytest_cache")
+    for part in ("addons", "tools"):
+        shutil.copytree(REPO / part, repo / part, ignore=ignored)
+    shutil.copy(REPO / "LICENSE", repo)
+    for args in (["init", "-q"], ["add", "-A"]):
+        subprocess.run(["git", *args], cwd=repo, check=True)
+    package = repo / "addons" / ADDON / "custom_components" / ADDON
+    (package / ".env").write_text("SECRET=1")
+    (package / "notes.txt").write_text("mine")
+    (package / "frontend/scratch.js").write_text("mine")
+    (package / "__pycache__").mkdir()
+    (package / "__pycache__/x.pyc").write_text("")
+    (repo / "addons" / ADDON / ".env").write_text("SECRET=1")
+    done = subprocess.run(["tools/build_addon.sh", ADDON, VERSION, str(tmp_path / "tree")], cwd=repo, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    built = {str(p.relative_to(tmp_path / "tree")) for p in (tmp_path / "tree").rglob("*") if p.is_file()}
+    tracked = subprocess.run(["git", "ls-files", "custom_components"], cwd=repo / "addons" / ADDON, check=True, capture_output=True, text=True)
+    assert built == {*tracked.stdout.split(), "hacs.json", "LICENSE", "README.md"}
+    with zipfile.ZipFile(tmp_path / f"{ADDON}.zip") as made:
+        assert not {".env", "notes.txt", "frontend/scratch.js"} & set(made.namelist())
+
+
+class _Publisher:
+    """The workflows' own scripts, against a local install repository, a local Sextant and a stand-in for gh."""
+
+    def __init__(self, tmp_path):
+        self.root, self.remote = tmp_path, tmp_path / "sextant-pets-toybox.git"
+        (tmp_path / "bin").mkdir()
+        (tmp_path / "bin/gh").write_text(f'''#!/bin/sh
+echo "$*" >> "{tmp_path}/gh.log"
+case "$*" in "release create"*)
+  [ ! -e "{tmp_path}/gh-fails" ] || exit 1
+  git --git-dir="{self.remote}" tag "$3" ;;
+esac
+''')
+        (tmp_path / "bin/gh").chmod(0o755)
+        (tmp_path / "gh.log").write_text("")
+        self.env = {**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}", "HOME": str(tmp_path),
+                    "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"), "ADDON": ADDON, "GH_TOKEN": "none"}
+        for name, value in (("init.defaultBranch", "main"), ("user.name", "t"), ("user.email", "t@example.com"),
+                            (f"url.file://{tmp_path}/.insteadOf", "https://github.com/davidcoulson/")):
+            self.git("config", "--global", name, value)
+        self.sextant = tmp_path / "sextant"
+        (self.sextant / "addons" / ADDON).mkdir(parents=True)
+        (self.sextant / "tools").mkdir()
+        self.git("init", "-q", cwd=self.sextant)
+        self.change(f"addons/{ADDON}/code", "LICENSE", "tools/build_addon.sh")
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.root, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def change(self, *paths):
+        """A commit in Sextant that changes these files."""
+        for path in paths:
+            with (self.sextant / path).open("a") as file:
+                file.write("x")
+        self.git("add", "-A", cwd=self.sextant)
+        self.git("commit", "-qm", "change", cwd=self.sextant)
+
+    def make_install_repository(self, *tags, manifest=None):
+        self.git("init", "-q", "--bare", str(self.remote))
+        self.git("clone", "-q", str(self.remote), "seed")
+        seed = self.root / "seed"
+        (seed / ".github").mkdir()
+        (seed / ".github/kept").write_text("theirs")
+        (seed / "stale").write_text("old")
+        if manifest:
+            self.write_manifest(seed, manifest)
+        self.git("add", "-A", cwd=seed)
+        self.git("commit", "-qm", "seed", cwd=seed)
+        for tag in tags:
+            self.git("tag", tag, cwd=seed)
+        self.git("push", "-q", "--tags", "origin", "HEAD", cwd=seed)
+
+    def write_manifest(self, tree, version):
+        path = tree / "custom_components" / ADDON / "manifest.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"version": version}))
+
+    def run(self, workflow, step, **env):
+        """A step's script, with pipefail too: a workflow gets that by naming its shell."""
+        text = workflow.read_text().split(f"- name: {step}\n")[1].split("        run: |\n")[1]
+        script = textwrap.dedent(re.match(r"(?: {10}.*\n|\n)+", text)[0])
+        return subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=self.sextant, env={**self.env, **env}, capture_output=True, text=True)
+
+    def publish(self, version):
+        for left in ("install", "build"):   # each run of the workflow starts clean
+            shutil.rmtree(self.sextant / left, ignore_errors=True)
+        tree = self.sextant / "build/tree"
+        tree.mkdir(parents=True)
+        self.write_manifest(tree, version)
+        (tree / "new").write_text((self.sextant / "addons" / ADDON / "code").read_text())
+        done = self.run(PUBLISH, "Push the tree and create the release", VERSION=version)
+        for left in ("install", "build"):
+            shutil.rmtree(self.sextant / left, ignore_errors=True)
+        return done
+
+    def to_publish(self, version):
+        """What the release of this version finds to publish."""
+        self.git("tag", version, cwd=self.sextant)
+        output = self.root / "output"
+        output.write_text("")
+        done = self.run(RELEASE, "Compare with what is published", TAG=version, GITHUB_OUTPUT=str(output))
+        assert done.returncode == 0, done.stderr
+        found = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert found["version"] == version
+        return json.loads(found["addons"])
+
+    def files(self):
+        return self.git("ls-tree", "-r", "--name-only", "HEAD", cwd=self.remote).split()
+
+    def released(self):
+        return re.findall(r"^release create (\S+)", (self.root / "gh.log").read_text(), re.M)
+
+
+@pytest.fixture
+def publisher(tmp_path):
+    return _Publisher(tmp_path)
+
+
+BUILT = [".github/kept", f"custom_components/{ADDON}/manifest.json", "new"]
+
+
 @pytest.mark.parametrize(("version", "tags", "newest"), [
     ("2026.12.10.1", [], None),   # the first publish
     ("2026.12.10.1", ["2026.12.9.1", "nightly"], None),
@@ -113,43 +240,82 @@ def test_the_brand_images_are_the_cores():
     ("2026.12.10.1", ["2026.12.10.1"], "2026.12.10.1"),
     ("2026.12.10", ["2026.12.10.1"], "2026.12.10.1"),
 ])
-def test_only_a_newer_version_is_pushed(tmp_path, version, tags, newest):
-    """The publishing step's own script, against a local install repository and a stand-in for gh."""
-    def git(*args, cwd=tmp_path):
-        return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout
-
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin/gh").write_text(f'#!/bin/sh\necho "$*" >> "{tmp_path}/gh.log"\n')
-    (tmp_path / "bin/gh").chmod(0o755)
-    env = {**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}", "HOME": str(tmp_path), "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"),
-           "ADDON": ADDON, "VERSION": version, "GH_TOKEN": "none"}
-    git("config", "--global", "init.defaultBranch", "main")
-    git("config", "--global", "user.name", "t")
-    git("config", "--global", "user.email", "t@example.com")
-    git("config", "--global", f"url.file://{tmp_path}/.insteadOf", "https://github.com/davidcoulson/")
-    remote = tmp_path / "sextant-pets-toybox.git"
-    git("init", "-q", "--bare", str(remote))
-    git("clone", "-q", str(remote), "seed")
-    (tmp_path / "seed/.github").mkdir()
-    (tmp_path / "seed/.github/kept").write_text("theirs")
-    (tmp_path / "seed/stale").write_text("old")
-    git("add", "-A", cwd=tmp_path / "seed")
-    git("commit", "-qm", "seed", cwd=tmp_path / "seed")
-    for tag in tags:
-        git("tag", tag, cwd=tmp_path / "seed")
-    git("push", "-q", "--tags", "origin", "HEAD", cwd=tmp_path / "seed")
-    (tmp_path / "build/tree").mkdir(parents=True)
-    (tmp_path / "build/tree/new").write_text("new")
-
-    step = PUBLISH.read_text().split("- name: Push the tree and create the release\n")[1]
-    script = textwrap.dedent(step.split("        run: |\n")[1])
-    done = subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
-    files = git("ls-tree", "-r", "--name-only", "HEAD", cwd=remote).split()
-    released = "release create" in (tmp_path / "gh.log").read_text()
+def test_only_a_newer_version_is_pushed(publisher, version, tags, newest):
+    publisher.make_install_repository(*tags)
+    done = publisher.publish(version)
     if newest is None:
         assert done.returncode == 0, done.stderr
-        assert files == [".github/kept", "new"] and released
+        assert publisher.files() == BUILT and publisher.released() == [version]
     else:
         assert done.returncode != 0
         assert f"{version} is not newer than {newest}" in done.stdout
-        assert files == [".github/kept", "stale"] and not released
+        assert publisher.files() == [".github/kept", "stale"] and publisher.released() == []
+
+
+def test_a_manifest_without_a_version_stops_nothing(publisher):
+    publisher.make_install_repository(manifest="none")
+    assert publisher.publish("2026.12.10.1").returncode == 0
+
+
+def test_a_publish_names_the_commit_it_was_built_from(publisher):
+    publisher.make_install_repository()
+    assert publisher.publish("2026.12.10.1").returncode == 0
+    trailer = publisher.git("log", "-1", "--format=%s|%(trailers:key=Source-Commit,valueonly)", cwd=publisher.remote)
+    assert trailer == f"Sextant 2026.12.10.1|{publisher.git('rev-parse', 'HEAD', cwd=publisher.sextant)}"
+
+
+def test_a_publish_that_pushed_but_did_not_release_is_finished_and_not_overtaken(publisher):
+    publisher.make_install_repository("2026.12.8.1")
+    (publisher.root / "gh-fails").touch()
+    assert publisher.publish("2026.12.10.1").returncode != 0
+    pushed = publisher.git("rev-parse", "HEAD", cwd=publisher.remote)
+    (publisher.root / "gh-fails").unlink()
+    (publisher.root / "gh.log").write_text("")
+    done = publisher.publish("2026.12.9.1")   # newer than every tag, older than what was pushed
+    assert done.returncode != 0 and "2026.12.9.1 is older than 2026.12.10.1" in done.stdout
+    assert publisher.released() == [] and publisher.git("rev-parse", "HEAD", cwd=publisher.remote) == pushed
+    done = publisher.publish("2026.12.10.1")   # the same again
+    assert done.returncode == 0, done.stderr
+    assert publisher.released() == ["2026.12.10.1"] and publisher.git("rev-parse", "HEAD", cwd=publisher.remote) == pushed
+
+
+def test_a_release_publishes_what_is_not_published_yet(publisher):
+    assert publisher.to_publish("2026.12.1.1") == [ADDON], "there is no install repository"
+    publisher.make_install_repository()
+    assert publisher.to_publish("2026.12.2.1") == [ADDON], "nothing was published"
+    assert publisher.publish("2026.12.2.1").returncode == 0
+    publisher.change("README.md")
+    assert publisher.to_publish("2026.12.3.1") == []
+    for number, path in enumerate((f"addons/{ADDON}/code", "LICENSE", "tools/build_addon.sh"), 4):
+        publisher.change(path)
+        assert publisher.to_publish(f"2026.12.{number}.1") == [ADDON], path
+        publisher.change("README.md")   # and still in the next release, when that one's publish failed or never ran
+        assert publisher.to_publish(f"2026.12.{number}.2") == [ADDON], path
+        assert publisher.publish(f"2026.12.{number}.2").returncode == 0
+        assert publisher.to_publish(f"2026.12.{number}.3") == []
+
+
+def test_a_push_without_its_release_still_counts_as_unpublished(publisher):
+    publisher.make_install_repository()
+    assert publisher.publish("2026.12.1.1").returncode == 0
+    publisher.change(f"addons/{ADDON}/code")
+    (publisher.root / "gh-fails").touch()
+    assert publisher.publish("2026.12.2.1").returncode != 0
+    assert publisher.to_publish("2026.12.3.1") == [ADDON]
+
+
+def test_an_add_on_published_from_elsewhere_is_published_again(publisher):
+    """Its recorded commit is not one the release was made from: no comparison says what is in it."""
+    publisher.make_install_repository()
+    publisher.git("switch", "-qc", "side", cwd=publisher.sextant)
+    publisher.change("README.md")
+    assert publisher.publish("2026.12.1.1").returncode == 0
+    publisher.git("switch", "-q", "main", cwd=publisher.sextant)
+    assert publisher.to_publish("2026.12.2.1") == [ADDON]
+
+
+def test_a_publish_waits_for_the_one_before_it():
+    job = PUBLISH.read_text().split("\njobs:\n")[1]
+    # A dry run has a group of its own: as the newest in line it could take a waiting publish's place.
+    assert ("\n    concurrency:\n      group: ${{ inputs.dry_run && github.run_id || inputs.addon }}"
+            "\n      cancel-in-progress: false\n") in job
