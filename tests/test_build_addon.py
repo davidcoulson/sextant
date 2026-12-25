@@ -449,11 +449,13 @@ def test_an_interrupted_publish_is_finished(publisher, step, later):
     assert output.read_text() == f"commit={made}\n"
 
 
-def test_a_published_release_without_its_zip_is_repaired(publisher):
+@pytest.mark.parametrize("assets", [[], [{"name": f"{ADDON}.zip", "state": "starter"}]], ids=["none", "half an upload"])
+def test_a_published_release_without_its_zip_is_repaired(publisher, assets):
     publisher.make_install_repository()
     assert publisher.publish("2026.12.10.1").returncode == 0
     made = publisher.git("rev-parse", "main", cwd=publisher.remote)
-    publisher.releases([{"tag_name": "2026.12.10.1", "draft": False, "assets": []}])
+    publisher.releases([{"tag_name": "2026.12.10.1", "draft": False, "assets": assets}])
+    (publisher.root / "asset.zip").unlink()
     assert publisher.publish("2026.12.10.1").returncode == 0
     complete(publisher, "2026.12.10.1", made)
 
@@ -682,7 +684,10 @@ def test_the_workflow_chooses_the_newest_full_release(publisher):
         assert publisher.choose("", dry_run)[1] == f"commit={commits['2026.12.5.1']}\nref=2026.12.5.1\n"
     assert publisher.choose("", "true")[1] == "ref=2026.12.5.1\n"
     assert publisher.choose("2026.12.4.1")[1] == f"commit={commits['2026.12.4.1']}\nref=2026.12.4.1\n"
-    for version in ("2026.12.6.1", "2026.012.4.1", "2026.12.04.1", "2026.12.4.01"):   # no such tag; not a version as we write it
+    padded = ("2026.012.4.1", "2026.12.04.1", "2026.12.4.01")   # tags that are there, but not versions as we write them
+    for version in padded:
+        publisher.git("tag", version, cwd=publisher.sextant)
+    for version in ("2026.12.6.1", *padded):   # the first is no tag
         done, output = publisher.choose(version)
         assert done.returncode != 0 and output == "", version
     done, output = publisher.choose("pets-toybox")
