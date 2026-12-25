@@ -1,0 +1,14 @@
+{
+  "domain": "sextant_pets_toybox",
+  "name": "Sextant Pets Toybox",
+  "after_dependencies": ["sextant"],
+  "codeowners": ["@davidcoulson"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http"],
+  "documentation": "https://github.com/davidcoulson/sextant",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/davidcoulson/sextant/issues",
+  "single_config_entry": true,
+  "version": "0.0.0"
+}

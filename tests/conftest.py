@@ -12,6 +12,8 @@ import json
 import os
 import sys
 import types
+from collections import namedtuple
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -141,6 +143,7 @@ class FakeEntityEntry:
 class FakeEntityRegistry:
     def __init__(self):
         self.entities = {}
+        self.states = {}   # entity id -> its state's attributes, for a test that loads and unloads entities
 
     def add(self, entity_id, platform="sextant", unique_id=None, device_id=None):
         self.entities[entity_id] = FakeEntityEntry(entity_id, platform, unique_id, device_id)
@@ -159,6 +162,18 @@ class FakeEntityRegistry:
         if new_entity_id:
             entry.entity_id = new_entity_id
         self.entities[entry.entity_id] = entry
+        return entry
+
+    def async_get_entity_id(self, domain, platform, unique_id):
+        return next((e.entity_id for e in self.entities.values() if e.entity_id.startswith(f"{domain}.")
+                     and (e.platform, e.unique_id) == (platform, unique_id)), None)
+
+    def async_update_entity_platform(self, entity_id, new_platform, *, new_config_entry_id):
+        # A removed entity's state stays as "restored" while its registry entry is there; any other is a loaded one's.
+        if not self.states.get(entity_id, {"restored": True}).get("restored"):
+            raise ValueError("Only entities that haven't been loaded can be migrated")
+        entry = self.entities[entity_id]
+        entry.platform, entry.config_entry_id = new_platform, new_config_entry_id
         return entry
 
 
@@ -210,7 +225,8 @@ def _install_homeassistant_stubs():
     ))
     _module("homeassistant")
     components = _module("homeassistant.components")
-    _module("homeassistant.components.http", HomeAssistantView=object)
+    _module("homeassistant.components.http", HomeAssistantView=object,
+            StaticPathConfig=namedtuple("StaticPathConfig", "url_path path cache_headers", defaults=[True]))
 
     async def _async_register_panel(*a, **k):
         return None
@@ -226,13 +242,16 @@ def _install_homeassistant_stubs():
         "homeassistant.components.frontend",
         async_register_built_in_panel=lambda *a, **k: None,
         async_remove_panel=lambda *a, **k: None,
+        add_extra_js_url=lambda *a, **k: None,
+        remove_extra_js_url=lambda *a, **k: None,
     )
     helpers = _module("homeassistant.helpers")
     # `from homeassistant.helpers.storage import Store` — expose the submodule
     # on its parent (as done for panel_custom above).
     helpers.storage = sys.modules["homeassistant.helpers.storage"]
     _module("homeassistant.helpers.event", async_track_state_change_event=lambda *a, **k: None,
-            async_track_time_interval=lambda *a, **k: (lambda: None))
+            async_track_time_interval=lambda *a, **k: (lambda: None),
+            async_track_time_change=lambda *a, **k: (lambda: None))
     # The repairs registry: {(domain, issue_id): the create call's keywords} in hass.data.
     _module(
         "homeassistant.helpers.issue_registry",
@@ -298,7 +317,8 @@ def _install_homeassistant_stubs():
         "homeassistant.core", HomeAssistant=object, ServiceCall=object, callback=lambda f: f,
         ServiceResponse=dict, SupportsResponse=types.SimpleNamespace(NONE="none", ONLY="only", OPTIONAL="optional"),
     )
-    _module("homeassistant.exceptions", HomeAssistantError=_translated_error(), Unauthorized=type("Unauthorized", (Exception,), {"__init__": lambda self, **kw: Exception.__init__(self, kw)}))
+    error = _translated_error()
+    _module("homeassistant.exceptions", HomeAssistantError=error, ConfigEntryNotReady=type("ConfigEntryNotReady", (error,), {}), PlatformNotReady=type("PlatformNotReady", (error,), {}), Unauthorized=type("Unauthorized", (Exception,), {"__init__": lambda self, **kw: Exception.__init__(self, kw)}))
     # `from homeassistant.helpers import config_validation as cv` reads the
     # attribute off the parent package (like panel_custom above).
     helpers.config_validation = _module(
@@ -327,7 +347,8 @@ def _install_homeassistant_stubs():
     _module("homeassistant.helpers.translation", async_invalidate_translations=lambda hass, integrations: None)
     # Enough of the sensor platform for sensor.py to import (sensor tests
     # exercise the cache/creation logic, never HA's entity machinery).
-    _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {}),  # a class, so RestoreEntity can follow it in an MRO
+    _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {
+                "unique_id": property(lambda self: getattr(self, "_attr_unique_id", None))}),  # a class, so RestoreEntity can follow it in an MRO
             SensorStateClass=types.SimpleNamespace(MEASUREMENT="measurement"),
             SensorDeviceClass=types.SimpleNamespace(BATTERY="battery"))
     _module("homeassistant.components.binary_sensor", BinarySensorEntity=type("BinarySensorEntity", (), {}),
@@ -385,7 +406,7 @@ def _install_homeassistant_stubs():
             PERCENTAGE="%", EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"),
             EVENT_HOMEASSISTANT_STOP="homeassistant_stop",
             EVENT_HOMEASSISTANT_FINAL_WRITE="homeassistant_final_write")
-    _module("homeassistant.util", slugify=lambda s: s)
+    _module("homeassistant.util", slugify=lambda s: s, dt=_module("homeassistant.util.dt", now=lambda: datetime.now().astimezone()))
     _module("homeassistant.util.unit_conversion", DistanceConverter=_FakeDistanceConverter)
     _module(
         "voluptuous",

@@ -139,7 +139,7 @@ def test_a_remover_takes_out_only_its_own_registration(tmp_path):
     assert calls == ["once", "twice", "twice"]
 
 
-def test_a_pass_calls_them_after_its_push_and_a_quiet_pass_does_not(tmp_path, monkeypatch):
+def test_a_pass_calls_them_after_its_push(tmp_path, monkeypatch):
     async def scenario():
         hass, _bermuda, _asked = await house.open_house(tmp_path, monkeypatch)
         await house.start(hass)
@@ -156,17 +156,45 @@ def test_a_pass_calls_them_after_its_push_and_a_quiet_pass_does_not(tmp_path, mo
         errors = sextant._cycle_error_at
         assert not await sextant._cycle_once(hass)
         assert order == ["push", "bad", "good"] and sextant._cycle_error_at == errors
+        await cycle_recorder.async_close(hass)
 
-        async def at_once(_secs, result=None):
-            pass
+    asyncio.run(scenario())
 
+
+@pytest.mark.parametrize("tracked", [set(), {"phone"}], ids=["no devices", "too few readings"])
+def test_a_pass_with_too_little_to_solve_calls_them_once_after_the_core_s_sensors(tmp_path, monkeypatch, tracked):
+    async def scenario():
+        hass, _bermuda, _asked = await house.open_house(tmp_path, monkeypatch)
+        await house.start(hass)
+        hass.data["sextant"]["api"] = api.SextantApi(hass)
         monkeypatch.setattr(sextant.bermuda_source, "async_get_readings", lambda hass, **_kw: {})
-        for tracked in (set(), {"phone"}):   # no devices, then too few readings
-            monkeypatch.setattr(sextant.bermuda_source, "async_get_tracked_device_prefixes", lambda hass, t=tracked: t)
+        monkeypatch.setattr(sextant.bermuda_source, "async_get_tracked_device_prefixes", lambda hass: tracked)
+        order = []
+
+        def noted(name, real):
+            def call(*args):
+                result = real(*args)
+                order.append(name)
+                return result
+            return call
+
+        async def slept(secs, result=None):
+            order.append(secs)
+
+        async def quiet_pass():
+            order.clear()
             with monkeypatch.context() as quiet:
-                quiet.setattr(sextant.asyncio, "sleep", at_once)
+                quiet.setattr(sextant.asyncio, "sleep", slept)
                 assert await sextant._cycle_once(hass) is True
-        assert order == ["push", "bad", "good"]
+            return list(order)
+
+        for name in ("_update_people", "_maintain_dead_issues"):
+            monkeypatch.setattr(sextant, name, noted(name, getattr(sextant, name)))
+        sextant.async_dispatcher_connect(hass, sextant.SIGNAL_BPS_UPDATE, lambda _payload: order.append("push"))
+        # With no add-on: as it always was.
+        assert await quiet_pass() == ["_update_people", "_maintain_dead_issues", 10]
+        api.get(hass).after_cycle(lambda: order.append("add-on"))
+        assert await quiet_pass() == ["_update_people", "add-on", "_maintain_dead_issues", 10]
         await cycle_recorder.async_close(hass)
 
     asyncio.run(scenario())
@@ -296,3 +324,44 @@ def test_the_core_takes_the_sensors_back_when_an_add_ons_entry_is_removed(tmp_pa
         stop()
     changed("REMOVED", ADDON_TOYBOX)
     assert reloads == ["entry-1"]
+
+
+def test_an_add_on_removed_during_the_core_s_code_reload_schedules_nothing_yet(tmp_path, monkeypatch):
+    async def register_panel(_hass, **_kw):
+        pass
+
+    monkeypatch.setattr(sextant.panel_custom, "async_register_panel", register_panel)
+    hass = _full_hass(tmp_path, entry := _Entry())
+    reloads = []
+    hass.config_entries.async_schedule_reload = reloads.append
+    asyncio.run(sextant.async_setup_entry(hass, entry))
+    hass.data["sextant_reloading"] = True
+    sextant.async_dispatcher_send(hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange.REMOVED,
+                                  types.SimpleNamespace(entry_id="toybox", domain=ADDON_TOYBOX, state=ConfigEntryState.NOT_LOADED))
+    assert reloads == []
+    assert hass.data[sextant._RELOAD_OWED] is True   # reload_code schedules it when it is done
+    asyncio.run(sextant.async_unload_entry(hass, entry))
+
+
+def test_a_failing_callback_warns_once_until_it_works_again(tmp_path, caplog):
+    hass = _with_layout(tmp_path, {})
+    broken = [True]
+
+    def board():
+        if broken:
+            raise ValueError("Socks moved 12 minutes")
+
+    api.get(hass).after_cycle(board)
+    api.get(hass).after_cycle(lambda: None)
+    warnings = lambda: [r for r in caplog.records if r.levelname == "WARNING"]  # noqa: E731
+    with caplog.at_level("INFO", logger=api.__name__):
+        for _ in range(3):
+            api.run_after_cycle(hass)
+        assert len(warnings()) == 1
+        assert __name__ in caplog.text and "Socks" not in caplog.text   # whose it is, and none of its values
+        broken.clear()
+        api.run_after_cycle(hass)
+        broken.append(True)
+        for _ in range(2):
+            api.run_after_cycle(hass)
+    assert len(warnings()) == 2

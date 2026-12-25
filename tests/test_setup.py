@@ -119,7 +119,7 @@ def test_setup_and_unload_round_trip(tmp_path, monkeypatch):
 
     hass.data["sextant_trackers"], hass.data["sextant_tracker_add"] = {"jack": object()}, object()   # as the tracker platform leaves them
     assert run(sextant.async_unload_entry(hass, entry)) is True
-    assert entry.unloaded == [["sensor", "binary_sensor", "switch", "device_tracker", "button"]] and len(entry.on_unload) == 5   # options, config entry changes, Bermuda reload, robot (source listener + timer), and Marketplace repair listeners
+    assert entry.unloaded == [["sensor", "binary_sensor", "switch", "device_tracker", "button"]] and len(entry.on_unload) == 6   # options, config entry changes, Bermuda reload, Home Assistant started, robot (source listener + timer), and Marketplace repair listeners
     assert hass.tasks[-1].cancelled and hass.tasks[-2].cancelled
     for key in ("sextant_initialized", "sextant_sensors", "sextant_add_entities", "sextant_update_task", "sextant_radar_task",
                 "sextant_trackers", "sextant_tracker_add"):

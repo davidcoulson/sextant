@@ -57,7 +57,7 @@ except ImportError:  # very old shapely
 from asyncio import wait_for, TimeoutError
 
 from .const import INVALID_RANGE_M
-from .const import DOMAIN, DEFAULT_UPDATE_INTERVAL, FAMILY, FIT_ATTRIBUTES, OPTION_SHOW_SIDEBAR_PANEL, OPTION_UPDATE_INTERVAL
+from .const import ADDON_NAMES, DOMAIN, DEFAULT_UPDATE_INTERVAL, FAMILY, FIT_ATTRIBUTES, OPTION_SHOW_SIDEBAR_PANEL, OPTION_UPDATE_INTERVAL
 from .calibration import (
     DUMP_DEVICES_TIMEOUT_S,
     _scanner_token,
@@ -2809,6 +2809,7 @@ async def _cycle_once(hass):
         if not unique_values:
             _LOGGER.info("There are no devices present to track, sleep 10 seconds")
             _update_people(hass)
+            api_mod.run_after_cycle(hass)
             _maintain_dead_issues(hass)
             bermuda_source.hold(hass, False)   # not through the backoff
             await asyncio.sleep(10)
@@ -2820,6 +2821,7 @@ async def _cycle_once(hass):
             for ent in heard_now & set(unique_values):
                 _last_seen[ent] = {**(_last_seen.get(ent) or {}), "updated": time.time()}
             _update_people(hass)
+            api_mod.run_after_cycle(hass)
             _maintain_dead_issues(hass)
             bermuda_source.hold(hass, False)   # not through the backoff
             await asyncio.sleep(10)
@@ -11412,6 +11414,10 @@ async def reload_code(hass, context=None, domain=FAMILY[0]) -> None:
         fire(True)
     finally:
         hass.data.pop(f"{prefix}_reloading", None)
+        # An add-on's entry was removed meanwhile (_on_entry_change): its sensors may still need making.
+        if not addon and hass.data.pop(_RELOAD_OWED, None):
+            for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+                hass.config_entries.async_schedule_reload(entry.entry_id)
 
 
 def _call_again(addon: str) -> str:
@@ -11442,10 +11448,24 @@ def _refuse_unsettled(hass, addon: str) -> None:
         raise HomeAssistantError(f"{addon} is being set up or unloaded; try again in a moment", translation_domain=DOMAIN, translation_key="addon_busy", translation_placeholders={"integration": addon})
 
 
-async def _start_addon(hass, addon: str, entries, integration) -> None:
+async def _unload_platforms(hass, entry, platforms) -> bool:
+    """Unload what a failed setup had forwarded already: Home Assistant never does. False when one would not go."""
+    ok = True
+    for platform in platforms:
+        try:
+            cleaned = await hass.config_entries.async_forward_entry_unload(entry, platform)
+        except ValueError:  # that platform never got set up
+            continue
+        except Exception:  # noqa: BLE001
+            cleaned = False
+        ok = ok and cleaned
+    return ok
+
+
+async def _start_addon(hass, addon: str, entries, integration, platforms) -> None:
     """Reload an add-on none of whose entries is running: there is no working code to keep or to go back to."""
     package, domain, root = _package_of(addon)
-    _forget_code(hass, package, domain)   # before any await: the caller has just checked the entries' states
+    dropped = _forget_code(hass, package, domain)   # before any await: the caller has just checked the entries' states
     hass.data[DATA_INTEGRATIONS][domain] = integration   # as in _reload_code_once, but with no old one to put back
     async_invalidate_translations(hass, {domain})
     version = await hass.async_add_executor_job(requires.read_manifest_version, root / "manifest.json")
@@ -11455,6 +11475,15 @@ async def _start_addon(hass, addon: str, entries, integration) -> None:
         error.version = version   # for the hot_reload event: no running module tells it
         return error
 
+    from homeassistant.const import Platform  # noqa: PLC0415  (the test stubs have none)
+    had = {name.rpartition(".")[2] for _cache, name, _module in dropped}   # the failed version may have had one more
+    platforms = dict.fromkeys((*platforms, *(platform.value for platform in Platform if platform.value in had)))
+    stuck = [entry.title for entry in entries
+             if entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY)
+             and not await _unload_platforms(hass, entry, platforms)]
+    if stuck:
+        hass.data[f"{addon}_reload_blocked"] = True   # the old version's entities may still be there
+        raise failed(f": what the failed setup of {', '.join(stuck)} left behind did not unload. Restart Home Assistant")
     try:
         await hass.async_add_import_executor_job(_import_code, package)
     except Exception as err:
@@ -11508,7 +11537,7 @@ async def _reload_code_once(hass, addon: str | None = None) -> None:
     if addon:
         _refuse_unsettled(hass, addon)   # again: the rescan took a while
         if not hass.config_entries.async_loaded_entries(domain):
-            await _start_addon(hass, addon, entries, integration)
+            await _start_addon(hass, addon, entries, integration, addon_platforms)
             return
     if not (loaded := hass.config_entries.async_loaded_entries(domain)):
         # Nothing is running, so an earlier reload failed: Home Assistant
@@ -11569,15 +11598,8 @@ async def _reload_code_once(hass, addon: str | None = None) -> None:
                     # This module is the old code; the new code may have forwarded platforms the old one lacks.
                     new_platforms = getattr(sys.modules.get(__name__), "_PLATFORMS", ())
                     platforms = dict.fromkeys((*_PLATFORMS, *new_platforms))
-                for platform in platforms:
-                    try:
-                        cleaned = await hass.config_entries.async_forward_entry_unload(entry, platform)
-                    except ValueError:  # that platform never got set up
-                        continue
-                    except Exception:  # noqa: BLE001
-                        cleaned = False
-                    if not cleaned and entry.title not in stuck_platforms:
-                        stuck_platforms.append(entry.title)
+                if not await _unload_platforms(hass, entry, platforms) and entry.title not in stuck_platforms:
+                    stuck_platforms.append(entry.title)
             try:
                 ok = await hass.config_entries.async_unload(entry.entry_id)
             except Exception:  # noqa: BLE001 - e.g. OperationNotAllowed for FAILED_UNLOAD
@@ -11632,6 +11654,8 @@ async def _reload_code_once(hass, addon: str | None = None) -> None:
 
 # The version this module's code is, read at import (which runs in the import executor).
 _CODE_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text())["version"]
+# In hass.data while an add-on's entry was removed during a reload_code: _on_entry_change sets it, reload_code acts on it last.
+_RELOAD_OWED = "sextant_reload_owed"
 
 
 def _addon_version(hass, addon: str) -> str | None:
@@ -12084,6 +12108,27 @@ async def _check_bermuda(hass) -> None:
         _LOGGER.exception("Could not check the installed Bermuda")
 
 
+async def _check_addon(hass, addon: str, started: bool = False) -> None:
+    """Say in Repairs when an add-on has an entry but is not running: nobody makes its sensors then."""
+    issue_id = f"addon_not_running_{addon}"
+    try:
+        entries = hass.config_entries.async_entries(addon)
+        if not entries or any(e.state is ConfigEntryState.LOADED for e in entries):
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
+            return
+        installed = addon in await async_get_custom_components(hass)
+        # Only what does not come right by itself. In between, at a start or a reload, the notice stays as it is.
+        # `started`: Home Assistant has just started, so one whose code is still not loaded could not be imported.
+        failed = not installed or (started and addon not in hass.config.components)
+        if all(e.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY, ConfigEntryState.MIGRATION_ERROR)
+               or (e.state is ConfigEntryState.NOT_LOADED and (e.disabled_by or failed)) for e in entries):
+            ir.async_create_issue(hass, DOMAIN, issue_id, is_fixable=False, severity=ir.IssueSeverity.WARNING,
+                                  translation_key="addon_not_running" if installed else "addon_files_missing",
+                                  translation_placeholders={"name": ADDON_NAMES[addon]})
+    except Exception:  # only a notice: never fail setup over it
+        _LOGGER.exception("Could not check whether %s is running", addon)
+
+
 async def async_setup_entry(hass, entry):
     """Set the integration from a configuration entry"""
     _LOGGER.info("async_setup_entry called")
@@ -12091,9 +12136,22 @@ async def async_setup_entry(hass, entry):
     await cycle_recorder.async_open(hass, _CODE_VERSION)
     await _start_engine(hass)
 
+    waited = set()   # the add-on entries whose last setup had to wait
+
+    def _check_addon_soon(addon: str, started: bool = False) -> None:
+        entry.async_create_background_task(hass, _check_addon(hass, addon, started), f"sextant check {addon}")
+
     @callback
     def _on_entry_change(change, changed) -> None:
         """Any integration's config entry was added, removed or changed state."""
+        if changed.domain in FAMILY[1:]:
+            if changed.state is ConfigEntryState.LOADED:
+                waited.discard(changed.entry_id)
+            # One wait is no failure yet: Home Assistant tries again after five seconds, or once it has started.
+            if changed.state is ConfigEntryState.SETUP_RETRY and changed.entry_id not in waited:
+                waited.add(changed.entry_id)
+            else:
+                _check_addon_soon(changed.domain)
         if changed.domain == "bermuda":
             # Not halfway through a load: that changes no verdict, and Bermuda's own code reload has dropped its
             # modules there, so asking for its API would import them on the event loop.
@@ -12103,7 +12161,10 @@ async def async_setup_entry(hass, entry):
         elif change is ConfigEntryChange.REMOVED and changed.domain in FAMILY[1:]:
             # Its sensors are the core's again, and a setup makes them. Home Assistant says this last, with the
             # add-on's registry entries already gone, so their names are free. Its code may be gone too: it cannot ask.
-            hass.config_entries.async_schedule_reload(entry.entry_id)
+            if hass.data.get("sextant_reloading"):   # in the middle of reload_code, which would then fail: it does this last
+                hass.data[_RELOAD_OWED] = True
+            else:
+                hass.config_entries.async_schedule_reload(entry.entry_id)
 
     # Before the platforms: the sensor platform asks what the add-ons own, and must hear of one removed after that.
     entry.async_on_unload(async_dispatcher_connect(hass, config_entries.SIGNAL_CONFIG_ENTRY_CHANGED, _on_entry_change))
@@ -12123,6 +12184,20 @@ async def async_setup_entry(hass, entry):
     entry.async_on_unload(hass.bus.async_listen("hot_reload", _on_hot_reload))
     # In the background: neither setup nor Home Assistant's start waits for it.
     entry.async_create_background_task(hass, _check_bermuda(hass), "sextant check bermuda")
+    for addon in FAMILY[1:]:
+        # One that is waiting may be waiting for this very setup: its next try decides.
+        if retrying := [e.entry_id for e in hass.config_entries.async_entries(addon) if e.state is ConfigEntryState.SETUP_RETRY]:
+            waited.update(retrying)
+        else:
+            _check_addon_soon(addon)
+
+    @callback
+    def _on_started(event) -> None:
+        for addon in FAMILY[1:]:
+            if not waited.intersection(e.entry_id for e in hass.config_entries.async_entries(addon)):   # those have their own next try
+                _check_addon_soon(addon, started=True)
+
+    entry.async_on_unload(hass.bus.async_listen("homeassistant_started", _on_started))
 
     """Set up Sextant from a config entry."""
     ok = await async_setup(hass, entry)

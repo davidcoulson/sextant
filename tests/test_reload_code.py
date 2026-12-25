@@ -515,7 +515,7 @@ class _FamilyEntries:
     """Config entries of several integrations; setting one up imports that integration's package."""
 
     def __init__(self, packages):
-        self.packages, self.entries, self.calls, self.forwarded = packages, [], [], []
+        self.packages, self.entries, self.calls, self.forwarded, self.scheduled = packages, [], [], [], []
 
     def async_entries(self, domain, include_ignore=True, include_disabled=True):
         return [e for e in self.entries if e.domain == domain and (include_disabled or not getattr(e, "disabled_by", None))]
@@ -555,6 +555,9 @@ class _FamilyEntries:
     async def async_forward_entry_unload(self, entry, platform):
         self.forwarded.append((entry.entry_id, platform))
         return True
+
+    def async_schedule_reload(self, entry_id):
+        self.scheduled.append(entry_id)
 
 
 def _addon_fixture(tmp_path, monkeypatch):
@@ -841,6 +844,56 @@ def test_an_add_on_that_was_not_running_starts_on_the_new_code(tmp_path, monkeyp
     _core_untouched(house, before)
 
 
+FAILED = ["SETUP_ERROR", "SETUP_RETRY"]
+
+
+@pytest.mark.parametrize("state", FAILED)
+@pytest.mark.parametrize("new_version_has_it", [True, False])
+def test_what_a_failed_add_on_setup_left_is_unloaded_before_the_new_code_starts(tmp_path, monkeypatch, state, new_version_has_it):
+    house = _idle(tmp_path, monkeypatch, state)
+    calls_before = []
+    real = house.entries.async_forward_entry_unload
+
+    async def forward(entry, platform):
+        calls_before.append(list(house.entries.calls))
+        return await real(entry, platform)
+
+    house.entries.async_forward_entry_unload = forward
+    if not new_version_has_it:
+        house.root.joinpath("sensor.py").unlink()   # only the failed version's loaded module tells of it
+    house.call(integration=ADDON)
+    assert house.entries.forwarded == [("toy", "sensor")] and calls_before == [[]]
+    assert house.addon.state is sextant.ConfigEntryState.LOADED
+
+
+def test_a_platform_that_never_got_set_up_is_no_failure(tmp_path, monkeypatch):
+    house = _idle(tmp_path, monkeypatch, "SETUP_ERROR")
+    asked = []
+
+    async def forward(entry, platform):
+        asked.append(platform)
+        raise ValueError("Config entry was never loaded!")
+
+    house.entries.async_forward_entry_unload = forward
+    house.call(integration=ADDON)
+    assert asked == ["sensor"] and house.addon.state is sextant.ConfigEntryState.LOADED
+    assert f"{ADDON}_reload_blocked" not in house.hass.data
+
+
+def test_a_left_over_platform_that_will_not_unload_asks_for_a_restart(tmp_path, monkeypatch):
+    house = _idle(tmp_path, monkeypatch, "SETUP_ERROR")
+
+    async def forward(entry, platform):
+        return False
+
+    house.entries.async_forward_entry_unload = forward
+    with pytest.raises(sextant.HomeAssistantError, match="Toybox.*[Rr]estart Home Assistant"):
+        house.call(integration=ADDON)
+    assert house.hass.data[f"{ADDON}_reload_blocked"] is True
+    assert house.entries.calls == []
+    assert _said(house) == (False, "1.0.0", "1.1.0")
+
+
 @pytest.mark.parametrize("state", IDLE)
 def test_an_add_on_that_still_waits_is_no_failure(tmp_path, monkeypatch, state):
     house = _idle(tmp_path, monkeypatch, state)
@@ -869,7 +922,9 @@ def test_an_add_on_that_does_not_start_has_nothing_to_go_back_to(tmp_path, monke
         house.call(integration=ADDON)
     said = str(raised.value)
     assert said.startswith(f"{ADDON} is not running") and f"with integration: {ADDON}" in said
-    assert "previous code" not in said and "unchanged" not in said and house.entries.forwarded == []
+    assert "previous code" not in said and "unchanged" not in said
+    # Only what an earlier failed setup may have left is unloaded, never the failed code of this call.
+    assert house.entries.forwarded == ([] if state == "NOT_LOADED" else [("toy", "sensor")])
     if name != "__init__.py":
         assert "the log has the cause" in said and any(r.exc_info for r in caplog.records)
     assert sys.modules.get(PACKAGE) is not house.module   # the old code is not put back
@@ -989,6 +1044,81 @@ def test_an_add_on_waits_for_the_core_but_never_holds_it_up(tmp_path, monkeypatc
     monkeypatch.setattr(sextant, "_import_code", lambda package: importlib.import_module(package))
     house.call()   # the recorder's start is a core reload
     assert house.entries.calls == [("unload", "x"), ("setup", "x")]
+
+
+OWED = sextant._RELOAD_OWED
+
+
+def _core_house(tmp_path, monkeypatch):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(sextant, "_import_code", lambda package: importlib.import_module(package))
+    return house
+
+
+def _owe_during(house, name):
+    """The add-on's entry goes just after this step of the core's reload, and _on_entry_change notes it."""
+    real = getattr(house.entries, name)
+
+    async def step(entry_id):
+        result = await real(entry_id)
+        house.hass.data[OWED] = True
+        return result
+
+    setattr(house.entries, name, step)
+
+
+def test_a_reload_still_owed_at_the_end_is_scheduled_once(tmp_path, monkeypatch):
+    house = _core_house(tmp_path, monkeypatch)
+    _owe_during(house, "async_setup")
+    flags = []
+    monkeypatch.setattr(house.entries, "async_schedule_reload",
+                        lambda entry_id: (flags.append("sextant_reloading" in house.hass.data), house.entries.scheduled.append(entry_id)))
+    house.call()
+    assert house.hass.events[-1][1]["ok"] is True
+    assert house.entries.scheduled == ["x"] and flags == [False]
+    assert OWED not in house.hass.data
+
+
+def test_a_removal_before_the_reset_owes_nothing(tmp_path, monkeypatch):
+    house = _core_house(tmp_path, monkeypatch)
+    _owe_during(house, "async_unload")
+    house.call()
+    assert house.core.state is sextant.ConfigEntryState.LOADED   # by a setup that saw the entry gone
+    assert house.entries.scheduled == [] and OWED not in house.hass.data
+
+
+def test_an_owed_reload_survives_a_refused_code_reload(tmp_path, monkeypatch):
+    house = _core_house(tmp_path, monkeypatch)
+    (tmp_path / "reloadme" / "sub.py").write_text("VALUE = (\n")
+    real = sextant._syntax_error
+
+    def check(root):
+        house.hass.data[OWED] = True
+        return real(root)
+
+    monkeypatch.setattr(sextant, "_syntax_error", check)
+    with pytest.raises(sextant.HomeAssistantError, match="The running code is unchanged"):
+        house.call()
+    assert house.entries.calls == [] and house.entries.scheduled == ["x"]
+    assert OWED not in house.hass.data
+
+
+def test_a_core_that_is_not_loaded_is_not_reloaded_for_it(tmp_path, monkeypatch):
+    house = _core_house(tmp_path, monkeypatch)
+    _owe_during(house, "async_setup")
+    (tmp_path / "reloadme" / "__init__.py").write_text("def setup():\n    raise RuntimeError\n")
+    monkeypatch.setattr(sextant, "_restore_code", lambda *a: None)   # the old code does not set up again either
+    with pytest.raises(sextant.HomeAssistantError):
+        house.call()
+    assert house.core.state is sextant.ConfigEntryState.SETUP_ERROR
+    assert house.entries.scheduled == [] and OWED not in house.hass.data
+
+
+def test_an_add_ons_own_reload_leaves_the_cores_debt_alone(tmp_path, monkeypatch):
+    house = _addon_fixture(tmp_path, monkeypatch)
+    house.hass.data[OWED] = True
+    house.call(integration=ADDON)
+    assert house.entries.scheduled == [] and house.hass.data[OWED] is True
 
 
 def test_the_action_offers_every_integration_of_the_family():
