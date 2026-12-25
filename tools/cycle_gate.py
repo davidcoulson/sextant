@@ -14,7 +14,7 @@ How often the same one is asked is no difference, nor when an `untapped` one is 
 
 --allow leaves the lines whose key matches out of the comparison, on both sides, and says how many there were on each.
 A line's key is its kind, a space, and what it is about:
-    state <entity id>        entity <entity id>       (made or removed)
+    state <entity id>        entity <entity id>       (made, changed or removed)
     event <event>            call <domain>.<service>  issue <repair's id>
     signal <signal>          save <store key>
     miss <reader> <its arguments, a space between; one that is not text as JSON>

@@ -149,7 +149,7 @@ async def house(config_dir, monkeypatch, write):
                 if st is not None and (domain is None or st.entity_id.startswith(f"{domain}."))]
 
     hass.states = types.SimpleNamespace(get=lambda entity_id: by_id.get(entity_id) or machine.own.get(entity_id), async_all=all_states,
-                                        write=machine.write, async_remove=machine.async_remove)
+                                        write=machine.write, register=machine.register, async_remove=machine.async_remove)
 
     async def step(name, function, *args):
         await cycle_standin.step(hass, name, function, hass, *args)

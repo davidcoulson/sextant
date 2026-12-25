@@ -203,6 +203,32 @@ def test_a_changed_event_call_or_repair_fails_the_gate(versions, recorded, kind,
     assert "two" in done.stdout
 
 
+def _swapped(text, other):
+    def change(engine):
+        assert engine.count(text) == 1
+        return engine.replace(text, other)
+    return change
+
+
+HOLIDAY = 'hass.data["sextant_sensors"]["sensor.sextant_holiday"]'
+
+
+@pytest.mark.parametrize("module, head, domain", [
+    ("sensor", _swapped('_attr_unique_id = "sextant_position_accuracy"', '_attr_unique_id = "sextant_accuracy"'), "sensor"),
+    ("sensor", '\nSextantAccuracySensor._attr_native_unit_of_measurement = "ft"\n', "sensor"),
+    ("sensor", '\nSextantAccuracySensor._attr_device_class = "distance"\n', "sensor"),
+    ("binary_sensor", '\nSextantClassOccupancy._attr_device_class = "motion"\n', "binary_sensor"),   # made disabled
+    ("__init__", _each_cycle(f'{HOLIDAY}._attr_unique_id = "sextant_feast"; {HOLIDAY}.async_write_ha_state()'), "sensor"),   # in the middle of a run
+], ids=["unique id", "unit", "device class", "of a disabled one", "during the run"])
+def test_a_change_to_what_home_assistant_keeps_of_an_entity_fails_the_gate(versions, recorded, module, head, domain):  # noqa: F811
+    # The same write on both sides of the last one: only the id is to differ.
+    base = _each_cycle(f"{HOLIDAY}.async_write_ha_state()") if module == "__init__" else ""
+    done = versions(base, head, module)(recorded[0])
+    assert done.returncode == 1, done.stdout + done.stderr
+    differing = {line.split(" x ")[1] for line in done.stdout.splitlines() if " x " in line}
+    assert differing in ({f"+ entity {domain}", f"- entity {domain}"}, {f"+ entity {domain}"}), done.stdout
+
+
 @pytest.mark.parametrize("base, args, why", [
     ("\n__import__('os').kill(__import__('os').getpid(), 9)\n", (), "the base run was killed by signal 9"),
     ("\nraise SystemExit(7)\n", (), "the base run failed (exit 7)"),

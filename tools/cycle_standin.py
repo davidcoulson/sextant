@@ -32,6 +32,13 @@ from conftest import make_hass  # noqa: E402 - importing it also puts the stubbe
 # What an entity says of itself, as written in a `state` line.
 _SAID = ("native_value", "is_on", "state", "extra_state_attributes", "available", "latitude", "longitude",
          "location_accuracy", "location_name", "source_type", "icon", "entity_picture", "name")
+# What Home Assistant keeps or shows of it beside its state, that a class may give as a property. Whatever else it has
+# an `_attr_` for is written too (_kept). `_unrecorded_attributes` is what the house's history leaves out.
+_KEPT = ("unique_id", "device_info", "device_class", "state_class", "unit_of_measurement", "native_unit_of_measurement",
+         "suggested_unit_of_measurement", "suggested_display_precision", "options", "capability_attributes", "supported_features",
+         "entity_category", "entity_registry_enabled_default", "entity_registry_visible_default", "has_entity_name", "translation_key",
+         "translation_placeholders", "suggested_object_id", "attribution", "assumed_state", "force_update", "entity_description",
+         "_unrecorded_attributes")
 _UNSAID = object()
 _ADDRESS = re.compile(r" at 0x[0-9a-f]+")   # in an object's own text: another number in every process
 
@@ -70,6 +77,23 @@ def text(line) -> str:
 
 def sha(value) -> str:
     return hashlib.sha256(text(value).encode()).hexdigest()
+
+
+def _said(entity, keys) -> dict:
+    """What it says of each key: its own property, else the `_attr_` Home Assistant would read for it."""
+    said = {}
+    for key in keys:
+        for name in (key, f"_attr_{key}"):
+            if (value := getattr(entity, name, _UNSAID)) is not _UNSAID:
+                said[key] = value
+                break
+    return said
+
+
+def _kept(entity) -> dict:
+    """What is no part of its state. None is as good as not said."""
+    keys = {*_KEPT, *(name.removeprefix("_attr_") for name in dir(entity) if name.startswith("_attr_"))} - {*_SAID}
+    return {key: value for key, value in _said(entity, keys).items() if value is not None}
 
 
 def _error(where, err: BaseException) -> dict:
@@ -164,6 +188,13 @@ class _States:
 
     def __init__(self, hass, ask):
         self._hass, self._ask, self.own = hass, ask, {}
+        self._registered = {}   # entity id -> the text of what its last `entity` line said of _kept
+
+    def register(self, entity, op: str) -> None:
+        """An `entity` line. The name and the icon are in it because one made disabled has no `state` line."""
+        kept = _kept(entity)
+        self._registered[entity.entity_id] = text(kept)
+        self._hass.out({"k": "entity", "op": op, "e": entity.entity_id, "d": {**kept, **_said(entity, ("name", "icon"))}})
 
     def get(self, entity_id):
         if entity_id in self.own:
@@ -181,12 +212,11 @@ class _States:
         self._hass.out({"k": "entity", "op": "remove", "e": entity_id})
 
     def write(self, entity) -> None:
-        said = {}
-        for key in _SAID:   # its own property, else the `_attr_` Home Assistant would read for it
-            for name in (key, f"_attr_{key}"):
-                if (value := getattr(entity, name, _UNSAID)) is not _UNSAID:
-                    said[key] = value
-                    break
+        # The engine gives an entity another unique id when its room gets a namesake, and Home Assistant looks at the rest
+        # at every write too.
+        if self._registered.get(entity.entity_id) != text(_kept(entity)):
+            self.register(entity, "change")
+        said = _said(entity, _SAID)
         self._hass.out({"k": "state", "e": entity.entity_id, **said})
         # shortcut: its attributes are the entity's own; those Home Assistant adds (friendly_name, icon, a tracker's
         # source_type and coordinates) are left out. Add them when the engine comes to read one back.
@@ -301,11 +331,12 @@ class Entity:
 
 async def _add(hass, entities) -> None:
     for entity in entities:
-        if getattr(entity, "_attr_entity_registry_enabled_default", True) is False:
-            continue   # Home Assistant adds it only once someone enables it
         try:
+            if _kept(entity).get("entity_registry_enabled_default") is False:
+                hass.states.register(entity, "add")
+                continue   # Home Assistant registers it, and adds it only once someone enables it
             entity.hass = hass
-            hass.out({"k": "entity", "op": "add", "e": entity.entity_id})
+            hass.states.register(entity, "add")
             await entity.async_added_to_hass()
             entity.async_write_ha_state()
         except Exception as err:  # noqa: BLE001 - as Home Assistant does: the others are still added

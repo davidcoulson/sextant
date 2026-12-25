@@ -13,7 +13,8 @@ is no add-on interface object (no after-cycle callback runs), the robot timer se
 cycle interval is the default, not the configured one.
 
 The output is a JSON object a line, `i` the number of its tick and `k` its kind. What the engine published: `state`,
-`entity`, `event`, `call`, `issue`, `signal` and `save`. What went wrong: `error`. And what it asked and the recording did
+`entity` (made, changed or removed, with what Home Assistant keeps of it beside its state: its unique id, unit, device
+and the like), `event`, `call`, `issue`, `signal` and `save`. What went wrong: `error`. And what it asked and the recording did
 not answer for that tick: `miss` (it went on with a default) and `borrowed` (it got what a tick still at work read later:
 cycle_log.Reader.answer), one line for each question in a tick, with `asks`, how often it was asked there. They stand
 at the end of the tick, sorted, the misses first. `untapped` is what it asked of Home Assistant around the recording: a

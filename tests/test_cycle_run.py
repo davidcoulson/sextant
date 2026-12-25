@@ -2,6 +2,7 @@
 
 The scripted house (cycle_house.py) is lived once, in a process of its own with the hash seed the runner pins, on
 the same stand-in: its recording and what it published are what the runs below are held against."""
+import asyncio
 import copy
 import gzip
 import json
@@ -18,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from cycle_house import PHONE_ID
 from sextant import cycle_log, world
 from test_cycle_log import unpacked
 
@@ -257,6 +259,80 @@ def test_what_is_asked_around_the_door_is_answered_with_nothing_and_named_once(t
         "states.get light.hall", "services.has_service notify phone", "config_entries.async_entries bermuda",
         "entity_registry.entities", "config.components recorder")]
     assert set(hass.untapped.values()) == {3}
+
+
+def _added(tmp_path, *entities):
+    """(hass, the lines): the entities added to a stand-in, as a platform adds them."""
+    lines = []
+    hass = cycle_standin.build(tmp_path, lambda line: lines.append(json.loads(cycle_standin.text(line))))
+
+    async def add():
+        hass.add(entities)
+        await hass.drain()
+    asyncio.run(add())
+    return hass, lines
+
+
+class _Gauge(cycle_standin.Entity):
+    entity_id = "sensor.gauge"
+    _attr_name, _attr_icon, _attr_native_value = "Gauge", "mdi:gauge", 1
+    _attr_device_class = None   # as good as not said
+    _attr_native_unit_of_measurement, _attr_anything_new = "m", 3
+    _unrecorded_attributes = frozenset({"b", "a"})
+
+    def __init__(self, **said):
+        self._attr_device_info = {"identifiers": {("sextant", "gauge")}, "name": "Gauge"}
+        vars(self).update(said)
+
+    @property
+    def unique_id(self):
+        return "sextant_gauge"
+
+
+KEPT = {"unique_id": "sextant_gauge", "native_unit_of_measurement": "m", "anything_new": 3, "_unrecorded_attributes": ["a", "b"],
+        "device_info": {"identifiers": [["sextant", "gauge"]], "name": "Gauge"}, "name": "Gauge", "icon": "mdi:gauge"}
+
+
+def test_what_home_assistant_keeps_of_an_entity_is_written_when_it_is_added_and_when_it_changes(tmp_path):
+    gauge = _Gauge()
+    hass, lines = _added(tmp_path, gauge)
+    assert [line["k"] for line in lines] == ["entity", "state"] and lines[0] == {"k": "entity", "op": "add", "e": "sensor.gauge", "d": KEPT}
+    gauge._attr_native_value, gauge._attr_icon = 2, "mdi:gauge-full"   # what a state line has is no change of the rest
+    gauge.async_write_ha_state()
+    assert [line["k"] for line in lines[2:]] == ["state"]
+    gauge._attr_device_info["name"] = "Dial"   # in place: the line is of what was there when it was written
+    gauge.async_write_ha_state()
+    gauge.async_write_ha_state()
+    assert [line["k"] for line in lines[3:]] == ["entity", "state", "state"]
+    assert (lines[3]["op"], lines[3]["d"]["device_info"]["name"]) == ("change", "Dial")
+    gauge.entity_id = "sensor.dial"   # an entity given another id: Home Assistant adds it again under that
+    gauge.async_write_ha_state()
+    assert [(line["k"], line["e"]) for line in lines[6:]] == [("entity", "sensor.dial"), ("state", "sensor.dial")]
+
+
+def test_an_entity_made_disabled_is_registered_and_has_no_state(tmp_path):
+    off = _Gauge(_attr_entity_registry_enabled_default=False)
+    _hass, lines = _added(tmp_path, off)
+    assert lines == [{"k": "entity", "op": "add", "e": "sensor.gauge", "d": {**KEPT, "entity_registry_enabled_default": False}}] and off.hass is None
+
+
+def test_an_id_the_recorder_scrubs_is_written_as_its_stand_in_whatever_the_engine_makes_of_it(recorded, tmp_path):
+    code = _engine_copy(tmp_path)
+    with open(code / "sextant" / "sensor.py", "a") as f:   # no unique id holds one today
+        f.write("""
+_ensure = ensure_sensors_for_entity
+def ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors):
+    _ensure(hass, entity, sensors_cache, new_sensors)
+    for sensor in new_sensors:
+        if secret := (get_layout(hass).get("thing_ids") or {}).get(entity):
+            sensor._unique_id = f"room_{secret}"
+            sensor._attr_device_info["identifiers"] = {("sextant", secret)}
+""")
+    done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--code", code)
+    assert done.returncode == 0, done.stderr
+    ids = {line["d"]["unique_id"] for line in out if line["k"] == "entity" and line["e"].startswith("sensor.phone_")}
+    assert ids and all(re.fullmatch(r"room_h_[0-9a-f]{16}", uid) for uid in ids), "the changed engine did use it"
+    assert PHONE_ID not in (tmp_path / "out.jsonl").read_text().lower()
 
 
 def test_a_line_is_the_same_bytes_whatever_order_its_values_were_made_in():
