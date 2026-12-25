@@ -22,6 +22,21 @@ default: a line for each at the end of the run, with its `asks`. `untapped` is w
 line the first time, and one with the count `n` at the end of the run. Two are there in every run, with `n` 0: they are
 what a replay never has (NOT_PLAYED).
 
+Some reads of the entity and device registries stay `untapped` on purpose:
+- The device of a room's sensor (binary_sensor._device), asked again and again by link_room_areas: it only leads to an
+  area set in the registry. That it is asked so often is the replay's doing, where the device never appears.
+- The device a sensor hangs under (sensor.find_bermuda_via_device, and a robot's): it is not published, and the answer
+  would be a device id, which no recording may hold.
+- What tidies the registry and tells the engine nothing: the renames, the clean-up and the stale sweep in sensor.py,
+  prune_person_sensors, prune_person_trackers, and the orphans removed in binary_sensor.py and switch.py.
+- sensor.prune_sensors_for_untracked, which can reach the output, though rarely: the leftover states of a thing that is
+  no longer tracked are removed, as `entity` lines. Its answer names such things, whose ids the recorder's scrubber may
+  never have learned. So a replay does not show those lines.
+
+And what people do on the pages during a recording is not recorded: a Force Occupied switch, Release, location pins
+changed, the Wi-Fi heat map cleared. They change the engine's memory outside every tick, and a replay goes on without
+them. Only a change of the layout is there, in the recording's layout lines.
+
 The output holds rooms, positions and GPS fixes of real people. It goes only to --out, which only its owner can
 read; the screen gets counts. So does the folder the engine writes its own files to, which is deleted at the end
 unless --keep.
