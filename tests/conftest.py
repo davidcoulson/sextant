@@ -142,6 +142,7 @@ class FakeEntityEntry:
 class FakeEntityRegistry:
     def __init__(self):
         self.entities = {}
+        self.states = {}   # entity id -> its state's attributes, for a test that loads and unloads entities
 
     def add(self, entity_id, platform="sextant", unique_id=None, device_id=None):
         self.entities[entity_id] = FakeEntityEntry(entity_id, platform, unique_id, device_id)
@@ -160,6 +161,18 @@ class FakeEntityRegistry:
         if new_entity_id:
             entry.entity_id = new_entity_id
         self.entities[entry.entity_id] = entry
+        return entry
+
+    def async_get_entity_id(self, domain, platform, unique_id):
+        return next((e.entity_id for e in self.entities.values() if e.entity_id.startswith(f"{domain}.")
+                     and (e.platform, e.unique_id) == (platform, unique_id)), None)
+
+    def async_update_entity_platform(self, entity_id, new_platform, *, new_config_entry_id):
+        # A removed entity's state stays as "restored" while its registry entry is there; any other is a loaded one's.
+        if not self.states.get(entity_id, {"restored": True}).get("restored"):
+            raise ValueError("Only entities that haven't been loaded can be migrated")
+        entry = self.entities[entity_id]
+        entry.platform, entry.config_entry_id = new_platform, new_config_entry_id
         return entry
 
 

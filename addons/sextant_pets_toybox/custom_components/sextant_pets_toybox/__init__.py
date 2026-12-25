@@ -12,12 +12,13 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-from . import requires
+from . import handover, requires
 from .const import DOMAIN, INTERFACES, MIN_SEXTANT, PARENT, PARENT_NAME, PARENT_URL
 
 # The version this module's code is, read at import (which runs in the import executor).
 _CODE_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text())["version"]
 
+_PLATFORMS = ["sensor"]
 _HALFWAY = (ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS)
 
 
@@ -88,6 +89,13 @@ async def async_setup_entry(hass, entry) -> bool:
 
     entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, _on_entry_change))
     entry.async_on_unload(hass.bus.async_listen("hot_reload", _on_hot_reload))
+    # After the listeners, so a change of Sextant while this waits is not missed.
+    try:
+        await handover.take_over(hass, entry)
+    except Exception as err:  # noqa: BLE001 - whatever stopped it, the next try finishes it
+        raise ConfigEntryNotReady(f"Could not take the sensors over from Sextant: {err}") from err
+    # Last, so a setup that fails leaves no platform behind.
+    await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     return True
 
 
@@ -95,4 +103,10 @@ async def async_unload_entry(hass, entry) -> bool:
     """Nothing of its own is in hass.data yet: what is added there goes here, as reload_code leaves it to this unload.
 
     Never the flags "<domain>_reloading" and "<domain>_reload_blocked": they are reload_code's."""
-    return True
+    return await hass.config_entries.async_unload_platforms(entry, _PLATFORMS)
+
+
+async def async_remove_entry(hass, entry) -> None:
+    """Drop its notice, which one removed while it waited would leave until a restart, and give the sensors back."""
+    ir.async_delete_issue(hass, DOMAIN, f"needs_{PARENT}")
+    handover.give_back(hass)

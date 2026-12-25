@@ -37,7 +37,17 @@ def _house(tmp_path, *, on_disk=None, release=MIN_SEXTANT, interface=INTERFACES[
     """Home Assistant with a running Sextant that will do, unless told otherwise. ``release`` None: it has no api."""
     hass = make_hass(tmp_path)
     core = types.SimpleNamespace(entry_id="core", domain="sextant", state=ConfigEntryState[state], disabled_by=None)
-    house = types.SimpleNamespace(hass=hass, core=core, cores=[core], entry=_Entry(), reloads=[], listeners={}, api=None)
+    house = types.SimpleNamespace(hass=hass, core=core, cores=[core], entry=_Entry(), reloads=[], listeners={}, api=None,
+                                  platforms=[])
+
+    async def forward(entry, platforms):
+        house.platforms.extend(platforms)
+
+    async def unload(entry, platforms):
+        for platform in platforms:
+            house.platforms.remove(platform)
+        return True
+
     if release is not None:
         house.api = types.SimpleNamespace(interface=interface, release=release)
         hass.data["sextant"] = {"api": house.api}
@@ -48,7 +58,8 @@ def _house(tmp_path, *, on_disk=None, release=MIN_SEXTANT, interface=INTERFACES[
     hass.config_entries = types.SimpleNamespace(
         async_entries=lambda domain, include_ignore=True, include_disabled=True: [
             e for e in house.cores if e.domain == domain and (include_disabled or not e.disabled_by)],
-        async_schedule_reload=house.reloads.append)
+        async_schedule_reload=house.reloads.append,
+        async_forward_entry_setups=forward, async_unload_platforms=unload)
     hass.bus.async_listen = lambda event, target: (house.listeners.update({event: target})
                                                    or (lambda: house.listeners.pop(event)))
     return house
@@ -61,7 +72,7 @@ def _set_up(house):
 def _waits(house):
     with pytest.raises(ConfigEntryNotReady):
         _set_up(house)
-    assert house.entry.on_unload == []
+    assert house.entry.on_unload == house.platforms == []
     return house.hass.data.get("issues", {}).get(NOTICE)
 
 
@@ -124,6 +135,7 @@ def test_a_good_core_sets_up_and_clears_the_notice(tmp_path, release):
     house = _house(tmp_path, release=release)
     house.hass.data["issues"] = {NOTICE: {}}
     assert _set_up(house) is True
+    assert house.platforms == ["sensor"]
     assert house.hass.data["issues"] == {} and house.reloads == []
 
 
@@ -185,10 +197,18 @@ def test_unload_leaves_none_of_its_own_data_but_what_must_outlive_it(tmp_path):
     for stop in house.entry.on_unload:   # as Home Assistant does after it
         stop()
     assert {k: v for k, v in house.hass.data.items() if k.startswith(DOMAIN)} == flags
-    assert house.listeners == {}
+    assert house.listeners == {} and house.platforms == []
     house.cores.clear()
     _changed(house, "REMOVED")
     assert house.reloads == []
+
+
+def test_removed_while_it_waits_it_takes_its_notice_along(tmp_path):
+    house = _house(tmp_path, release=None, on_disk="2026.12.24.4")
+    house.hass.data["issues"] = {("sextant", "needs_bermuda"): "the core's own"}
+    assert _waits(house)
+    asyncio.run(toybox.async_remove_entry(house.hass, house.entry))
+    assert list(house.hass.data["issues"]) == [("sextant", "needs_bermuda")]
 
 
 def test_setup_clears_the_restart_notice_of_the_running_version(tmp_path, monkeypatch):
