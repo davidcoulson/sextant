@@ -24,12 +24,12 @@ minimum="$(sed -n 's/^MIN_SEXTANT = "\([0-9.]*\)"$/\1/p' "$package/const.py")"
   || fail "$domain needs Sextant $minimum, which is newer than the version being published, $version"
 
 [ ! -e "$out" ] || fail "$out exists already"
-mkdir -p "$out/custom_components"
+mkdir -p "$out"
 out="$(cd "$out" && pwd)"
-cp -r "$package" "$out/custom_components/"
+# Only what git tracks: a file left lying in the folder must not be published.
+(cd "$addon" && git ls-files -z -- "custom_components/$domain" | tar -cf - --null -T -) | tar -xf - -C "$out"
 cp "$addon/hacs.json" "$root/LICENSE" "$out/"
 sed "s/@MIN_SEXTANT@/$minimum/g" "$addon/README.md" > "$out/README.md"
-find "$out" -name __pycache__ -prune -exec rm -rf {} +
 
 cd "$out/custom_components/$domain"
 jq --arg v "$version" '.version = $v' manifest.json > manifest.json.tmp
