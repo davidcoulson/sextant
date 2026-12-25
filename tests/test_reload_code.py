@@ -1046,7 +1046,7 @@ def test_an_add_on_waits_for_the_core_but_never_holds_it_up(tmp_path, monkeypatc
     assert house.entries.calls == [("unload", "x"), ("setup", "x")]
 
 
-OWED = "sextant_reload_owed"
+OWED = sextant._RELOAD_OWED
 
 
 def _core_house(tmp_path, monkeypatch):

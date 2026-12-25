@@ -1,6 +1,7 @@
 """The add-on's setup, and its check that a Sextant it can use is running."""
 import asyncio
 import json
+import re
 import string
 import types
 from pathlib import Path
@@ -223,4 +224,4 @@ def test_every_notice_has_a_text_that_uses_only_what_report_fills_in():
 def test_the_code_version_is_the_manifests_and_nothing_comes_from_the_core():
     assert toybox._CODE_VERSION == json.loads((PACKAGE / "manifest.json").read_text())["version"]
     source = "".join(path.read_text() for path in PACKAGE.rglob("*.py"))
-    assert "custom_components.sextant " not in source and "import sextant" not in source and "from sextant" not in source
+    assert not re.search(r"custom_components\.sextant\b(?!_)|(?:from|import) sextant\b", source)

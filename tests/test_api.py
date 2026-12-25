@@ -311,5 +311,5 @@ def test_an_add_on_removed_during_the_core_s_code_reload_schedules_nothing_yet(t
     sextant.async_dispatcher_send(hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange.REMOVED,
                                   types.SimpleNamespace(entry_id="toybox", domain=ADDON_TOYBOX, state=ConfigEntryState.NOT_LOADED))
     assert reloads == []
-    assert hass.data["sextant_reload_owed"] is True   # reload_code schedules it when it is done
+    assert hass.data[sextant._RELOAD_OWED] is True   # reload_code schedules it when it is done
     asyncio.run(sextant.async_unload_entry(hass, entry))

@@ -11382,7 +11382,7 @@ async def reload_code(hass, context=None, domain=FAMILY[0]) -> None:
     finally:
         hass.data.pop(f"{prefix}_reloading", None)
         # An add-on's entry was removed meanwhile (_on_entry_change): its sensors may still need making.
-        if not addon and hass.data.pop("sextant_reload_owed", None):
+        if not addon and hass.data.pop(_RELOAD_OWED, None):
             for entry in hass.config_entries.async_loaded_entries(DOMAIN):
                 hass.config_entries.async_schedule_reload(entry.entry_id)
 
@@ -11621,6 +11621,8 @@ async def _reload_code_once(hass, addon: str | None = None) -> None:
 
 # The version this module's code is, read at import (which runs in the import executor).
 _CODE_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text())["version"]
+# In hass.data while an add-on's entry was removed during a reload_code: _on_entry_change sets it, reload_code acts on it last.
+_RELOAD_OWED = "sextant_reload_owed"
 
 
 def _addon_version(hass, addon: str) -> str | None:
@@ -12092,7 +12094,7 @@ async def async_setup_entry(hass, entry):
             # Its sensors are the core's again, and a setup makes them. Home Assistant says this last, with the
             # add-on's registry entries already gone, so their names are free. Its code may be gone too: it cannot ask.
             if hass.data.get("sextant_reloading"):   # in the middle of reload_code, which would then fail: it does this last
-                hass.data["sextant_reload_owed"] = True
+                hass.data[_RELOAD_OWED] = True
             else:
                 hass.config_entries.async_schedule_reload(entry.entry_id)
 
