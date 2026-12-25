@@ -37,7 +37,17 @@ def _house(tmp_path, *, on_disk=None, release=MIN_SEXTANT, interface=INTERFACES[
     """Home Assistant with a running Sextant that will do, unless told otherwise. ``release`` None: it has no api."""
     hass = make_hass(tmp_path)
     core = types.SimpleNamespace(entry_id="core", domain="sextant", state=ConfigEntryState[state], disabled_by=None)
-    house = types.SimpleNamespace(hass=hass, core=core, cores=[core], entry=_Entry(), reloads=[], listeners={}, api=None)
+    house = types.SimpleNamespace(hass=hass, core=core, cores=[core], entry=_Entry(), reloads=[], listeners={}, api=None,
+                                  platforms=[])
+
+    async def forward(entry, platforms):
+        house.platforms.extend(platforms)
+        entry.runtime_data = "ready"   # as binary_sensor.py says once the sensor is made
+
+    async def unload(entry, platforms):
+        for platform in platforms:
+            house.platforms.remove(platform)
+        return True
 
     if release is not None:
         house.api = types.SimpleNamespace(interface=interface, release=release)
@@ -49,7 +59,8 @@ def _house(tmp_path, *, on_disk=None, release=MIN_SEXTANT, interface=INTERFACES[
     hass.config_entries = types.SimpleNamespace(
         async_entries=lambda domain, include_ignore=True, include_disabled=True: [
             e for e in house.cores if e.domain == domain and (include_disabled or not e.disabled_by)],
-        async_schedule_reload=house.reloads.append)
+        async_schedule_reload=house.reloads.append,
+        async_forward_entry_setups=forward, async_unload_platforms=unload)
 
     hass.bus.async_listen = lambda event, target: (house.listeners.update({event: target})
                                                    or (lambda: house.listeners.pop(event)))
@@ -63,7 +74,7 @@ def _set_up(house):
 def _waits(house):
     with pytest.raises(ConfigEntryNotReady):
         _set_up(house)
-    assert house.entry.on_unload == []
+    assert house.entry.on_unload == house.platforms == []
     return house.hass.data.get("issues", {}).get(NOTICE)
 
 
@@ -127,6 +138,7 @@ def test_a_good_core_sets_up_and_clears_the_notice(tmp_path, release):
     house.hass.data["issues"] = {NOTICE: {}}
     assert _set_up(house) is True
     assert house.hass.data["issues"] == {} and house.reloads == []
+    assert house.platforms == ["binary_sensor"]
 
 
 def test_a_core_reload_to_an_unsupported_version_reloads_calibration(tmp_path):
@@ -187,7 +199,7 @@ def test_unload_leaves_none_of_its_own_data(tmp_path):
     for stop in house.entry.on_unload:   # as Home Assistant does after it
         stop()
     assert {k: v for k, v in house.hass.data.items() if k.startswith(DOMAIN)} == flags
-    assert house.listeners == {}
+    assert house.listeners == {} and house.platforms == []
     house.cores.clear()
     _changed(house, "REMOVED")
     assert house.reloads == []
