@@ -57,7 +57,8 @@ class SextantApi:
                            for slug, cls in (layout.get("thing_classes") or {}).items()}}
 
     def after_cycle(self, callback: Callable[[], None]) -> Callable[[], None]:
-        """Call ``callback`` after each positioning cycle, until the returned remover is called.
+        """Call ``callback`` after every pass of the positioning loop in which Sextant publishes its own sensors, a
+        pass with too little to solve included, until the returned remover is called.
 
         It is a plain function and a quick one: it runs inside the positioning pass, which waits for it, and an
         ``async def`` would never run. It stays registered across a reload of Sextant, so in it fetch

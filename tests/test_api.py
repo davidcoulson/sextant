@@ -139,7 +139,7 @@ def test_a_remover_takes_out_only_its_own_registration(tmp_path):
     assert calls == ["once", "twice", "twice"]
 
 
-def test_a_pass_calls_them_after_its_push_and_a_quiet_pass_does_not(tmp_path, monkeypatch):
+def test_a_pass_calls_them_after_its_push(tmp_path, monkeypatch):
     async def scenario():
         hass, _bermuda, _asked = await house.open_house(tmp_path, monkeypatch)
         await house.start(hass)
@@ -156,17 +156,45 @@ def test_a_pass_calls_them_after_its_push_and_a_quiet_pass_does_not(tmp_path, mo
         errors = sextant._cycle_error_at
         assert not await sextant._cycle_once(hass)
         assert order == ["push", "bad", "good"] and sextant._cycle_error_at == errors
+        await cycle_recorder.async_close(hass)
 
-        async def at_once(_secs, result=None):
-            pass
+    asyncio.run(scenario())
 
+
+@pytest.mark.parametrize("tracked", [set(), {"phone"}], ids=["no devices", "too few readings"])
+def test_a_pass_with_too_little_to_solve_calls_them_once_after_the_core_s_sensors(tmp_path, monkeypatch, tracked):
+    async def scenario():
+        hass, _bermuda, _asked = await house.open_house(tmp_path, monkeypatch)
+        await house.start(hass)
+        hass.data["sextant"]["api"] = api.SextantApi(hass)
         monkeypatch.setattr(sextant.bermuda_source, "async_get_readings", lambda hass, **_kw: {})
-        for tracked in (set(), {"phone"}):   # no devices, then too few readings
-            monkeypatch.setattr(sextant.bermuda_source, "async_get_tracked_device_prefixes", lambda hass, t=tracked: t)
+        monkeypatch.setattr(sextant.bermuda_source, "async_get_tracked_device_prefixes", lambda hass: tracked)
+        order = []
+
+        def noted(name, real):
+            def call(*args):
+                result = real(*args)
+                order.append(name)
+                return result
+            return call
+
+        async def slept(secs, result=None):
+            order.append(secs)
+
+        async def quiet_pass():
+            order.clear()
             with monkeypatch.context() as quiet:
-                quiet.setattr(sextant.asyncio, "sleep", at_once)
+                quiet.setattr(sextant.asyncio, "sleep", slept)
                 assert await sextant._cycle_once(hass) is True
-        assert order == ["push", "bad", "good"]
+            return list(order)
+
+        for name in ("_update_people", "_maintain_dead_issues"):
+            monkeypatch.setattr(sextant, name, noted(name, getattr(sextant, name)))
+        sextant.async_dispatcher_connect(hass, sextant.SIGNAL_BPS_UPDATE, lambda _payload: order.append("push"))
+        # With no add-on: as it always was.
+        assert await quiet_pass() == ["_update_people", "_maintain_dead_issues", 10]
+        api.get(hass).after_cycle(lambda: order.append("add-on"))
+        assert await quiet_pass() == ["_update_people", "add-on", "_maintain_dead_issues", 10]
         await cycle_recorder.async_close(hass)
 
     asyncio.run(scenario())

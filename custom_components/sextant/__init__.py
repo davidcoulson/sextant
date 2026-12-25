@@ -2809,6 +2809,7 @@ async def _cycle_once(hass):
         if not unique_values:
             _LOGGER.info("There are no devices present to track, sleep 10 seconds")
             _update_people(hass)
+            api_mod.run_after_cycle(hass)
             _maintain_dead_issues(hass)
             bermuda_source.hold(hass, False)   # not through the backoff
             await asyncio.sleep(10)
@@ -2820,6 +2821,7 @@ async def _cycle_once(hass):
             for ent in heard_now & set(unique_values):
                 _last_seen[ent] = {**(_last_seen.get(ent) or {}), "updated": time.time()}
             _update_people(hass)
+            api_mod.run_after_cycle(hass)
             _maintain_dead_issues(hass)
             bermuda_source.hold(hass, False)   # not through the backoff
             await asyncio.sleep(10)
