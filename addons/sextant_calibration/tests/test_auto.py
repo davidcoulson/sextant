@@ -82,7 +82,7 @@ def _bermuda(monkeypatch):
     pushes = []
     monkeypatch.setattr(sextant.bermuda_source, "async_get_rssi_offsets", lambda hass: {"attenuation": 3.0, "offsets": {}})
     monkeypatch.setattr(sextant.bermuda_source, "async_get_scanner_addresses_by_slug", lambda hass: ADDR)
-    monkeypatch.setattr(sextant.bermuda_source, "async_set_rssi_offsets", lambda hass, offsets: pushes.append(dict(offsets)))
+    monkeypatch.setattr(sextant.bermuda_source, "async_set_rssi_offsets", lambda hass, offsets: pushes.append(dict(offsets)) or offsets)   # the map, as Bermuda answers
     return pushes
 
 
@@ -181,7 +181,7 @@ def test_a_manual_apply_to_bermuda_starts_those_windows_over_too(tmp_path, monke
     written = {}
     monkeypatch.setattr(sextant.bermuda_source, "async_get_rssi_offsets", lambda hass: {"attenuation": 3.0, "offsets": {}})
     monkeypatch.setattr(sextant.bermuda_source, "async_get_scanner_addresses_by_slug", lambda hass: ADDR)
-    monkeypatch.setattr(sextant.bermuda_source, "async_set_rssi_offsets", lambda hass, offsets: written.update(offsets))
+    monkeypatch.setattr(sextant.bermuda_source, "async_set_rssi_offsets", lambda hass, offsets: written.update(offsets) or written)
     run(calibration.action(hass, {"action": "solve", "floor": "F"}))
     assert "selftest" not in cal["results"]["F"]   # offsets that live in Bermuda cannot be judged
     updated = run(calibration.apply(hass, "F"))
