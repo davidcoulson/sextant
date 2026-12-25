@@ -22,6 +22,7 @@ def test_what_real_engine_passes_leave_on_disk(tmp_path, monkeypatch, caplog):
         monkeypatch.setattr(sextant.asyncio, "sleep", _at_once)
         await sextant._cycle_once(hass)
         assert world.mode == "record"
+        bermuda(True, 2.2)   # else the last pass is not written
         await cycle_recorder.async_close(hass)
         return asked.reads
 

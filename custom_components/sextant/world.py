@@ -177,34 +177,39 @@ def reads(name: str, *, default=None, plain=lambda value: value, back=lambda arg
 
 
 def _numbered(f, announce):
-    """While recording, run f under a new number that every read inside it (and in tasks it starts) carries."""
+    """While recording, run f under a new number that every read inside it (and in tasks it starts) carries.
+    A sink with a `done(i)` is told when f has ended, however it ended."""
     def start(args, kwargs):
         global _newest
         i = _newest = next(_numbers)
         token = current.set(i)
         _tell(lambda sink: announce(sink, i, _args(args, kwargs), time.time(), time.monotonic()))
-        return token
+        return i, token
+
+    def end(i, token):
+        current.reset(token)
+        _tell(lambda sink: getattr(sink, "done", lambda i: None)(i))
 
     if inspect.iscoroutinefunction(f):
         @functools.wraps(f)
         async def numbered(hass, *args, **kwargs):
             if mode != "record":
                 return await f(hass, *args, **kwargs)
-            token = start(args, kwargs)
+            started = start(args, kwargs)
             try:
                 return await f(hass, *args, **kwargs)
             finally:
-                current.reset(token)
+                end(*started)
     else:
         @functools.wraps(f)
         def numbered(hass, *args, **kwargs):
             if mode != "record":
                 return f(hass, *args, **kwargs)
-            token = start(args, kwargs)
+            started = start(args, kwargs)
             try:
                 return f(hass, *args, **kwargs)
             finally:
-                current.reset(token)
+                end(*started)
     return numbered
 
 

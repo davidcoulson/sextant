@@ -574,6 +574,78 @@ def test_a_sink_is_told_when_its_recording_is_turned_off(deaf, caplog):
     assert "secretive" in caplog.text and "made-up-key" not in caplog.text
 
 
+class _Ends(Sink):
+    def done(self, *a):
+        self.calls.append(("done", *a))
+
+
+def _numbered(kind, coroutine, body):
+    if coroutine:
+        async def work(hass):
+            await asyncio.sleep(0)
+            return body()
+    else:
+        def work(hass):
+            return body()
+    made = getattr(world, kind)("made up")(work)
+    return (lambda: run(made(None))) if coroutine else (lambda: made(None))
+
+
+@pytest.mark.parametrize("coroutine", [False, True])
+@pytest.mark.parametrize("kind", ["tick", "pushes"])
+def test_the_sink_is_told_once_when_a_tick_or_a_push_has_ended(kind, coroutine):
+    sink = _Ends()
+
+    def body():
+        sink.calls.append(("body",))
+        if fails:
+            raise fails
+        return "answer"
+
+    call, fails = _numbered(kind, coroutine, body), None
+    assert call() == "answer" and sink.calls == [("body",)]   # off: nobody is told
+    sink.calls.clear()
+    world.record(sink)
+    assert call() == "answer"
+    assert [c[0] for c in sink.calls] == [kind.removesuffix("es"), "body", "done"] and sink.calls[2] == ("done", sink.calls[0][1])
+    sink.calls.clear()
+    fails = ValueError("its own")
+    with pytest.raises(ValueError) as caught:
+        call()
+    assert caught.value is fails and [c[0] for c in sink.calls][1:] == ["body", "done"]
+    assert world.mode == "record" and world.current.get() is None
+
+
+@pytest.mark.parametrize("coroutine", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_sink_that_fails_at_the_end_changes_nothing_for_the_engine(coroutine, fails, caplog):
+    class Broken(Sink):
+        def done(self, i):
+            raise OSError("disk full")
+
+    def body():
+        if fails:
+            raise ValueError("its own")
+        return "answer"
+
+    call = _numbered("tick", coroutine, body)
+    world.record(Broken())
+    if fails:
+        with pytest.raises(ValueError, match="its own"):
+            call()
+    else:
+        assert call() == "answer"
+    assert world.mode == "off" and world.current.get() is None
+    assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
+
+
+@pytest.mark.parametrize("coroutine", [False, True])
+def test_a_sink_that_does_not_ask_for_the_end_is_left_alone(coroutine, caplog):
+    call = _numbered("tick", coroutine, lambda: "answer")
+    world.record(Sink())
+    assert call() == "answer" and world.mode == "record" and not caplog.records
+
+
 @pytest.mark.parametrize("coroutine", [False, True])
 def test_off_a_reader_looks_at_the_mode_once(monkeypatch, coroutine):
     looks = []
