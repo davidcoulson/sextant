@@ -344,8 +344,8 @@ def test_a_repair_is_written_with_all_it_was_created_with(tmp_path):
     for issue in (said, said, later):
         ir.async_create_issue(hass, "sextant", "dead_tom", **issue)
     ir.async_delete_issue(hass, "sextant", "dead_tom")
-    assert lines == [{"k": "issue", "op": "create", "id": "dead_tom", "d": said}, {"k": "issue", "op": "create", "id": "dead_tom", "d": later},
-                     {"k": "issue", "op": "delete", "id": "dead_tom"}]
+    assert lines == [{"k": "issue", "op": "create", "domain": "sextant", "id": "dead_tom", "d": said}, {"k": "issue", "op": "create", "domain": "sextant", "id": "dead_tom", "d": later},
+                     {"k": "issue", "op": "delete", "domain": "sextant", "id": "dead_tom"}]
 
 
 def test_an_action_is_written_with_its_target(tmp_path):

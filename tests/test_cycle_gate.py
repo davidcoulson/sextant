@@ -242,6 +242,12 @@ def test_a_change_to_what_a_repair_says_fails_the_gate(versions, recorded, other
     assert sorted(line for line in done.stdout.splitlines() if " x " in line) == ["  1 x + issue", "  1 x - issue"]
 
 
+def test_a_repair_under_another_domain_fails_the_gate(versions, recorded):  # noqa: F811
+    base, head = (_each_cycle(f"ir.async_create_issue(hass, '{domain}', 'test_one')") for domain in ("sextant", "bermuda"))
+    done = versions(base, head)(recorded[0])
+    assert done.returncode == 1, done.stdout + done.stderr
+
+
 def test_a_changed_target_of_a_call_fails_the_gate(versions, recorded):  # noqa: F811
     base, head = (_each_cycle(f"await hass.services.async_call('light', 'turn_on', {{}}, target={{'entity_id': 'light.{room}'}})") for room in ("hall", "den"))
     done = versions(base, head)(recorded[0])

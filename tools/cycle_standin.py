@@ -263,12 +263,12 @@ class _Issues(dict):
 
     def __setitem__(self, key, issue) -> None:
         if self.get(key) != issue:
-            self._out({"k": "issue", "op": "create", "id": key[1], "d": issue})
+            self._out({"k": "issue", "op": "create", "domain": key[0], "id": key[1], "d": issue})
         super().__setitem__(key, issue)
 
     def pop(self, key, *default):
         if key in self:
-            self._out({"k": "issue", "op": "delete", "id": key[1]})
+            self._out({"k": "issue", "op": "delete", "domain": key[0], "id": key[1]})
         return super().pop(key, *default)
 
 
