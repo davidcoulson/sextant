@@ -1,4 +1,4 @@
-"""The add-on's install tree (tools/build_addon.sh), and the workflows that publish it."""
+"""The add-on's install tree (tools/build_addon.sh), and publishing it (tools/publish_addon.sh and the workflows)."""
 import json
 import os
 import re
@@ -16,8 +16,8 @@ SOURCE = REPO / "addons" / ADDON
 MIN_SEXTANT = re.search(r'^MIN_SEXTANT = "(.+)"$', (SOURCE / "custom_components" / ADDON / "const.py").read_text(), re.M)[1]
 # Never below the add-on's own minimum, which the build refuses.
 VERSION = max("2026.12.27.1", MIN_SEXTANT, key=lambda v: [int(n) for n in v.split(".")])
-PUBLISH = REPO / ".github/workflows/publish-addon.yaml"
 RELEASE = REPO / ".github/workflows/release.yaml"
+PUBLISH, VALIDATE = (SOURCE / ".github/workflows" / name for name in ("publish.yaml", "validate.yaml"))   # the install repository's
 
 
 def build(domain, version, out):
@@ -67,38 +67,71 @@ def test_an_existing_folder_is_refused(tmp_path):
     assert build(ADDON, VERSION, tmp_path / "tree").returncode != 0
 
 
-# The test requirements have no YAML parser, so these read the workflows as text.
-@pytest.mark.parametrize("path", [PUBLISH, RELEASE, SOURCE / ".github/workflows/validate.yaml"], ids=lambda p: p.name)
+def run_blocks(text):
+    """The scripts in a workflow. The test requirements have no YAML parser, so these tests read workflows as text."""
+    found = []
+    for match in re.finditer(r"^( *)(- )?run: *(.*)\n", text, re.M):
+        depth = len(match[1]) + len(match[2] or "")
+        block = re.match(rf"(?: {{{depth + 1},}}.*\n|\s*\n)*", text[match.end():])[0]
+        found.append(textwrap.dedent(block) if match[3] in ("|", "") else match[3])
+    return found
+
+
+@pytest.mark.parametrize("path", [PUBLISH, VALIDATE, RELEASE], ids=lambda p: p.name)
 def test_the_workflows_are_hardened(path):
     text = path.read_text()
-    assert "pull_request_target" not in text
+    assert "pull_request_target" not in text and "environment:" not in text
+    assert "secrets" not in text   # the built-in token is github.token
     assert "\npermissions:\n  contents: read\n" in text
-    assert text.count("contents: write") == (path == RELEASE)   # the job that uploads sextant.zip
-    for line in text.splitlines():
-        if "${{" in line:   # a whole value of a key, never part of a script
-            assert re.fullmatch(r"\s+(?!run:)[\w-]+: \$\{\{[^}]*\}\}( +#.*)?", line), line
-        if uses := re.search(r"uses: *(\S+)", line):
-            assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}|\./\.github/workflows/publish-addon\.yaml", uses[1]), line
+    # Writing is for one job each: the one that attaches sextant.zip, and the one that publishes.
+    assert re.findall(r"^ +([\w-]+: write)\b", text, re.M) == ([] if path == VALIDATE else ["contents: write"])
+    assert len(run_blocks(text)) == len(re.findall(r"[^\w-]run:", text))
+    for script in run_blocks(text):
+        assert script.strip() and "${{" not in script, script
+    for used in re.findall(r"uses: *(\S+)", text):
+        assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}|\./\.github/workflows/validate\.yaml", used), used
 
 
-def test_the_token_goes_only_to_the_step_that_publishes():
-    text = PUBLISH.read_text()
-    assert text.count("secrets.") == 1 and "environment: addons\n" in text
-    assert "secrets." in text.split("- name: Push the tree and create the release\n")[1]
+def jobs(path):
+    parts = re.split(r"^  ([\w-]+):\n", path.read_text().split("\njobs:\n")[1], flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2]))
 
 
-def test_a_release_publishes_every_addon():
-    # Job by job, so a job copied for another add-on cannot go on publishing the first.
-    jobs = re.split(r"^  (?=[\w-]+:\n)", RELEASE.read_text().split("\njobs:\n")[1], flags=re.M)
-    called = []
-    for job in (j for j in jobs if "uses: ./.github/workflows/publish-addon.yaml\n" in j):
-        addon = re.search(r"^      addon: (\w+)$", job, re.M)[1]
-        condition = re.search(r"^    if: (.+)$", job, re.M)[1]
-        assert condition == ("${{ !github.event.release.prerelease"
-                             f" && contains(fromJSON(needs.changed-addons.outputs.addons), '{addon}') }}}}")
-        assert "      dry_run: false\n" in job
-        called.append(addon)
-    assert sorted(called) == sorted(p.name for p in (REPO / "addons").iterdir() if p.is_dir())
+def test_sextants_release_publishes_only_its_own_zip():
+    assert list(jobs(RELEASE)) == ["release-zip"]
+    assert not (REPO / ".github/workflows/publish-addon.yaml").exists()
+
+
+def test_only_the_publish_from_a_release_tag_can_write():
+    """A dry run runs the scripts of whatever ref it was given, so nothing in its job may have a token that writes."""
+    found = jobs(PUBLISH)
+    assert list(found) == ["choose", "dry-run", "publish", "validate"]
+    assert [name for name, job in found.items() if "contents: write" in job] == ["publish"]
+    assert "if: ${{ inputs.dry_run }}\n" in found["dry-run"] and "if: ${{ !inputs.dry_run }}\n" in found["publish"]
+    assert "GH_TOKEN" not in found["dry-run"] and '"$REF" install --dry-run\n' in found["dry-run"]
+    # In full: a branch with the tag's name would be checked out before the tag.
+    assert "ref: refs/tags/${{ needs.choose.outputs.ref }} " in found["publish"]
+    checkouts = PUBLISH.read_text().count("uses: actions/checkout@")
+    assert checkouts == PUBLISH.read_text().count("persist-credentials: false\n") == 4
+
+
+def test_what_was_published_is_validated():
+    """A push made with the built-in token starts no workflow, and a called one checks out the commit before the push."""
+    job = jobs(PUBLISH)["validate"]
+    assert "uses: ./.github/workflows/validate.yaml\n" in job and "ref: ${{ needs.publish.outputs.commit }}\n" in job
+    assert VALIDATE.read_text().count("ref: ${{ inputs.ref }}") == VALIDATE.read_text().count("uses: actions/checkout@") == 2
+
+
+def test_a_publish_waits_for_the_one_before_it():
+    # A dry run has a group of its own: as the newest in line it could take a waiting publish's place.
+    assert ("\nconcurrency:\n  group: ${{ inputs.dry_run && github.run_id || 'publish' }}"
+            "\n  cancel-in-progress: false\n") in PUBLISH.read_text()
+
+
+def test_every_addon_publishes_itself():
+    for addon in (p for p in (REPO / "addons").iterdir() if p.is_dir()):
+        text = (addon / ".github/workflows/publish.yaml").read_text()
+        assert re.findall(r"tools/publish_addon\.sh (\S+)", text) == [addon.name] * 2
 
 
 def test_the_brand_images_are_the_cores():
@@ -133,96 +166,120 @@ def test_only_what_git_tracks_is_built(tmp_path):
 
 
 class _Publisher:
-    """The workflows' own scripts, against a local install repository, a local Sextant and a stand-in for gh."""
+    """The real scripts, with a local install repository, a local Sextant and a stand-in for gh."""
 
     def __init__(self, tmp_path):
-        self.root, self.remote = tmp_path, tmp_path / "sextant-pets-toybox.git"
+        self.root, self.remote, self.work = tmp_path, tmp_path / "sextant-pets-toybox.git", tmp_path / "work"
         (tmp_path / "bin").mkdir()
-        (tmp_path / "bin/gh").write_text(f'''#!/bin/sh
+        # It answers with JSON put through the caller's own --jq, the last argument.
+        (tmp_path / "bin/gh").write_text(f"""#!/bin/bash
 echo "$*" >> "{tmp_path}/gh.log"
-case "$*" in "release create"*)
-  [ ! -e "{tmp_path}/gh-fails" ] || exit 1
-  git --git-dir="{self.remote}" tag "$3" ;;
+case "$*" in
+  "release create"*)
+    [ ! -e "{tmp_path}/gh-fails" ] || exit 1
+    git --git-dir="{self.remote}" tag "$3" "$8" ;;
+  "release view"*) jq -r "${{@: -1}}" "{tmp_path}/release.json" ;;
+  "api repos/davidcoulson/sextant/releases/latest"*) jq -r "${{@: -1}}" "{tmp_path}/latest.json" ;;
 esac
-''')
+""")
         (tmp_path / "bin/gh").chmod(0o755)
         (tmp_path / "gh.log").write_text("")
+        self.sextant_release()
         self.env = {**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}", "HOME": str(tmp_path),
-                    "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"), "ADDON": ADDON, "GH_TOKEN": "none"}
+                    "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"), "GH_TOKEN": TOKEN}
+        self.env.pop("GITHUB_OUTPUT", None)
         for name, value in (("init.defaultBranch", "main"), ("user.name", "t"), ("user.email", "t@example.com"),
                             (f"url.file://{tmp_path}/.insteadOf", "https://github.com/davidcoulson/")):
             self.git("config", "--global", name, value)
         self.sextant = tmp_path / "sextant"
-        (self.sextant / "addons" / ADDON).mkdir(parents=True)
+        shutil.copytree(SOURCE, self.sextant / "addons" / ADDON, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
         (self.sextant / "tools").mkdir()
+        for path in ("LICENSE", "tools/build_addon.sh", "tools/publish_addon.sh"):
+            shutil.copy(REPO / path, self.sextant / path)
+        # Old, so that these tests can use any version whatever the add-on needs today.
+        const = self.sextant / CODE / "const.py"
+        const.write_text(const.read_text().replace(f'"{MIN_SEXTANT}"', '"2026.1.1.1"'))
         self.git("init", "-q", cwd=self.sextant)
-        self.change(f"addons/{ADDON}/code", "LICENSE", "tools/build_addon.sh")
+        self.change("README.md")
 
     def git(self, *args, cwd=None):
         return subprocess.run(["git", *args], cwd=cwd or self.root, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
 
+    def sextant_release(self, draft=False, pre=False):
+        (self.root / "release.json").write_text(json.dumps({"isDraft": draft, "isPrerelease": pre}))
+
     def change(self, *paths):
-        """A commit in Sextant that changes these files."""
+        """A commit in Sextant that changes these files. A comment, as one of them is the build script."""
         for path in paths:
             with (self.sextant / path).open("a") as file:
-                file.write("x")
+                file.write("\n# changed\n")
         self.git("add", "-A", cwd=self.sextant)
         self.git("commit", "-qm", "change", cwd=self.sextant)
 
-    def make_install_repository(self, *tags, manifest=None):
+    def make_install_repository(self, *tags, manifest=None, message="seed"):
         self.git("init", "-q", "--bare", str(self.remote))
         self.git("clone", "-q", str(self.remote), "seed")
         seed = self.root / "seed"
-        (seed / ".github").mkdir()
-        (seed / ".github/kept").write_text("theirs")
-        (seed / "stale").write_text("old")
+        (seed / ".github/workflows").mkdir(parents=True)
+        (seed / ".github/workflows/kept.yaml").write_text("theirs")
+        if tags or manifest:
+            (seed / "stale").write_text("old")
         if manifest:
-            self.write_manifest(seed, manifest)
+            path = seed / "custom_components" / ADDON / "manifest.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"version": manifest}))
         self.git("add", "-A", cwd=seed)
-        self.git("commit", "-qm", "seed", cwd=seed)
+        self.git("commit", "-qm", message, cwd=seed)
         for tag in tags:
             self.git("tag", tag, cwd=seed)
         self.git("push", "-q", "--tags", "origin", "HEAD", cwd=seed)
+        self.seeded = self.state()
 
-    def write_manifest(self, tree, version):
-        path = tree / "custom_components" / ADDON / "manifest.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"version": version}))
+    def state(self):
+        """The install repository's branches and tags."""
+        return self.git("for-each-ref", "--format=%(refname) %(objectname)", cwd=self.remote)
 
-    def run(self, workflow, step, **env):
-        """A step's script, with pipefail too: a workflow gets that by naming its shell."""
-        text = workflow.read_text().split(f"- name: {step}\n")[1].split("        run: |\n")[1]
-        script = textwrap.dedent(re.match(r"(?: {10}.*\n|\n)+", text)[0])
-        return subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=self.sextant, env={**self.env, **env}, capture_output=True, text=True)
-
-    def publish(self, version):
-        for left in ("install", "build"):   # each run of the workflow starts clean
-            shutil.rmtree(self.sextant / left, ignore_errors=True)
-        tree = self.sextant / "build/tree"
-        tree.mkdir(parents=True)
-        self.write_manifest(tree, version)
-        (tree / "new").write_text((self.sextant / "addons" / ADDON / "code").read_text())
-        done = self.run(PUBLISH, "Push the tree and create the release", VERSION=version)
-        for left in ("install", "build"):
-            shutil.rmtree(self.sextant / left, ignore_errors=True)
+    def script(self, ref, *args, **env):
+        """The script as the workflow runs it: in an empty folder, on a fresh clone of the install repository."""
+        shutil.rmtree(self.work, ignore_errors=True)
+        self.work.mkdir()
+        self.git("clone", "-q", "https://github.com/davidcoulson/sextant-pets-toybox.git", "install", cwd=self.work)
+        done = subprocess.run([str(self.sextant / "tools/publish_addon.sh"), ADDON, ref, "install", *args], cwd=self.work,
+                              env={**self.env, **env}, capture_output=True, text=True)
+        assert TOKEN not in done.stdout + done.stderr + (self.root / "gh.log").read_text()
         return done
 
-    def to_publish(self, version):
-        """What the release of this version finds to publish."""
-        self.git("tag", version, cwd=self.sextant)
+    def publish(self, version):
+        """A Sextant release of this version, and then the real publish of it."""
+        if version not in self.git("tag", cwd=self.sextant).split():
+            self.git("tag", version, cwd=self.sextant)
+        self.git("checkout", "-q", version, cwd=self.sextant)
+        done = self.script(version)
+        self.git("checkout", "-q", "-", cwd=self.sextant)
+        return done
+
+    def choose(self, ref, dry_run="false"):
+        """The workflow's own first step, and what it hands on."""
         output = self.root / "output"
         output.write_text("")
-        done = self.run(RELEASE, "Compare with what is published", TAG=version, GITHUB_OUTPUT=str(output))
-        assert done.returncode == 0, done.stderr
-        found = dict(line.split("=", 1) for line in output.read_text().splitlines())
-        assert found["version"] == version
-        return json.loads(found["addons"])
+        done = subprocess.run(["bash", "-e", "-c", run_blocks(PUBLISH.read_text())[0]], cwd=self.root, capture_output=True, text=True,
+                              env={**self.env, "REF": ref, "DRY_RUN": dry_run, "GITHUB_OUTPUT": str(output)})
+        return done, output.read_text()
 
     def files(self):
-        return self.git("ls-tree", "-r", "--name-only", "HEAD", cwd=self.remote).split()
+        return self.git("ls-tree", "-r", "--name-only", "HEAD", cwd=self.remote).splitlines()
 
     def released(self):
         return re.findall(r"^release create (\S+)", (self.root / "gh.log").read_text(), re.M)
+
+    def built(self):
+        """What a publish must leave in the install repository."""
+        code = self.git("ls-files", "custom_components", cwd=self.sextant / "addons" / ADDON).splitlines()
+        return sorted([".github/workflows/kept.yaml", "LICENSE", "README.md", "hacs.json", *code])
+
+
+TOKEN = "the-built-in-token"
+CODE = f"addons/{ADDON}/custom_components/{ADDON}"
 
 
 @pytest.fixture
@@ -230,26 +287,26 @@ def publisher(tmp_path):
     return _Publisher(tmp_path)
 
 
-BUILT = [".github/kept", f"custom_components/{ADDON}/manifest.json", "new"]
-
-
 @pytest.mark.parametrize(("version", "tags", "newest"), [
-    ("2026.12.10.1", [], None),   # the first publish
+    ("2026.12.10.1", [], None),   # the first publish: there is only .github/workflows
     ("2026.12.10.1", ["2026.12.9.1", "nightly"], None),
     ("2026.12.9.1", ["2026.12.10.1", "2026.12.8.1"], "2026.12.10.1"),   # lower by number, higher as text
     ("2026.12.10.1", ["2026.12.10.1"], "2026.12.10.1"),
-    ("2026.12.10", ["2026.12.10.1"], "2026.12.10.1"),
 ])
 def test_only_a_newer_version_is_pushed(publisher, version, tags, newest):
     publisher.make_install_repository(*tags)
+    github = publisher.git("rev-parse", "HEAD:.github", cwd=publisher.remote)
     done = publisher.publish(version)
     if newest is None:
         assert done.returncode == 0, done.stderr
-        assert publisher.files() == BUILT and publisher.released() == [version]
+        assert publisher.files() == publisher.built() and publisher.released() == [version]
+        manifest = publisher.git("show", f"{version}:custom_components/{ADDON}/manifest.json", cwd=publisher.remote)
+        assert json.loads(manifest)["version"] == version
     else:
         assert done.returncode != 0
-        assert f"{version} is not newer than {newest}" in done.stdout
-        assert publisher.files() == [".github/kept", "stale"] and publisher.released() == []
+        assert f"{version} is not newer than {newest}" in done.stderr
+        assert publisher.state() == publisher.seeded and publisher.released() == []
+    assert publisher.git("rev-parse", "HEAD:.github", cwd=publisher.remote) == github
 
 
 def test_a_manifest_without_a_version_stops_nothing(publisher):
@@ -259,9 +316,14 @@ def test_a_manifest_without_a_version_stops_nothing(publisher):
 
 def test_a_publish_names_the_commit_it_was_built_from(publisher):
     publisher.make_install_repository()
-    assert publisher.publish("2026.12.10.1").returncode == 0
-    trailer = publisher.git("log", "-1", "--format=%s|%(trailers:key=Source-Commit,valueonly)", cwd=publisher.remote)
-    assert trailer == f"Sextant 2026.12.10.1|{publisher.git('rev-parse', 'HEAD', cwd=publisher.sextant)}"
+    output = publisher.root / "output"
+    publisher.git("tag", "2026.12.10.1", cwd=publisher.sextant)
+    assert publisher.script("2026.12.10.1", GITHUB_OUTPUT=str(output)).returncode == 0
+    made = publisher.git("log", "-1", "--format=%s|%(trailers:key=Source-Commit,valueonly,separator=)|%an <%ae>", cwd=publisher.remote)
+    assert made == (f"Sextant 2026.12.10.1|{publisher.git('rev-parse', 'HEAD', cwd=publisher.sextant)}"
+                    "|github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>")
+    # The workflow validates this commit.
+    assert output.read_text() == f"commit={publisher.git('rev-parse', 'HEAD', cwd=publisher.remote)}\n"
 
 
 def test_a_publish_that_pushed_but_did_not_release_is_finished_and_not_overtaken(publisher):
@@ -269,39 +331,43 @@ def test_a_publish_that_pushed_but_did_not_release_is_finished_and_not_overtaken
     (publisher.root / "gh-fails").touch()
     assert publisher.publish("2026.12.10.1").returncode != 0
     pushed = publisher.git("rev-parse", "HEAD", cwd=publisher.remote)
+    assert publisher.files() == publisher.built()
     (publisher.root / "gh-fails").unlink()
     (publisher.root / "gh.log").write_text("")
     done = publisher.publish("2026.12.9.1")   # newer than every tag, older than what was pushed
-    assert done.returncode != 0 and "2026.12.9.1 is older than 2026.12.10.1" in done.stdout
+    assert done.returncode != 0 and "2026.12.9.1 is older than 2026.12.10.1" in done.stderr
     assert publisher.released() == [] and publisher.git("rev-parse", "HEAD", cwd=publisher.remote) == pushed
     done = publisher.publish("2026.12.10.1")   # the same again
     assert done.returncode == 0, done.stderr
     assert publisher.released() == ["2026.12.10.1"] and publisher.git("rev-parse", "HEAD", cwd=publisher.remote) == pushed
 
 
-def test_a_release_publishes_what_is_not_published_yet(publisher):
-    assert publisher.to_publish("2026.12.1.1") == [ADDON], "there is no install repository"
+def test_only_a_changed_add_on_is_published(publisher):
     publisher.make_install_repository()
-    assert publisher.to_publish("2026.12.2.1") == [ADDON], "nothing was published"
     assert publisher.publish("2026.12.2.1").returncode == 0
+    before = publisher.state()
     publisher.change("README.md")
-    assert publisher.to_publish("2026.12.3.1") == []
-    for number, path in enumerate((f"addons/{ADDON}/code", "LICENSE", "tools/build_addon.sh"), 4):
+    for version in ("2026.12.2.1", "2026.12.3.1"):   # the daily run without a new release, and with one
+        done = publisher.publish(version)
+        assert done.returncode == 0 and "has not changed since 2026.12.2.1" in done.stdout, done.stderr
+        assert publisher.state() == before and publisher.released() == ["2026.12.2.1"]
+    for number, path in enumerate((f"{CODE}/const.py", "LICENSE", "tools/build_addon.sh"), 4):
         publisher.change(path)
-        assert publisher.to_publish(f"2026.12.{number}.1") == [ADDON], path
-        publisher.change("README.md")   # and still in the next release, when that one's publish failed or never ran
-        assert publisher.to_publish(f"2026.12.{number}.2") == [ADDON], path
-        assert publisher.publish(f"2026.12.{number}.2").returncode == 0
-        assert publisher.to_publish(f"2026.12.{number}.3") == []
+        publisher.change("README.md")   # and still when the release after it is the first to be published
+        assert publisher.publish(f"2026.12.{number}.1").returncode == 0
+        assert publisher.released()[-1] == f"2026.12.{number}.1", path
 
 
 def test_a_push_without_its_release_still_counts_as_unpublished(publisher):
     publisher.make_install_repository()
     assert publisher.publish("2026.12.1.1").returncode == 0
-    publisher.change(f"addons/{ADDON}/code")
+    publisher.change(f"{CODE}/const.py")
     (publisher.root / "gh-fails").touch()
     assert publisher.publish("2026.12.2.1").returncode != 0
-    assert publisher.to_publish("2026.12.3.1") == [ADDON]
+    (publisher.root / "gh-fails").unlink()
+    publisher.change("README.md")
+    assert publisher.publish("2026.12.3.1").returncode == 0
+    assert publisher.released()[-1] == "2026.12.3.1"
 
 
 def test_an_add_on_published_from_elsewhere_is_published_again(publisher):
@@ -311,11 +377,122 @@ def test_an_add_on_published_from_elsewhere_is_published_again(publisher):
     publisher.change("README.md")
     assert publisher.publish("2026.12.1.1").returncode == 0
     publisher.git("switch", "-q", "main", cwd=publisher.sextant)
-    assert publisher.to_publish("2026.12.2.1") == [ADDON]
+    assert publisher.publish("2026.12.2.1").returncode == 0
+    assert publisher.released() == ["2026.12.1.1", "2026.12.2.1"]
 
 
-def test_a_publish_waits_for_the_one_before_it():
-    job = PUBLISH.read_text().split("\njobs:\n")[1]
-    # A dry run has a group of its own: as the newest in line it could take a waiting publish's place.
-    assert ("\n    concurrency:\n      group: ${{ inputs.dry_run && github.run_id || inputs.addon }}"
-            "\n      cancel-in-progress: false\n") in job
+def refused(publisher, done, reason):
+    assert done.returncode != 0 and reason in done.stderr, done.stderr
+    assert publisher.state() == publisher.seeded and publisher.released() == []
+
+
+def test_only_a_full_release_is_published(publisher):
+    publisher.make_install_repository()
+    commit = publisher.git("rev-parse", "HEAD", cwd=publisher.sextant)
+    for ref in ("main", commit, "v2026.12.1.1", "2026.12.1", "3.4.1"):
+        refused(publisher, publisher.script(ref), "Only a Sextant release tag")
+    publisher.git("branch", "2026.12.1.1", cwd=publisher.sextant)   # it looks like a tag
+    refused(publisher, publisher.script("2026.12.1.1"), "is not at the tag 2026.12.1.1")
+    publisher.git("tag", "2026.12.2.1", cwd=publisher.sextant)
+    publisher.sextant_release(pre=True)
+    refused(publisher, publisher.script("2026.12.2.1"), "not a full Sextant release")
+    publisher.sextant_release(draft=True)
+    refused(publisher, publisher.script("2026.12.2.1"), "not a full Sextant release")
+    (publisher.root / "release.json").unlink()   # a tag that was never released
+    refused(publisher, publisher.script("2026.12.2.1"), "not a full Sextant release")
+    publisher.sextant_release()
+    with (publisher.sextant / "LICENSE").open("a") as file:
+        file.write("edited")
+    refused(publisher, publisher.script("2026.12.2.1"), "uncommitted changes")
+    publisher.git("checkout", "-q", "--", ".", cwd=publisher.sextant)
+    publisher.change("README.md")   # the checkout has moved on from the tag
+    refused(publisher, publisher.script("2026.12.2.1"), "is not at the tag 2026.12.2.1")
+
+
+def test_a_publish_needs_its_token(publisher):
+    publisher.make_install_repository()
+    publisher.git("tag", "2026.12.2.1", cwd=publisher.sextant)
+    refused(publisher, publisher.script("2026.12.2.1", GH_TOKEN=""), "GH_TOKEN")
+
+
+def test_a_dry_run_only_builds(publisher):
+    publisher.make_install_repository()
+    commit = publisher.git("rev-parse", "HEAD", cwd=publisher.sextant)
+    publisher.git("tag", "2026.12.2.1", cwd=publisher.sextant)
+    for ref in ("main", "feature/some-branch", commit, "2026.12.2.1"):
+        done = publisher.script(ref, "--dry-run", GH_TOKEN="")
+        assert done.returncode == 0, done.stderr
+        assert "would be published" in done.stdout and commit in done.stdout
+        tree = publisher.work / "build/tree"   # what the workflow uploads
+        assert sorted(str(p.relative_to(tree)) for p in tree.rglob("*") if p.is_file()) == publisher.built()[1:]
+        assert (publisher.work / f"build/{ADDON}.zip").is_file()
+        assert publisher.git("status", "--porcelain", cwd=publisher.work / "install") == ""
+    assert publisher.state() == publisher.seeded
+    assert (publisher.root / "gh.log").read_text() == ""   # it asks GitHub nothing, so it needs no token
+    assert publisher.publish("2026.12.2.1").returncode == 0
+    done = publisher.script("main", "--dry-run")
+    assert done.returncode == 0 and "has not changed since 2026.12.2.1" in done.stdout
+    assert (publisher.work / "build/tree/hacs.json").is_file()
+
+
+HOSTILE = ["; touch pwned", "$(touch pwned)", "`touch pwned`", "main\ntouch pwned", "2026.12.1.1\ntouch pwned",
+           "2026.12.1.1\n::set-env name=x::y", "-q", "--dry-run", "--upload-pack=touch pwned", "main --dry-run"]
+
+
+@pytest.mark.parametrize("ref", HOSTILE)
+def test_a_hostile_ref_is_refused(publisher, ref):
+    publisher.make_install_repository()
+    for args in ([], ["--dry-run"]):
+        done = publisher.script(ref, *args)
+        refused(publisher, done, "not a ref")
+        assert "\n::" not in done.stdout + done.stderr   # nor shown: a line of it could be a command to the runner
+    for dry_run in ("false", "true"):
+        done, output = publisher.choose(ref, dry_run)
+        assert done.returncode != 0 and output == "" and "::set-env" not in done.stdout + done.stderr
+    assert not list(publisher.root.rglob("pwned"))
+
+
+def test_the_workflow_chooses_the_newest_full_release(publisher):
+    (publisher.root / "latest.json").write_text('{"tag_name": "2026.12.5.1"}')
+    for dry_run in ("", "false", "true"):   # empty on a schedule
+        assert publisher.choose("", dry_run)[1] == "ref=2026.12.5.1\n"
+    assert publisher.choose("2026.12.4.1")[1] == "ref=2026.12.4.1\n"
+    done, output = publisher.choose("pets-toybox")
+    assert done.returncode != 0 and output == ""
+    assert publisher.choose("pets-toybox", "true")[1] == "ref=pets-toybox\n"
+    publisher.sextant_release(pre=True)   # refused before any of its code runs
+    done, output = publisher.choose("2026.12.4.1")
+    assert done.returncode != 0 and output == "" and "not a full Sextant release" in done.stdout
+    assert publisher.choose("2026.12.4.1", "true")[1] == "ref=2026.12.4.1\n"
+    (publisher.root / "latest.json").write_text('{"tag_name": "$(touch pwned)"}')
+    done, output = publisher.choose("")
+    assert done.returncode != 0 and output == "" and not list(publisher.root.rglob("pwned"))
+
+
+@pytest.mark.parametrize("trailer", ["$(touch pwned)", "`touch pwned`", "--output=pwned", "HEAD", "0" * 40, "abc1234"])
+def test_hostile_history_in_the_install_repository_is_only_text(publisher, trailer):
+    tag = "v$(touch${IFS}pwned)"
+    publisher.make_install_repository("2026.12.1.1", tag, ";id", message=f"Sextant\n\nSource-Commit: {trailer}")
+    done = publisher.publish("2026.12.2.1")
+    assert done.returncode == 0, done.stderr
+    assert publisher.released() == ["2026.12.2.1"]
+    assert not list(publisher.root.rglob("pwned"))
+
+
+def test_a_built_tree_with_workflows_is_refused(publisher):
+    publisher.make_install_repository()
+    with (publisher.sextant / "tools/build_addon.sh").open("a") as file:
+        file.write('\nmkdir -p "$out/.github/workflows"\n')
+    publisher.change("README.md")
+    refused(publisher, publisher.publish("2026.12.2.1"), "holds .github")
+
+
+def test_only_the_add_ons_own_repository_is_written(publisher):
+    """The publish replaces every file it finds there."""
+    publisher.make_install_repository()
+    publisher.git("tag", "2026.12.2.1", cwd=publisher.sextant)
+    publisher.git("remote", "add", "origin", "https://github.com/davidcoulson/sextant.git", cwd=publisher.sextant)
+    done = subprocess.run(["tools/publish_addon.sh", ADDON, "2026.12.2.1", "."], cwd=publisher.sextant, env=publisher.env,
+                          capture_output=True, text=True)
+    refused(publisher, done, "not a checkout of davidcoulson/sextant-pets-toybox")
+    assert publisher.git("status", "--porcelain", cwd=publisher.sextant) == ""

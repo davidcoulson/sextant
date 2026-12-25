@@ -79,23 +79,47 @@ touches `frontend/` needs a page reload, not a Home Assistant restart; the
 panel asks for a restart only when the Python sources on disk differ from
 the ones that were loaded.
 
-The same workflow then publishes each add-on in `addons/` to its own install
-repository (`sextant_pets_toybox` to `davidcoulson/sextant-pets-toybox`), with
-the same version, unless nothing it is built from (its folder, `LICENSE` and
-`tools/build_addon.sh`) has changed since its newest release there. Each
-publish commit names the Sextant commit it was built from (`Source-Commit:`),
-and that is what the workflow compares with. An add-on whose `MIN_SEXTANT` is
-newer than the release is refused, and so is a version older than what the
-install repository holds, or one it has already released. If a publish fails,
-Sextant's own release stands: run the failed job again, or run "Publish an
-add-on" by hand from the release's tag. The same version finishes a publish
-that stopped between its push and its release. A pre-release publishes no
-add-on. The next release makes up for either. To see what would be published,
-run `tools/build_addon.sh sextant_pets_toybox <version> <new folder>`; it
-builds only files git tracks, so `git add` a new one first.
+### Publishing an add-on
+
+Sextant's release publishes only Sextant. Each add-on in `addons/` has an
+install repository, where the Marketplace finds it (`sextant_pets_toybox` has
+`davidcoulson/sextant-pets-toybox`), and that repository fetches the add-on
+from here itself. No token is stored anywhere: its workflow reads this public
+repository and writes to its own with the token GitHub gives every run.
+
+After a Sextant release, open the install repository's Actions, choose
+**Publish** and run it. Left empty, `ref` is Sextant's newest full release. It
+also runs once a day, but GitHub switches off scheduled workflows in a
+repository with no activity for 60 days, so running it by hand is the
+dependable way.
+
+- The add-on gets Sextant's version. When nothing it is built from (its folder,
+  `LICENSE` and `tools/build_addon.sh`) has changed since its newest release,
+  the run says so and publishes nothing. Each publish commit names the Sextant
+  commit it was built from (`Source-Commit:`), and that is what is compared.
+- Refused: anything but the tag of a full Sextant release, a release older than
+  the add-on's `MIN_SEXTANT`, and a version not newer than what the install
+  repository has.
+- If a publish fails, run it again with the same `ref`: that also finishes one
+  that stopped between its push and its release.
+
+To try it from a branch, run Publish with the branch (or a full commit) as
+`ref` and `dry_run` ticked. It says what a publish would do, keeps the tree and
+the zip as an artifact of the run, and changes nothing. The version in a
+branch's build is 9999.0.0.0. To only build on your own machine, run
+`tools/build_addon.sh sextant_pets_toybox <version> <new folder>`; it builds
+only files git tracks, so `git add` a new one first.
+
+The work is done by `tools/publish_addon.sh`, taken from the release being
+published. Only the two workflow files, in
+`addons/<add-on>/.github/workflows/`, are copied to the install repository by
+hand, because a publish never touches `.github` there. Copy both whenever
+either changes here.
+
+### Reloading while developing
 
 While developing, the `sextant.reload_code` action (admins only) replaces
-that restart: it unloads Sextant, imports the Python files from disk again
+a restart: it unloads Sextant, imports the Python files from disk again
 and sets it up. It leans on Home Assistant internals, so a restart remains
 the supported way to load a release. Reload any open Sextant page
 afterwards: a map that stays open keeps its old data feed. The `/api/sextant/...` HTTP endpoints,

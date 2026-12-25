@@ -28,6 +28,9 @@ follows around the house, in Home Assistant:
 
 ## Load an update without a restart
 
+An update comes out after a Sextant release that changed Toybox, and has that
+release's version number.
+
 After downloading an update, run this action (admins only), then refresh the
 browser:
 
