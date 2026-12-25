@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from homeassistant.helpers import issue_registry as ir
 
 from cycle_house import PHONE_ID
 from sextant import cycle_log, world
@@ -333,6 +334,18 @@ def ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors):
     ids = {line["d"]["unique_id"] for line in out if line["k"] == "entity" and line["e"].startswith("sensor.phone_")}
     assert ids and all(re.fullmatch(r"room_h_[0-9a-f]{16}", uid) for uid in ids), "the changed engine did use it"
     assert PHONE_ID not in (tmp_path / "out.jsonl").read_text().lower()
+
+
+def test_a_repair_is_written_with_all_it_was_created_with(tmp_path):
+    lines = []
+    hass = cycle_standin.build(tmp_path, lines.append)
+    said = {"is_fixable": False, "severity": "warning", "translation_key": "dead_thing", "translation_placeholders": {"name": "Tom", "age": "2 days"}}
+    later = {**said, "translation_placeholders": {"name": "Tom", "age": "3 days"}}
+    for issue in (said, said, later):
+        ir.async_create_issue(hass, "sextant", "dead_tom", **issue)
+    ir.async_delete_issue(hass, "sextant", "dead_tom")
+    assert lines == [{"k": "issue", "op": "create", "id": "dead_tom", "d": said}, {"k": "issue", "op": "create", "id": "dead_tom", "d": later},
+                     {"k": "issue", "op": "delete", "id": "dead_tom"}]
 
 
 def test_a_line_is_the_same_bytes_whatever_order_its_values_were_made_in():

@@ -229,6 +229,19 @@ def test_a_change_to_what_home_assistant_keeps_of_an_entity_fails_the_gate(versi
     assert differing in ({f"+ entity {domain}", f"- entity {domain}"}, {f"+ entity {domain}"}), done.stdout
 
 
+REPAIR = {"is_fixable": False, "severity": "warning", "translation_key": "dead_thing", "translation_placeholders": {"name": "Tom"}}
+
+
+@pytest.mark.parametrize("other", [{"severity": "error"}, {"translation_key": "dead_receiver"}, {"translation_placeholders": {"name": "Robin"}},
+                                   {"learn_more_url": "https://example.invalid"}], ids=lambda other: next(iter(other)))
+def test_a_change_to_what_a_repair_says_fails_the_gate(versions, recorded, other):  # noqa: F811
+    def raised(said):
+        return _each_cycle(f"ir.async_create_issue(hass, DOMAIN, 'test_one', **{said})")
+    done = versions(raised(REPAIR), raised({**REPAIR, **other}))(recorded[0])
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert sorted(line for line in done.stdout.splitlines() if " x " in line) == ["  1 x + issue", "  1 x - issue"]
+
+
 @pytest.mark.parametrize("base, args, why", [
     ("\n__import__('os').kill(__import__('os').getpid(), 9)\n", (), "the base run was killed by signal 9"),
     ("\nraise SystemExit(7)\n", (), "the base run failed (exit 7)"),
