@@ -18,6 +18,8 @@ _LOGGER = logging.getLogger(__name__)
 INTERFACE = 1
 # Not inside hass.data["sextant"], which reload_code drops whole: this key is on _reset_runtime_state's keep list.
 AFTER_CYCLE = "sextant_after_cycle"
+# The keys of the callbacks that failed on their last call, each warned about already.
+_failing = set()
 
 
 def _core():
@@ -70,6 +72,7 @@ class SextantApi:
 
         def remove() -> None:
             callbacks.pop(key, None)
+            _failing.discard(key)
 
         return remove
 
@@ -102,8 +105,13 @@ def run_after_cycle(hass) -> None:
     """Call the add-ons' callbacks. Nothing one does reaches the positioning cycle."""
     if get(hass) is None:   # the first pass after a reload can come before the core is all set up
         return
-    for callback in list(hass.data.get(AFTER_CYCLE, {}).values()):
+    for key, callback in list(hass.data.get(AFTER_CYCLE, {}).items()):
         try:
             callback()
+            _failing.discard(key)
         except (Exception, asyncio.CancelledError):  # noqa: BLE001 - nothing is awaited here, so a cancel is the add-on's own
+            if key not in _failing:   # not every cycle; and not the error's text, which may hold the add-on's values
+                _failing.add(key)
+                _LOGGER.warning("An add-on's after-cycle callback failed (%s); debug logging of %s has the cause. "
+                                "Not said again until it has worked", getattr(callback, "__module__", None), __name__)
             _LOGGER.debug("An add-on's after-cycle callback %r failed", callback, exc_info=True)

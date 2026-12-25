@@ -341,3 +341,27 @@ def test_an_add_on_removed_during_the_core_s_code_reload_schedules_nothing_yet(t
     assert reloads == []
     assert hass.data[sextant._RELOAD_OWED] is True   # reload_code schedules it when it is done
     asyncio.run(sextant.async_unload_entry(hass, entry))
+
+
+def test_a_failing_callback_warns_once_until_it_works_again(tmp_path, caplog):
+    hass = _with_layout(tmp_path, {})
+    broken = [True]
+
+    def board():
+        if broken:
+            raise ValueError("Socks moved 12 minutes")
+
+    api.get(hass).after_cycle(board)
+    api.get(hass).after_cycle(lambda: None)
+    warnings = lambda: [r for r in caplog.records if r.levelname == "WARNING"]  # noqa: E731
+    with caplog.at_level("INFO", logger=api.__name__):
+        for _ in range(3):
+            api.run_after_cycle(hass)
+        assert len(warnings()) == 1
+        assert __name__ in caplog.text and "Socks" not in caplog.text   # whose it is, and none of its values
+        broken.clear()
+        api.run_after_cycle(hass)
+        broken.append(True)
+        for _ in range(2):
+            api.run_after_cycle(hass)
+    assert len(warnings()) == 2
