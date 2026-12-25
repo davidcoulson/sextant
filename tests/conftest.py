@@ -298,7 +298,8 @@ def _install_homeassistant_stubs():
         "homeassistant.core", HomeAssistant=object, ServiceCall=object, callback=lambda f: f,
         ServiceResponse=dict, SupportsResponse=types.SimpleNamespace(NONE="none", ONLY="only", OPTIONAL="optional"),
     )
-    _module("homeassistant.exceptions", HomeAssistantError=_translated_error(), Unauthorized=type("Unauthorized", (Exception,), {"__init__": lambda self, **kw: Exception.__init__(self, kw)}))
+    error = _translated_error()
+    _module("homeassistant.exceptions", HomeAssistantError=error, ConfigEntryNotReady=type("ConfigEntryNotReady", (error,), {}), Unauthorized=type("Unauthorized", (Exception,), {"__init__": lambda self, **kw: Exception.__init__(self, kw)}))
     # `from homeassistant.helpers import config_validation as cv` reads the
     # attribute off the parent package (like panel_custom above).
     helpers.config_validation = _module(
