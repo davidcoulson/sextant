@@ -38,7 +38,7 @@ def _house(tmp_path, *, on_disk=None, release=MIN_SEXTANT, interface=INTERFACES[
     hass = make_hass(tmp_path)
     core = types.SimpleNamespace(entry_id="core", domain="sextant", state=ConfigEntryState[state], disabled_by=None)
     house = types.SimpleNamespace(hass=hass, core=core, cores=[core], entry=_Entry(), reloads=[], listeners={}, api=None,
-                                  platforms=[])
+                                  platforms=[], static=[])
 
     async def forward(entry, platforms):
         house.platforms.extend(platforms)
@@ -60,6 +60,11 @@ def _house(tmp_path, *, on_disk=None, release=MIN_SEXTANT, interface=INTERFACES[
             e for e in house.cores if e.domain == domain and (include_disabled or not e.disabled_by)],
         async_schedule_reload=house.reloads.append,
         async_forward_entry_setups=forward, async_unload_platforms=unload)
+
+    async def serve(configs):
+        house.static.extend(configs)
+
+    hass.http = types.SimpleNamespace(async_register_static_paths=serve)
     hass.bus.async_listen = lambda event, target: (house.listeners.update({event: target})
                                                    or (lambda: house.listeners.pop(event)))
     return house
@@ -192,11 +197,12 @@ def test_unload_leaves_none_of_its_own_data_but_what_must_outlive_it(tmp_path):
     house = _house(tmp_path)
     flags = {f"{DOMAIN}_reloading": True, f"{DOMAIN}_reload_blocked": True}
     house.hass.data.update(flags)
+    paths = {f"{DOMAIN}_static_paths": {f"/{DOMAIN}/{toybox._CODE_VERSION}"}}   # which Home Assistant cannot take back
     _set_up(house)
     assert asyncio.run(toybox.async_unload_entry(house.hass, house.entry)) is True
     for stop in house.entry.on_unload:   # as Home Assistant does after it
         stop()
-    assert {k: v for k, v in house.hass.data.items() if k.startswith(DOMAIN)} == flags
+    assert {k: v for k, v in house.hass.data.items() if k.startswith(DOMAIN)} == flags | paths
     assert house.listeners == {} and house.platforms == []
     house.cores.clear()
     _changed(house, "REMOVED")

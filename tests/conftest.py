@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import types
+from collections import namedtuple
 from datetime import datetime
 from pathlib import Path
 
@@ -224,7 +225,8 @@ def _install_homeassistant_stubs():
     ))
     _module("homeassistant")
     components = _module("homeassistant.components")
-    _module("homeassistant.components.http", HomeAssistantView=object)
+    _module("homeassistant.components.http", HomeAssistantView=object,
+            StaticPathConfig=namedtuple("StaticPathConfig", "url_path path cache_headers", defaults=[True]))
 
     async def _async_register_panel(*a, **k):
         return None
@@ -240,6 +242,8 @@ def _install_homeassistant_stubs():
         "homeassistant.components.frontend",
         async_register_built_in_panel=lambda *a, **k: None,
         async_remove_panel=lambda *a, **k: None,
+        add_extra_js_url=lambda *a, **k: None,
+        remove_extra_js_url=lambda *a, **k: None,
     )
     helpers = _module("homeassistant.helpers")
     # `from homeassistant.helpers.storage import Store` — expose the submodule

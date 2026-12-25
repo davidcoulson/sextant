@@ -12,7 +12,7 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-from . import handover, requires
+from . import handover, requires, resources
 from .const import DOMAIN, INTERFACES, MIN_SEXTANT, PARENT, PARENT_NAME, PARENT_URL
 
 # The version this module's code is, read at import (which runs in the import executor).
@@ -95,13 +95,14 @@ async def async_setup_entry(hass, entry) -> bool:
     # The next try goes on from here, but one removal that failed raises its first error again until a restart.
     except Exception as err:  # noqa: BLE001 - whatever stopped it, setup waits
         raise ConfigEntryNotReady(f"Could not take the sensors over from Sextant: {err}") from err
+    await resources.async_load(hass, entry, _CODE_VERSION)
     # Last, so a setup that fails leaves no platform behind.
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass, entry) -> bool:
-    """Nothing of its own is in hass.data yet: what is added there goes here, as reload_code leaves it to this unload.
+    """What it adds to hass.data goes here, as reload_code leaves it to this unload; the static paths stay (resources.py).
 
     Never the flags "<domain>_reloading" and "<domain>_reload_blocked": they are reload_code's."""
     return await hass.config_entries.async_unload_platforms(entry, _PLATFORMS)
