@@ -16,7 +16,7 @@ import pytest
 
 from sextant import cycle_log
 from test_cycle_log import unpacked
-from test_cycle_run import ROOT, _engine_copy, _python, _rewritten, older, recorded  # noqa: F401 - the last is a fixture
+from test_cycle_run import ROOT, _engine_copy, _python, _rewritten, cut, in_hours, older, recorded  # noqa: F401 - the last is a fixture
 import cycle_gate  # isort: skip - tools/ is on the path from test_cycle_run on
 
 # After each cycle, one more thing.
@@ -272,7 +272,8 @@ def test_a_changed_target_of_a_call_fails_the_gate(versions, recorded):  # noqa:
 def test_a_tracker_s_coordinates_read_back_as_a_state_fail_the_gate(versions, recorded):  # noqa: F811
     def publishes(latitude):
         return _each_cycle(f"""tracker = hass.data["sextant_trackers"]["robin"]
-    tracker._attr_location_name, tracker._attr_latitude, tracker._attr_longitude = None, {latitude}, 2.0
+    tracker._attr_location_name = tracker._attr_in_zones = None
+    tracker._attr_latitude, tracker._attr_longitude = {latitude}, 2.0
     tracker.async_write_ha_state()
     hass.bus.async_fire("sextant_test", {{"state": world.state(hass, tracker.entity_id).state}})""")
     # The tracker's own line differs either way: it is what the engine makes of the state that is looked at.
@@ -295,6 +296,30 @@ def test_a_run_that_did_not_finish_gives_no_verdict(versions, recorded, base, ar
 def test_against_itself_too_what_is_asked_around_the_recording_is_nothing_published(versions, recorded):  # noqa: F811
     done = versions()(recorded[0], "--ticks", "0", against=("--self",))
     assert done.returncode == 4 and "nothing was compared" in done.stderr, done.stdout + done.stderr
+
+
+def test_a_recording_that_ends_in_a_cut_is_compared_up_to_it_and_one_cut_earlier_gives_no_verdict(versions, recorded, tmp_path):  # noqa: F811
+    gate, whole = versions(), in_hours(recorded[0], tmp_path / "whole", 0.4, 0.7)
+    done = gate(cut(shutil.copytree(whole, tmp_path / "end"), 2))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "DAMAGED: 0002.jsonl" in done.stdout and "What came after that is NOT COMPARED." in done.stdout
+    next((gone := shutil.copytree(whole, tmp_path / "gone")).glob("0001.*")).unlink()
+    for recording, what in ((cut(shutil.copytree(whole, tmp_path / "early"), 1), "0001.jsonl"), (gone, "no file 0001")):
+        done = gate(recording, "--ticks", 12)
+        assert done.returncode == 4 and "NO VERDICT: the recording is DAMAGED: " + what in done.stderr, done.stdout + done.stderr
+        assert "Nothing published differs" not in done.stdout
+
+
+def test_warnings_are_said_with_the_verdict_and_fail_nothing(versions, recorded):  # noqa: F811
+    done = versions(head=_each_cycle("_LOGGER.warning('%s was not found', 'Robin')"))(recorded[0], "--ticks", 30)
+    assert done.returncode == 0 and "Robin" not in done.stdout, done.stdout + done.stderr
+    assert "WARNINGS of the engine (not a failure): '%s was not found', 0 on the base, " in done.stdout.split("Compared, ")[1]
+
+
+def test_outputs_among_the_recording_are_refused(versions, recorded):  # noqa: F811
+    before = sorted(recorded[0].iterdir())
+    done = versions()(recorded[0], "--out", recorded[0] / "kept")
+    assert done.returncode == 4 and "--out" in done.stderr and sorted(recorded[0].iterdir()) == before
 
 
 @pytest.mark.parametrize("both", [True, False])
@@ -343,7 +368,7 @@ def test_both_runs_go_at_once_and_one_that_fails_stops_the_other(versions, recor
 @pytest.mark.parametrize("how, args, running_when", [
     (signal.SIGTERM, (), "*/*-head.jsonl"),
     (signal.SIGHUP, (), "*/*-head.jsonl"),
-    (signal.SIGTERM, ("--restart-at", "40"), "*/restart_*/before.jsonl"),
+    (signal.SIGTERM, ("--restart-at", "40"), "*/restart_*/before.jsonl.new"),
 ])
 def test_a_gate_that_is_stopped_takes_its_runs_and_their_files_with_it(versions, recorded, how, args, running_when):  # noqa: F811
     gate = versions(base="\n__import__('time').sleep(100)\n")
@@ -391,10 +416,22 @@ def test_the_kept_outputs_of_two_recordings_need_two_names(versions, recorded, t
     assert done.returncode == 4 and "same name" in done.stderr
 
 
-def test_ticks_and_out(versions, recorded, tmp_path):  # noqa: F811
-    done = versions()(recorded[0], "--ticks", "12", "--out", tmp_path / "kept")
+@pytest.mark.parametrize("there", [False, True])
+def test_ticks_and_out(versions, recorded, tmp_path, there):  # noqa: F811
+    names = [f"{recorded[0].name}-{side}.jsonl{screen}" for side in ("base", "head") for screen in ("", ".screen")]
+    if there:   # the folder and the files of an earlier time, open to all
+        (tmp_path / "kept").mkdir()
+        for name in names:
+            (tmp_path / "kept" / name).write_text("earlier")
+            (tmp_path / "kept" / name).chmod(0o644)
+    umask = os.umask(0)
+    try:
+        done = versions()(recorded[0], "--ticks", "12", "--out", tmp_path / "kept")
+    finally:
+        os.umask(umask)
     assert done.returncode == 0 and done.stdout.count(": 12 ticks, ") == 2, done.stdout + done.stderr
-    assert stat.S_IMODE((tmp_path / "kept").stat().st_mode) == 0o700
+    assert there or stat.S_IMODE((tmp_path / "kept").stat().st_mode) == 0o700
+    assert {path.name: stat.S_IMODE(path.stat().st_mode) for path in (tmp_path / "kept").iterdir()} == dict.fromkeys(names, 0o600)
     base, head = (tmp_path / "kept" / f"{recorded[0].name}-{side}.jsonl" for side in ("base", "head"))
     assert base.read_bytes() == head.read_bytes() != b"" and stat.S_IMODE(base.stat().st_mode) == 0o600
 
@@ -402,7 +439,7 @@ def test_ticks_and_out(versions, recorded, tmp_path):  # noqa: F811
 def test_a_wrong_command_is_not_exit_2(versions, recorded):  # noqa: F811
     gate = versions()
     for args, against in (((), ()), (("--allow", "sensor.phone"), ("--base", "HEAD")), (("--allow", "state x"), ("--self",)),
-                          ((), ("--base", "no-such-branch"))):
+                          ((), ("--base", "no-such-branch")), (("--ticks", "-1"), ("--self",))):
         done = gate(recorded[0], *args, against=against)
         assert done.returncode == 4 and done.stderr.startswith("cycle_gate: "), done.stderr
 
@@ -526,6 +563,18 @@ def test_against_itself_a_question_has_to_be_the_same_too(tmp_path):
     found = _compare(tmp_path, [{"i": 1, "k": "miss", "n": "state", "a": ["x"]}], [])
     assert found.code() == 0
     assert cycle_gate.Comparison([tmp_path / "base", tmp_path / "head"], strict=True).code() == 1
+
+
+def test_what_a_run_says_of_itself_is_nothing_published(tmp_path):
+    def said(n):
+        return [{"i": None, "k": "damage", "what": "0003.jsonl.zst", "lines": 7, "last": True}, {"i": None, "k": "from", "n": 40}, _state(1, "sensor.a"),
+                {"i": None, "k": "warned", "what": "%s is late", "n": n}, {"i": None, "k": "untapped", "what": "states.get", "n": 0}]
+    found = _compare(tmp_path, said(1), said(2))
+    assert found.code() == 0 and found.kinds == {"state": 2}
+    assert [line["what"] for line in found.damage.values()] == ["0003.jsonl.zst"]
+    assert "WARNINGS of the engine (not a failure): '%s is late', 1 on the base, 2 on this checkout" in found.beside()
+    with pytest.raises(argparse.ArgumentTypeError):
+        cycle_gate._pattern("damage *")
 
 
 def test_ticks_out_of_order_are_not_compared(tmp_path):

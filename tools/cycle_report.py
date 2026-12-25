@@ -4,7 +4,8 @@
 
 The house's side is the recording's `pub` lines: every state Sextant's entities took while it was recorded. The two
 sides are held against each other at the end of every cycle, by state (attributes are not compared), for the entities
-both sides have. A run that stopped early is compared as far as it went.
+both sides have. A run that stopped early is compared as far as it went, and one that was started again in the middle
+(cycle_run.py --from) from there on. What was not compared is said, and so is what the recording has lost.
 
 The run writes one `miss` line for each question the recording could not answer in a tick, and one `borrowed` line for each
 it answered with what another tick read later, with how often it was asked there. The output of an older runner does not
@@ -37,7 +38,7 @@ from bisect import bisect_left, bisect_right, insort
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from cycle_run import HERE, NOT_PLAYED, Refused, _own_cycle_log, untapped_kind
+from cycle_run import HERE, NOT_PLAYED, Refused, _own_cycle_log, damaged, untapped_kind
 
 KINDS = ("room", "floor", "spot")
 _THING = re.compile(rf"sensor\.(.+)_sextant_({'|'.join(KINDS)})")
@@ -80,9 +81,9 @@ def _cut(path: str) -> bool:
 
 def _state(line: dict):
     """The state Home Assistant would show for a `state` line of the run (as cycle_standin._States.write has it). Of a
-    tracker with coordinates and no name Home Assistant makes it from its zones, which the run does not know (the stand-in
+    tracker with coordinates, and neither a name nor zones it says it is in, Home Assistant makes it from its zones, which the run does not know (the stand-in
     takes it for not_home, and the house may have said Work): such a fix is given back as it is, (latitude, longitude, accuracy)."""
-    if line.get("location_name") is None and line.get("latitude") is not None and line.get("longitude") is not None:
+    if line.get("state") is None and line.get("location_name") is None and line.get("latitude") is not None and line.get("longitude") is not None:
         return line["latitude"], line["longitude"], line.get("location_accuracy")
     value = next((line[key] for key in ("state", "native_value", "is_on", "location_name") if line.get(key) is not None), None)
     return "unknown" if value is None else ("on" if value else "off") if isinstance(value, bool) else str(value)
@@ -148,8 +149,8 @@ class Side:
         self.states[entity] = state   # None: removed
 
 
-def _compare(reader, run: str, last: int, complete) -> dict:
-    """Both files walked side by side, a line at a time. Of a run not known to be complete the cycle its last line is in
+def _compare(reader, run: str, began: int, last: int, complete) -> dict:
+    """Both files walked side by side, a line at a time, from the tick or push the run began at, counted from 1. Of a run not known to be complete the cycle its last line is in
     may lack others: that one is not compared."""
     lags = {kind: Lag() for kind in (*KINDS, "all")}
     cycles, compared, ticks, stopped = 0, 0, 0, False
@@ -215,7 +216,7 @@ def _compare(reader, run: str, last: int, complete) -> dict:
             reads[line["n"]] += 1
         elif line["k"] in ("tick", "push"):
             recorded += 1
-            if stopped:
+            if stopped or recorded < began:
                 continue
             take(line["i"])
             if line["n"] == "cycle":
@@ -238,13 +239,16 @@ def _compare(reader, run: str, last: int, complete) -> dict:
                         ours.states[entity] = placed[fix]
                         if not isinstance(before, tuple) and before != placed[fix]:
                             changed("run")(entity, placed[fix], *when)
-            house.says(line["e"], line["s"])
+            if recorded < began:
+                house.states[line["e"]] = line["s"]   # what it had then, and no change for the run to make
+            else:
+                house.says(line["e"], line["s"])
     take(math.inf)
     if cycles and complete and not stopped:
         compare()
 
     both = {entity: counts for entity, counts in score.items() if entity in ours.states}
-    return {"cycles": compared, "ticks": ticks, "recorded_ticks": recorded,
+    return {"began": began, "cycles": compared, "ticks": ticks, "recorded_ticks": recorded,
             "reads": dict(reads.most_common()),
             **{UNANSWERED[kind]: {name: {"lines": len(asks), "asks": None if None in asks else sum(asks), "questions": len(questions),
                                          "ticks": dict(Counter(in_ticks.values()).most_common())}
@@ -315,11 +319,16 @@ def report(recording: str, run: str, kept: str | None = None, ids: bool = False)
     if not os.path.isfile(run):
         raise Refused("the second argument is not a file")
     reader = _own_cycle_log().Reader(recording)
-    last, errors, unknown, asked, counted = 0, Counter(), {}, set(), {}
+    began, last, errors, unknown, asked, counted = 1, 0, Counter(), {}, set(), {}
+    damage = reader.damage()
     for line in _run_lines(run):
         last = max(last, line["i"] or 0)
         if line["k"] == "error":
             errors[line["where"]] += 1
+        elif line["k"] == "from":
+            began = line["n"]
+        elif line["k"] == "damage" and line["i"] is not None:   # in an answer: the reader finds the others itself
+            damage.append({key: line[key] for key in ("what", "lines", "last")})
         elif line["k"] == "unknown":
             unknown[line["n"]] = line["asks"]
         elif line["k"] == "untapped":
@@ -335,10 +344,10 @@ def report(recording: str, run: str, kept: str | None = None, ids: bool = False)
         what["asks"] = None if what["asks"] is None or text not in counted else what["asks"] + counted[text]
         if ids:
             what.setdefault("ids", []).append(text)
-    found = _compare(reader, run, last, complete)
+    found = _compare(reader, run, began, last, complete)
     here = {"python": platform.python_version(), **{name: importlib.metadata.version(name) for name in ("numpy", "shapely")}}
     agreement = _agreement(found, ids)   # first: it takes what names entities out of `found`
-    return {"complete": complete, "last_tick": last, "unknown": unknown, **found, **agreement, "errors": dict(errors.most_common()),
+    return {"complete": complete, "last_tick": last, "damage": damage, "unknown": unknown, **found, **agreement, "errors": dict(errors.most_common()),
             "untapped": dict(sorted(untapped.items(), key=lambda item: -(item[1]["asks"] or 0))),
             "rules": _rules(kept) if kept else None,
             "sextant": reader.header.get("sextant"),
@@ -365,6 +374,7 @@ def _asks(readers) -> str:
 
 def _text(out: dict, ids: bool):
     """The report, line by line. The misses come first: with many of them the rest means little."""
+    yield from map(damaged, out["damage"])
     if out["unknown"]:
         newer = ", ".join(f"{name} ({asks:,} asks)" for name, asks in out["unknown"].items())
         yield f"NOT COMPARED: the recording is older than {newer}. What depends on it is not proven."
@@ -385,8 +395,10 @@ def _text(out: dict, ids: bool):
     yield f"Errors of the engine in the run: {_counts(out['errors'], none)}"
     yield ""
     yield f"Compared at the end of {out['cycles']:,} cycles, over {out['ticks']:,} of {out['recorded_ticks']:,} ticks and pushes"
-    if out["ticks"] < out["recorded_ticks"]:
-        yield f"  The run's last line is of tick {out['last_tick']:,}: it was stopped there, or wrote nothing after it."
+    if out["began"] > 1:
+        yield f"  The run began at tick or push {out['began']:,} of the recording: only what follows was compared."
+    if out["began"] - 1 + out["ticks"] < out["recorded_ticks"]:
+        yield f"  NOT COMPARED: what the recording has after tick {out['last_tick']:,}: the run was stopped there, or wrote nothing after it."
     yield "Things, share of cycles in which the run says what the house said:"
     for kind, of_kind in out["things"].items():
         yield f"  {kind}: {_percent(of_kind['alike'], of_kind['of'])}" + (

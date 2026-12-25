@@ -167,7 +167,7 @@ def test_a_run_that_stopped_early_is_compared_as_far_as_it_went(pair):
     out = _json(recording, run)
     assert (out["cycles"], out["ticks"], out["recorded_ticks"]) == (1, 2, 10)
     assert out["things"]["room"]["alike"] == out["things"]["room"]["of"] == 1
-    assert "last line is of tick 2" in _report(recording, run).stdout
+    assert "NOT COMPARED: what the recording has after tick 2: " in _report(recording, run).stdout
 
 
 def test_a_run_of_another_recording_is_refused(pair):
@@ -345,3 +345,49 @@ def test_a_fix_the_run_has_a_tick_before_the_house_is_known_once_the_house_says_
                         *(_said(n, tracker, latitude=1.0, longitude=2.0, location_accuracy=10, location_name=None) for n in (3, 9)), END]))
     assert out["entities"]["unplaced"] == {"device_tracker": 1} and out["entities"]["all"]["alike"] == out["entities"]["all"]["of"] == 4
     assert (out["lag"]["all"]["cycles"], out["lag"]["all"]["house_alone"]) == ({"-1": 1}, 0)
+
+
+def test_a_tracker_that_says_its_zones_has_a_state_whatever_its_coordinates(tmp_path):
+    tracker = "device_tracker.robin_sextant"
+
+    def lived(state):
+        return state, {"latitude": 1.0, "longitude": 2.0, "gps_accuracy": 10}
+
+    def ran(i, zones, state):
+        return _said(i, tracker, latitude=1.0, longitude=2.0, location_accuracy=10, in_zones=zones, state=state)
+    out = _json(*_pair(tmp_path, {0: {tracker: lived("home")}, 1: {tracker: lived("Work")}, 2: {tracker: lived("not_home")}, 3: {tracker: lived("home")}},
+                       [ran(1, ["zone.home"], "home"), ran(3, ["zone.office"], "Work"), ran(5, [], "not_home"), END]))
+    assert out["entities"]["all"] == {"entities": 1, "alike": 3, "of": 3} and out["entities"]["unplaced"] == {}
+
+
+def test_a_restarted_run_is_compared_from_where_it_began(tmp_path):
+    lines = [{"k": "from", "i": None, "n": 5}, _said(5, ROOM, state="Dining"), _said(7, ROOM, state="Hall"), _said(9, ROOM, state="Hall"), END]
+    recording, run = _pair(tmp_path, {0: {ROOM: "Kitchen", FLOOR: "Ground"}, 1: {ROOM: "Dining"}, 3: {ROOM: "Hall"}}, lines)
+    out = _json(recording, run)
+    assert (out["began"], out["cycles"], out["ticks"], out["recorded_ticks"]) == (5, 3, 6, 10)
+    assert out["things"]["room"]["alike"] == out["things"]["room"]["of"] == 3
+    assert out["lag"]["room"]["cycles"] == {"0": 1} and out["lag"]["room"]["house_alone"] == 0, "the change before it is not the run's to make"
+    assert out["entities"]["only_house"] == {"sensor": 1}
+    text = _report(recording, run).stdout
+    assert "The run began at tick or push 5 of the recording: only what follows was compared." in text and "NOT COMPARED" not in text
+
+
+def test_a_damaged_recording_is_said_first(pair):
+    recording, run = pair
+    (path,) = recording.glob("*.jsonl.*")
+    path.write_bytes(path.read_bytes()[:-20])
+    run.write_text(json.dumps(END) + "\n")   # nothing of a tick that may be lost now
+    text = _report(recording, run).stdout
+    assert text.startswith(f"DAMAGED: {path.name} was cut short: ") and "What came after that is NOT COMPARED." in text
+
+
+def test_damage_inside_an_answer_and_before_the_end_is_said_too(pair):
+    recording, run = pair
+    lines = run.read_text().splitlines()
+    lines.insert(1, json.dumps({"k": "damage", "i": 1, "what": "an answer of state", "lines": None, "last": False}))
+    run.write_text("".join(line + "\n" for line in lines))
+    (path,) = recording.glob("*.jsonl.*")
+    path.rename(path.with_name(path.name.replace("0000", "0001")))
+    out = _json(recording, run)
+    assert [(line["what"], line["last"]) for line in out["damage"]] == [("no file 0000", False), ("an answer of state", False)]
+    assert _report(recording, run).stdout.count("All after that may be wrong.") == 2

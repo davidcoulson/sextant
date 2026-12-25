@@ -17,7 +17,12 @@ is NOT TESTED, and neither is one that is not named: the engine leaves most empt
 The engine saves its state once a minute. When the runs end less than a minute after tick N no such save is compared, and
 only what is published by then can show that something was lost: choose an N well before the end.
 
-What is published are the lines of every kind but `unknown` and `miss`, `borrowed` and `untapped`, the questions a run asked
+A recording whose last file is cut short, as a crash leaves it, is compared up to there, and that is said with the verdict.
+When anything before that is lost there is none, also if --ticks ends the runs earlier. A last file that is gone altogether
+cannot be seen (cycle_run.py).
+
+What is published are the lines of every kind but `damage`, `from` and `warned`, which the runner says of the run itself,
+`unknown`, and `miss`, `borrowed` and `untapped`, the questions a run asked
 and got no answer to, or only one that another tick read later (`borrowed`). Published lines have to be the same, in the
 same order, tick by tick. Of the questions, one more on this side fails; one fewer is said, and fails nothing by itself.
 How often the same one is asked is no difference, nor when an `untapped` one is first asked, but with --self.
@@ -25,6 +30,7 @@ An `untapped` one that this checkout asks more often is said with the verdict, t
 the question, so another look into the same table of a registry shows as nothing but a higher count.
 An `unknown` line names a reader that is newer than the recording: both sides went on with its default, so what depends
 on it was NOT COMPARED. That fails nothing, and is said with the verdict every time.
+So are the warnings the engine logged, by the text in the code: one may be an error it caught.
 
 --allow leaves the lines whose key matches out of the comparison, on both sides, and says how many there were on each.
 A line's key is its kind, a space, and what it is about:
@@ -44,7 +50,8 @@ the lines themselves only with --show-values. The outputs are deleted at the end
 
 Exit 0: nothing differs. 1: something published differs, an engine error or an absent tick on either side, or (when nothing
 else is wrong) a pattern is unused. 2: this checkout has questions the base does not, and all else is well. 4: no
-verdict, because a run was refused, failed, was killed or stopped before the recording's end, nothing was published, or the command is wrong.
+verdict, because a run was refused, failed, was killed or stopped before the recording's end, nothing was published, the recording is damaged before
+its end, or the command is wrong.
 Run it as the tests are run: Python 3.14, with requirements_test.txt.
 """
 from __future__ import annotations
@@ -65,7 +72,7 @@ import traceback
 from collections import Counter
 from pathlib import Path
 
-from cycle_run import HERE, STORES, Refused, untapped_kind
+from cycle_run import HERE, STORES, Refused, damaged, untapped_kind
 
 SIDES = ("base", "head")   # the head is this checkout
 QUESTIONS = ("miss", "borrowed", "untapped")
@@ -129,7 +136,7 @@ def _pattern(text: str):
 
 def _tick(line: dict) -> float:
     """Its tick. Outside them are what the engine says as it is loaded, and the counts at the end."""
-    return line["i"] if line["i"] is not None else math.inf if line["k"] in ("untapped", "unknown") else -1
+    return line["i"] if line["i"] is not None else math.inf if line["k"] in ("untapped", "unknown", "warned") else -1
 
 
 def _by_tick(path, side: int):
@@ -167,6 +174,8 @@ class Comparison:
         self.differ, self.new, self.gone = Found(), Found(), Found()
         self.excused = {text: [0, 0] for text, _regex in patterns}
         self.unknown = set()
+        self.damage = {}   # what -> its line, of either side
+        self.warned = Counter(), Counter()   # by side
         self.times = Counter(), Counter()   # by side, how often each `untapped` question was asked
         around = {}, {}   # by side, the first line of each `untapped` question: it is written at its first ask alone
         both = heapq.merge(*(_by_tick(path, side) for side, path in enumerate(outputs)), key=lambda part: part[:2])
@@ -174,6 +183,12 @@ class Comparison:
             said, asked, lines_of = ([], []), (Counter(), Counter()), {}
             for _tick_, side, lines in parts:
                 for line, text in lines:
+                    if line["k"] == "damage":
+                        self.damage[line["what"]] = line
+                    elif line["k"] == "warned":
+                        self.warned[side][line["what"]] += line["n"]
+                    if line["k"] in ("damage", "warned", "from"):   # of the run, not of the engine's work
+                        continue
                     key, kind = _key(line), _kind(line)
                     if kind == "unknown":
                         self.unknown.add(line["n"])
@@ -221,9 +236,13 @@ class Comparison:
                 counts = more.setdefault(f"untapped {untapped_kind(key.partition(' ')[2])}", [0, 0])
                 counts[0] += base[key]
                 counts[1] += head[key]
-        return [*(f"NOT COMPARED: this recording is older than {name}; what depends on it is not proven." for name in sorted(self.unknown)),
+        base, head = self.warned
+        return [*map(damaged, self.damage.values()),
+                *(f"NOT COMPARED: this recording is older than {name}; what depends on it is not proven." for name in sorted(self.unknown)),
                 *(f"ASKED MORE OFTEN around the recording (not a failure): {kind}, {was} on the base, {now} on this checkout"
-                  for kind, (was, now) in sorted(more.items()))]
+                  for kind, (was, now) in sorted(more.items())),
+                *(f"WARNINGS of the engine (not a failure): {what!r}, {base[what]} on the base, {head[what]} on this checkout"
+                  for what in sorted(base.keys() | head.keys()))]
 
     def text(self, values: bool):
         yield "Compared, both sides together: " + ", ".join(f"{self.kinds[kind]} {kind}" for kind in SUBJECT if self.kinds[kind])
@@ -271,7 +290,8 @@ def _run(runs, work: str) -> list:
     started = []
     try:
         for (_side, code, out, args), screen in zip(runs, screens):
-            with open(screen, "w") as f:
+            with os.fdopen(os.open(screen, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                os.fchmod(f.fileno(), 0o600)   # one of an earlier time keeps its mode otherwise
                 # TMPDIR: a runner that is killed leaves the engine's own files, and they go when `work` does.
                 started.append(subprocess.Popen(
                     [sys.executable, str(HERE / "cycle_run.py"), *args, "--out", out, *(["--code", code] if code else [])],
@@ -357,6 +377,8 @@ def _run_both(recording: str, codes, options, folder: str, work: str) -> list:
 def gate(args, work: str) -> int:
     if args.out and len({Path(recording).resolve().name for recording in args.recordings}) < len(args.recordings):
         raise Refused("--out: two recordings have the same name, and so would their outputs")
+    if args.out and any(Path(args.out).resolve().is_relative_to(Path(recording).resolve()) for recording in args.recordings):
+        raise Refused("--out is inside a recording")
     folder = args.out or work
     os.makedirs(folder, mode=0o700, exist_ok=True)
     codes = [None if args.self else _base_code(args.base, work), None]
@@ -369,6 +391,8 @@ def gate(args, work: str) -> int:
             stores, saved = _saved_by(recording, codes[0], args.restart_at, work)
             restart = ["--stores", stores, "--from", str(args.restart_at)]
         found = Comparison(_run_both(recording, codes, [*options, *restart], folder, work), args.allow, strict=args.self)
+        if lost := [line for line in found.damage.values() if not line["last"]]:
+            raise Refused("the recording is " + " ".join(map(damaged, lost)))
         if not (found.kinds.keys() | found.left_out.keys()) - {*QUESTIONS, "unknown"}:
             raise Refused("neither run published anything: nothing was compared")
         print("\n".join(found.text(args.show_values)), flush=True)
@@ -402,6 +426,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.self and args.allow:
         parser.error("--self excuses nothing: leave out --allow")
+    if args.ticks is not None and args.ticks < 0:
+        parser.error("--ticks cannot be below 0")
     if args.restart_at is not None and args.restart_at < 1:
         parser.error("--restart-at counts from 1")
     if None not in (args.restart_at, args.ticks) and args.ticks < args.restart_at:
