@@ -174,7 +174,7 @@ development, and only an administrator can call it.
 - It reloads Sextant's code from disk to start, so an installed update is loaded
   too. It stops by itself after `hours` (1 to 72, 24
   unless you say otherwise) or once the recording holds `max_mb` megabytes (16
-  to 8192, 2048 unless you say otherwise). A notification says when it has ended.
+  to 8192, 4096 unless you say otherwise). A notification says when it has ended.
 - Each recording is a folder in `config/sextant_cycle_log`. A restart before the
   time is over starts a new one. Sextant never deletes them, and does not start
   another while the folder holds more than 8192 MB.
