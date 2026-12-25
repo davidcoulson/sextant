@@ -296,3 +296,20 @@ def test_the_core_takes_the_sensors_back_when_an_add_ons_entry_is_removed(tmp_pa
         stop()
     changed("REMOVED", ADDON_TOYBOX)
     assert reloads == ["entry-1"]
+
+
+def test_an_add_on_removed_during_the_core_s_code_reload_schedules_nothing_yet(tmp_path, monkeypatch):
+    async def register_panel(_hass, **_kw):
+        pass
+
+    monkeypatch.setattr(sextant.panel_custom, "async_register_panel", register_panel)
+    hass = _full_hass(tmp_path, entry := _Entry())
+    reloads = []
+    hass.config_entries.async_schedule_reload = reloads.append
+    asyncio.run(sextant.async_setup_entry(hass, entry))
+    hass.data["sextant_reloading"] = True
+    sextant.async_dispatcher_send(hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange.REMOVED,
+                                  types.SimpleNamespace(entry_id="toybox", domain=ADDON_TOYBOX, state=ConfigEntryState.NOT_LOADED))
+    assert reloads == []
+    assert hass.data["sextant_reload_owed"] is True   # reload_code schedules it when it is done
+    asyncio.run(sextant.async_unload_entry(hass, entry))
