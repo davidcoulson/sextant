@@ -76,7 +76,8 @@ class SextantApi:
     async def release_entities(self, entity_ids) -> None:
         """Unload these of the core's sensors, so an add-on can take them over. Their registry entries stay.
 
-        Each is tried; then the first error is raised, and a second call finds the ones that failed."""
+        Each is tried; then the first error is raised. A second call tries the ones that failed again, but Home
+        Assistant raises a failed removal's first error on every later call, so that may take a restart."""
         sensors = self._hass.data.get("sextant_sensors") or {}
         error = None
         for entity_id in entity_ids:

@@ -92,7 +92,8 @@ async def async_setup_entry(hass, entry) -> bool:
     # After the listeners, so a change of Sextant while this waits is not missed.
     try:
         await handover.take_over(hass, entry)
-    except Exception as err:  # noqa: BLE001 - whatever stopped it, the next try finishes it
+    # The next try goes on from here, but one removal that failed raises its first error again until a restart.
+    except Exception as err:  # noqa: BLE001 - whatever stopped it, setup waits
         raise ConfigEntryNotReady(f"Could not take the sensors over from Sextant: {err}") from err
     # Last, so a setup that fails leaves no platform behind.
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)

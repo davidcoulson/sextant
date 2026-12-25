@@ -5,12 +5,13 @@ import types
 import pytest
 
 import sextant_pets_toybox as toybox
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
 from sextant import api
 from sextant.const import CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID
 from sextant_pets_toybox.const import DOMAIN, MIN_SEXTANT
-from test_setup import _house, _set_up
+from test_setup import _changed, _house, _set_up
 
 IDS = [CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID]
 
@@ -98,6 +99,25 @@ def test_a_sensor_that_will_not_unload_is_tried_again(tmp_path):
     assert house.platforms == [] and _owners(house) == _all_on("sextant", "core")
     assert _set_up(house) is True
     assert house.platforms == ["sensor"] and _owners(house) == _all_on(DOMAIN, "toy")
+
+
+def test_a_change_of_the_core_during_the_take_over_is_not_missed(tmp_path):
+    house = _with_sensors(tmp_path)
+    release, checks = house.api.release_entities, []
+    house.entry.async_create_background_task = lambda hass, coro, name: checks.append(asyncio.ensure_future(coro))
+
+    async def release_entities(entity_ids):
+        await release(entity_ids)
+        house.core.state = ConfigEntryState.SETUP_ERROR
+        _changed(house)
+
+    async def set_up():
+        await toybox.async_setup_entry(house.hass, house.entry)
+        await asyncio.gather(*checks)
+
+    house.api.release_entities = release_entities
+    asyncio.run(set_up())
+    assert house.reloads == ["toy"]
 
 
 def test_a_take_over_that_stopped_halfway_is_finished_by_the_next(tmp_path):
