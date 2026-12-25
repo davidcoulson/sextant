@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import sextant
-from sextant import binary_sensor, sensor, switch, watch_adverts, world  # noqa: F401 - a platform names its tick on import
+from sextant import binary_sensor, sensor, switch, watch_adverts, world, ws  # noqa: F401 - a platform names its tick on import
 
 
 def run(coro):
@@ -28,6 +28,7 @@ EXPECTED_READERS = {
     "bermuda.async_get_scanner_directory", "bermuda.async_get_readings_by_address", "bermuda.dump",
     "adverts.worn_now", "adverts.in_use_now", "tags.levels_now", "tags.beacons_now",
     "registry.radars", "registry.robot_map", "registry.wifi", "registry.access_points", "registry.entities", "registry.phones",
+    "registry.device_name", "registry.has", "registry.battery", "registry.device_count",
     "entries.unifi", "entries.mobile_app", "entries.roborock", "entries.options", "entries.addon", "config.has_recorder",
     "service.roborock.get_vacuum_current_position", "service.ecovacs.raw_get_positions",
     "history.last_charge",
@@ -957,3 +958,86 @@ def test_a_bermuda_update_is_a_push_and_no_tick(monkeypatch):
     world.record(sink)
     sensor._bermuda_updated(types.SimpleNamespace(data={"sextant_sensors": {}, "sextant_known_things": {"phone"}}))
     assert [(c[0], c[2]) for c in sink.calls] == [("push", "bermuda_updated")]
+
+
+def test_the_name_a_person_gave_a_device_is_read_through_the_door(monkeypatch):
+    monkeypatch.setattr(ws.bermuda_source, "async_get_tracked_devices", lambda hass: {
+        slug: {"slug": slug, "name": f"Old {slug}"} for slug in ("fry", "meg", "socks", "late")})
+    _registries(monkeypatch, {
+        "sensor.fry_sextant_room": _entry("sensor.fry_sextant_room", "sextant", None),
+        "sensor.fry_area": _entry("sensor.fry_area", "bermuda", "d1"),
+        "device_tracker.meg": _entry("device_tracker.meg", "bermuda", "d2"),
+        "sensor.socks_area": _entry("sensor.socks_area", "bermuda", "gone"),
+    }, {"d1": types.SimpleNamespace(id="d1", name_by_user="Private BLE Device Fry"), "d2": types.SimpleNamespace(id="d2", name_by_user=None)})
+    things = ["fry", "meg", "socks"]
+    names = {"fry": "Fry", "meg": "Old meg", "socks": "Old socks", "late": "Old late"}
+    assert ws._thing_names(None, things) == names
+    sink = Sink()
+    world.record(sink)
+    assert ws._thing_names(None, things) == names
+    assert [call[2:] for call in sink.calls] == [("registry.device_name", ("fry",), "Private BLE Device Fry"),
+                                                 ("registry.device_name", ("meg",), None), ("registry.device_name", ("socks",), None)]
+    world.replay(Source({"registry.device_name": "Private BLE Roe"}))
+    assert ws._thing_names(_no_hass(), ["fry"])["fry"] == "Roe"
+    world.replay(Source({}))
+    assert ws._thing_names(_no_hass(), things) == {**names, "fry": "Old fry"}
+
+
+@pytest.mark.parametrize("recording", [False, True])
+def test_the_names_read_before_the_registry_fails_count_and_no_later_ones(monkeypatch, recording):
+    monkeypatch.setattr(ws.bermuda_source, "async_get_tracked_devices", lambda hass: {})
+    entities = {f"sensor.{slug}_area": _entry(f"sensor.{slug}_area", device_id=slug) for slug in ("a", "c")}
+
+    def get(entity_id):
+        if entity_id == "sensor.b_area":
+            raise RuntimeError("registry trouble")
+        return entities.get(entity_id)
+    monkeypatch.setattr(sextant.er, "async_get", lambda h: types.SimpleNamespace(async_get=get))
+    monkeypatch.setattr(sextant.dr, "async_get", lambda h: types.SimpleNamespace(async_get=lambda d: types.SimpleNamespace(name_by_user=d.upper())))
+    if recording:
+        world.record(Sink())
+    assert ws._thing_names(None, ["a", "b", "c"]) == {"a": "A"}
+
+
+def test_whether_an_id_is_taken_is_read_through_the_door(monkeypatch):
+    def follows(entities):
+        room = types.SimpleNamespace(entity_id="binary_sensor.hall", _attr_unique_id="u_hall", _attr_name="Hall")
+        _registries(monkeypatch, {e: _entry(e, "sextant") for e in entities})
+        binary_sensor._follow_ids(sextant.er.async_get(None), room, {"entity_id": "binary_sensor.hall_ground", "unique_id": "u_hall", "name": "Hall (Ground)"})
+        return room.entity_id
+    taken, free = ["binary_sensor.hall_ground"], []
+    assert (follows(taken), follows(free)) == ("binary_sensor.hall", "binary_sensor.hall_ground")
+    sink = Sink()
+    world.record(sink)
+    assert (follows(taken), follows(free)) == ("binary_sensor.hall", "binary_sensor.hall_ground")
+    asked = ("registry.has", ("binary_sensor.hall_ground",))
+    assert [call[2:] for call in sink.calls] == [(*asked, True), (*asked, False)]
+    world.replay(Source({"registry.has": True}))
+    assert follows(free) == "binary_sensor.hall"
+    world.replay(Source({}))
+    assert follows(taken) == "binary_sensor.hall_ground"
+
+
+def test_the_number_of_devices_is_read_through_the_door(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sextant, "_wifi_access_points_uncached", lambda *a: calls.append(1) or {})
+    monkeypatch.setattr(sextant, "get_layout_version", lambda hass: 1)
+    monkeypatch.setattr(sextant, "_wifi_ap_cache", {"key": None, "at": 0.0, "out": None})
+    monkeypatch.setattr(sextant.dr, "async_get", lambda hass: types.SimpleNamespace(devices=dict.fromkeys("abc")))
+
+    def asked():
+        """Whether the access points were looked up again."""
+        before = len(calls)
+        sextant._wifi_access_points(None, {}, ["02:00:00:00:00:01"])
+        return len(calls) > before
+    assert (asked(), asked()) == (True, False)
+    sink = Sink()
+    world.record(sink)
+    assert asked() is False
+    monkeypatch.setattr(sextant.dr, "async_get", lambda hass: 1 / 0)
+    assert asked() is True
+    assert [call[2:] for call in sink.calls] == [("registry.device_count", (), 3), ("registry.device_count", (), None)]
+    world.replay(Source({"registry.device_count": 3}))
+    assert (asked(), asked()) == (True, False)
+    world.replay(Source({}))
+    assert asked() is True and sextant._wifi_ap_cache["key"][2] == 0
