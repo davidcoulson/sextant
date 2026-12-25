@@ -909,3 +909,101 @@ def test_the_end_says_backups_hold_it(tmp_path, bermuda, notes):
         assert "backups" in notes[0]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.skipif(cycle_log.zstd is None, reason="only a zstd file has an end")
+@pytest.mark.parametrize("busy", [False, True])
+def test_a_recording_that_ends_by_overload_is_whole_once_it_says_so(tmp_path, monkeypatch, notes, busy):
+    async def go():
+        hass = await _open(tmp_path)
+        hass.async_add_executor_job = lambda fn, *args: hass.loop.run_in_executor(None, fn, *args)
+        recorder = hass.data[cycle_recorder.DATA]
+        recording = recorder.recording
+        recorder.tick(1, "cycle", time.time(), time.monotonic())
+        await hass.async_add_executor_job(recording.flush)
+        path = _folders(tmp_path)[0] / "0000.jsonl.zst"
+        writing, go_on, pack = threading.Event(), threading.Event(), cycle_log.Recording._pack
+
+        def slow(self, data):
+            writing.set()
+            assert go_on.wait(5)
+            return pack(self, data)
+
+        if busy:
+            monkeypatch.setattr(cycle_log.Recording, "_pack", slow)
+            recorder.tick(2, "cycle", time.time(), time.monotonic())
+            recorder._flush()
+            await asyncio.to_thread(writing.wait, 5)
+        monkeypatch.setattr(cycle_log, "_MAX_QUEUED", 0)
+        recorder.tick(3, "cycle", time.time(), time.monotonic())
+        assert recording.closed == "overload"
+        await asyncio.sleep(0.05)
+        assert not (busy and notes)   # the writer is not done
+        go_on.set()
+        for _ in range(500):
+            if notes:
+                break
+            await asyncio.sleep(0.01)
+        size = path.stat().st_size
+        with cycle_log.zstd.open(path, "rb") as f:
+            assert f.read().count(b"\n") == (2 if busy else 1)
+        await asyncio.sleep(0.05)
+        await hass.async_add_executor_job(recording.flush)
+        assert notes and path.stat().st_size == size and recording._frame is None
+
+    asyncio.run(go())
+
+
+@pytest.mark.skipif(cycle_log.zstd is None, reason="only a zstd file has an end")
+@pytest.mark.parametrize("by", ["the clock", "hand"])
+def test_a_file_is_ended_though_the_last_ids_could_not_be_learned(tmp_path, monkeypatch, notes, by):
+    """The lines still queued may hold such an id, so they stay off the disk."""
+    async def go():
+        hass = await _open(tmp_path)
+        recorder = hass.data[cycle_recorder.DATA]
+        recorder.tick(1, "cycle", time.time(), time.monotonic())
+        recorder.recording.flush()
+        recorder.tick(2, "cycle", time.time(), time.monotonic())
+
+        def boom():
+            raise ValueError
+        monkeypatch.setattr(recorder, "_learn", boom)
+        if by == "hand":
+            await recorder.async_close()
+        else:
+            recorder.recording.close("time")
+            await _settle()
+        with cycle_log.zstd.open(_folders(tmp_path)[0] / "0000.jsonl.zst", "rb") as f:
+            assert f.read().count(b"\n") == 1
+
+    asyncio.run(go())
+
+
+def test_the_header_names_the_contract_the_readings_are_recorded_under(tmp_path, notes):
+    async def go():
+        await _open(tmp_path)
+        assert json.loads((_folders(tmp_path)[0] / "header.json").read_text())["contract"] == world.CONTRACT == 2
+
+    asyncio.run(go())
+
+
+def test_an_id_the_recorder_learns_has_an_unchanged_state_recorded_again(tmp_path, notes):
+    async def go():
+        hass = await _open(tmp_path)
+        recorder = hass.data[cycle_recorder.DATA]
+        secret = "".join(f"{n:02x}" for n in range(0xA0, 0xB0))   # made up
+        name = f"sensor.{secret}"
+        states = types.SimpleNamespace(states=types.SimpleNamespace(get=lambda _name, st=_state(name): st))
+        read = _cycle(lambda _hass: world.state(states, name))
+        read(None)
+        recorder.recording.flush()
+        recorder._scrubber.add([secret])
+        read(None)
+        recorder.recording.flush()
+        stand_in = json.loads(recorder._scrubber.scrub(json.dumps(name)))
+        r = cycle_log.Reader(str(_folders(tmp_path)[0]))
+        assert stand_in != name
+        assert [bool(r.answer(line["i"], "state", (stand_in,), None)) for line in r.ticks()] == [False, True]
+        await recorder.async_close()
+
+    asyncio.run(go())
