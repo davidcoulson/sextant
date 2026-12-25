@@ -588,7 +588,7 @@ async def _sample_loop(hass, cal: dict) -> None:
         except Exception as e:
             _LOGGER.debug("Final calibration sample round failed: %s", e)
 
-        api = core(hass)
+        api = core(hass)   # away: the result is shown, and applied only after another solve
         version = api.proxies()["version"] if api is not None else None
         _solved(cal, await async_solve(hass, cal, cal["floor"]), version)
         cal["state"] = "done"
