@@ -13,6 +13,7 @@ from conftest import make_hass
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange, ConfigEntryState
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from sextant import api
 from sextant_calibration.config_flow import CalibrationConfigFlow
 from sextant_calibration.const import DOMAIN, INTERFACES, MIN_SEXTANT
 
@@ -37,7 +38,8 @@ def _house(tmp_path, *, on_disk=None, release=MIN_SEXTANT, interface=INTERFACES[
     """Home Assistant with a running Sextant that will do, unless told otherwise. ``release`` None: it has no api."""
     hass = make_hass(tmp_path)
     core = types.SimpleNamespace(entry_id="core", domain="sextant", state=ConfigEntryState[state], disabled_by=None)
-    house = types.SimpleNamespace(hass=hass, core=core, cores=[core], entry=_Entry(), reloads=[], listeners={}, api=None,
+    own = types.SimpleNamespace(entry_id="cal", domain=DOMAIN, state=None, disabled_by=None)
+    house = types.SimpleNamespace(hass=hass, core=core, cores=[core, own], entry=_Entry(), reloads=[], listeners={}, api=None,
                                   platforms=[])
 
     async def forward(entry, platforms):
@@ -50,8 +52,9 @@ def _house(tmp_path, *, on_disk=None, release=MIN_SEXTANT, interface=INTERFACES[
         return True
 
     if release is not None:
-        house.api = types.SimpleNamespace(interface=interface, release=release)
-        hass.data["sextant"] = {"api": house.api}
+        hass.data["sextant"] = {}
+        house.api = hass.data["sextant"]["api"] = api.SextantApi(hass)
+        house.api.interface, house.api.release = interface, release
     if on_disk is not None:
         manifest = tmp_path / "custom_components/sextant/manifest.json"
         manifest.parent.mkdir(parents=True)
@@ -195,9 +198,11 @@ def test_unload_leaves_none_of_its_own_data(tmp_path):
     flags = {f"{DOMAIN}_reloading": True, f"{DOMAIN}_reload_blocked": True}
     house.hass.data.update(flags)
     _set_up(house)
+    assert calibration.calibration.get_state(house.hass) is house.hass.data[DOMAIN]   # there, as the sensor's reads make it
     assert asyncio.run(calibration.async_unload_entry(house.hass, house.entry)) is True
     for stop in house.entry.on_unload:   # as Home Assistant does after it
         stop()
+    house.hass.data.pop(f"{DOMAIN}_store")   # stays for good: its lock keeps overlapping saves in order
     assert {k: v for k, v in house.hass.data.items() if k.startswith(DOMAIN)} == flags
     assert house.listeners == {} and house.platforms == []
     house.cores.clear()

@@ -1,0 +1,328 @@
+"""What setup registers with the core, and what an unload takes back."""
+import asyncio
+import types
+
+import pytest
+
+import sextant
+import sextant_calibration as addon
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from house import layout
+from sextant import api
+from sextant import calibration as core_cal
+from sextant import storage as st
+from sextant_calibration import calibration
+from sextant_calibration.const import DOMAIN, MIN_SEXTANT, STORE_KEY
+from test_auto import _background, _runs
+from test_handover import SAMPLES, _with_sensor
+from test_setup import _house
+
+COMMANDS = ("sextant/calibration/status", "sextant/calibration/action")
+SERVICES = ("start_calibration", "cancel_calibration", "apply_corrections", "reset_corrections", "set_auto_calibration")
+run = asyncio.run
+
+
+def _placed(tmp_path, *, auto=False, make=_house):
+    """A house whose core has a layout, and in which a run is a real task that is never done by itself."""
+    house = make(tmp_path)
+    hass = house.hass
+    run(st.save_layout(hass, {**layout(), "auto_calibration": auto}))
+    _background(hass)
+
+    async def nothing():
+        return {"source": "ranging", "pairs": {}, "matched": []}
+
+    house.api.proxy_ranges = nothing
+    return house
+
+
+async def _set_up(house):
+    assert await addon.async_setup_entry(house.hass, house.entry) is True
+    await asyncio.sleep(0)   # a run that was started is on its way
+    return calibration.get_state(house.hass)
+
+
+async def _unload(house):
+    assert await addon.async_unload_entry(house.hass, house.entry) is True
+    _drop(house)
+
+
+def _drop(house):
+    """As Home Assistant does after an unload or a failed setup."""
+    while house.entry.on_unload:
+        house.entry.on_unload.pop()()
+
+
+def _registered(hass):
+    return [name for name in COMMANDS if api.command(hass, name)] + [name for name in SERVICES if api.service(hass, name)]
+
+
+def _call(hass, name, **data):
+    return api.service(hass, name)(types.SimpleNamespace(data=data))
+
+
+def test_setup_answers_both_commands_all_five_services_and_the_window(tmp_path):
+    house = _placed(tmp_path)
+    hass = house.hass
+
+    async def scenario():
+        cal = await _set_up(house)
+        assert _registered(hass) == [*COMMANDS, *SERVICES] and _runs() == []
+        cal["samples"]["r0|r1"] = calibration.SampleWindow([8.0])
+        given = api.range_window(hass)
+        assert given == calibration.window(hass) == {"r0|r1": [8.0]}
+        assert await api.command(hass, COMMANDS[0])(hass, {}) == calibration.status(cal)
+        assert (await api.command(hass, COMMANDS[1])(hass, {"action": "auto", "enabled": True}))["mode"] == "auto"
+        await _call(hass, "cancel_calibration")
+        assert cal["mode"] == "off" and _runs() == []
+        await _call(hass, "start_calibration", floor="F", duration=120)
+        assert (cal["mode"], cal["floor"], cal["duration"]) == ("manual", "F", 120)
+        await _call(hass, "cancel_calibration")
+        await _call(hass, "set_auto_calibration", enabled=True)
+        assert cal["mode"] == "auto"
+        await _call(hass, "set_auto_calibration", enabled=False)
+        assert cal["mode"] == "off"
+        cal["results"]["F"] = {"floor": "F", "receivers": {"r2": 0.8}, "pairs_used": 20,
+                               "error_factor_before": 1.3, "error_factor_after": 1.1}
+        await _call(hass, "apply_corrections", floor="F")
+        assert house.api.proxies()["floors"]["F"]["proxies"]["r2"]["correction"] == 0.8
+        await _call(hass, "reset_corrections", floor="F")
+        assert house.api.proxies()["floors"]["F"]["proxies"]["r2"]["correction"] is None
+    run(scenario())
+
+
+def test_the_window_the_core_saved_is_the_one_the_add_on_starts_with(tmp_path):
+    house = _placed(tmp_path, make=_with_sensor)
+    core_cal.get_calibration_state(house.hass)["samples"] = dict(SAMPLES)
+    run(_set_up(house))
+    assert calibration.window(house.hass) == SAMPLES
+    assert len(SAMPLES) == 20 and {len(values) for values in SAMPLES.values()} == {12}
+
+
+def test_unload_stops_the_run_saves_the_window_and_takes_every_registration_back(tmp_path):
+    house = _placed(tmp_path, auto=True)
+    hass, steps = house.hass, []
+    unload_platforms = hass.config_entries.async_unload_platforms
+
+    async def unload(entry, platforms):
+        steps.append((_registered(hass), api.range_window(hass), _runs(), hass.data[DOMAIN]["mode"]))
+        return await unload_platforms(entry, platforms)
+
+    hass.config_entries.async_unload_platforms = unload
+
+    async def scenario():
+        cal = await _set_up(house)
+        cal["samples"].update(SAMPLES)
+        assert _runs() == [cal["task"]]
+        await _unload(house)
+        assert steps == [([], None, [], "off")]   # all of it before the platform goes
+        assert hass._store_backing[STORE_KEY]["samples"] == SAMPLES
+        assert DOMAIN not in hass.data and house.listeners == {}
+        assert house.api.proxies()["auto_calibration"] is True   # still the user's setting
+
+        again = await _set_up(house)   # a new state, which the shutdown did not close
+        assert again is not cal and calibration.window(hass) == SAMPLES
+        await _call(hass, "set_auto_calibration", enabled=True)
+        assert again["mode"] == "auto" and _runs() == [again["task"]]
+        await _unload(house)
+        assert _runs() == []
+    run(scenario())
+
+
+def test_a_setup_that_fails_at_the_platform_leaves_no_run_and_no_registration(tmp_path):
+    house = _placed(tmp_path)
+    hass, forward = house.hass, house.hass.config_entries.async_forward_entry_setups
+
+    async def fail(entry, platforms):
+        house.platforms.extend(platforms)
+        await _call(hass, "set_auto_calibration", enabled=True)   # one that comes meanwhile
+        await asyncio.sleep(0)
+
+    async def scenario():
+        hass.config_entries.async_forward_entry_setups = fail
+        with pytest.raises(ConfigEntryNotReady, match="could not be set up"):
+            await addon.async_setup_entry(hass, house.entry)
+        assert _runs() == _registered(hass) == house.platforms == [] and DOMAIN not in hass.data
+        _drop(house)
+        assert house.listeners == {}
+        hass.config_entries.async_forward_entry_setups = forward
+        assert (await _set_up(house))["mode"] == "auto"
+        await _unload(house)
+    run(scenario())
+
+
+def test_a_core_that_goes_away_during_setup_is_waited_for(tmp_path, monkeypatch):
+    house = _placed(tmp_path)
+
+    async def goes(hass):
+        hass.data["sextant"].pop("api")
+
+    monkeypatch.setattr(calibration, "restore", goes)
+    with pytest.raises(ConfigEntryNotReady):
+        run(_set_up(house))
+    assert house.platforms == []
+
+
+def test_auto_starts_at_setup_when_the_layout_says_so_and_a_failure_there_does_not_fail_setup(tmp_path, caplog):
+    house = _placed(tmp_path, auto=True)
+
+    async def scenario():
+        cal = await _set_up(house)
+        assert (cal["state"], cal["mode"]) == ("sampling", "auto") and _runs() == [cal["task"]]
+        await _unload(house)
+
+        async def full(enabled):
+            raise OSError("disk full")
+
+        house.api.set_auto_flag = full
+        cal = await _set_up(house)
+        assert cal["mode"] == "off" and _runs() == [] and len(_registered(house.hass)) == 7
+    run(scenario())
+    assert [r.levelname for r in caplog.records] == ["WARNING"] and "disk full" in caplog.text
+
+
+def _restarted(tmp_path, *, saved=True):
+    """A house at a restart: the core is set up, and reads its layout only when Home Assistant has started."""
+    house = _placed(tmp_path, auto=True)
+    hass = house.hass
+    hass.data["sextant"].pop("layout")
+    hass.data.pop(st.LAYOUT_VERSION)
+    if not saved:
+        hass._store_backing.clear()
+    house.entry.async_create_background_task = lambda hass, coro, name: asyncio.ensure_future(coro)
+    return house
+
+
+async def _cycle(house):
+    api.run_after_cycle(house.hass)
+    await asyncio.sleep(0.01)
+    return len(house.hass.data[api.AFTER_CYCLE])
+
+
+def test_after_a_restart_auto_starts_once_when_the_core_has_read_its_layout(tmp_path):
+    house = _restarted(tmp_path)
+
+    async def scenario():
+        cal = await _set_up(house)
+        assert await _cycle(house) == 1 and cal["mode"] == "off"   # no layout yet: it goes on waiting
+        await st.load_layout(house.hass)
+        assert await _cycle(house) == 0 and cal["mode"] == "auto"
+        task = cal["task"]
+        assert await _cycle(house) == 0 and cal["task"] is task and _runs() == [task]
+        await _unload(house)
+    run(scenario())
+
+
+def test_a_house_with_no_saved_layout_stops_waiting_too(tmp_path):
+    house = _restarted(tmp_path, saved=False)
+
+    async def scenario():
+        cal = await _set_up(house)
+        await st.load_layout(house.hass)
+        assert await _cycle(house) == 0 and cal["mode"] == "off"
+    run(scenario())
+
+
+def test_with_the_layout_there_at_setup_nothing_waits(tmp_path):
+    house = _placed(tmp_path, auto=True)
+
+    async def scenario():
+        assert (await _set_up(house))["mode"] == "auto" and not house.hass.data.get(api.AFTER_CYCLE)
+        await _unload(house)
+    run(scenario())
+
+
+def test_an_unload_while_it_waits_for_the_layout_ends_the_wait(tmp_path, caplog):
+    house = _restarted(tmp_path)
+    hass, unload_platforms = house.hass, house.hass.config_entries.async_unload_platforms
+
+    async def unload(entry, platforms):
+        assert await _cycle(house) == 0   # gone before the platform is
+        return await unload_platforms(entry, platforms)
+
+    hass.config_entries.async_unload_platforms = unload
+
+    async def scenario():
+        await _set_up(house)
+        await st.load_layout(hass)
+        await _unload(house)
+        assert await _cycle(house) == 0 and _runs() == [] and DOMAIN not in hass.data
+    run(scenario())
+    assert caplog.records == []
+
+
+def test_a_resume_after_a_restart_that_fails_is_only_logged(tmp_path, caplog):
+    house = _restarted(tmp_path)
+
+    async def full(enabled):
+        raise OSError("disk full")
+
+    async def scenario():
+        cal = await _set_up(house)
+        await st.load_layout(house.hass)
+        house.api.set_auto_flag = full
+        assert await _cycle(house) == 0 and cal["mode"] == "off"
+    run(scenario())
+    assert [r.levelname for r in caplog.records] == ["WARNING"] and "disk full" in caplog.text
+
+
+def test_a_core_hot_reload_leaves_the_run_and_the_registrations(tmp_path):
+    house, checks = _placed(tmp_path, auto=True), []
+    hass = house.hass
+    house.entry.async_create_background_task = lambda hass, coro, name: checks.append(asyncio.ensure_future(coro))
+
+    async def scenario():
+        cal = await _set_up(house)
+        task = cal["task"]
+        await sextant._reset_runtime_state(hass)
+        await st.load_layout(hass)
+        hass.data.setdefault("sextant", {})["api"] = api.SextantApi(hass)
+        api.get(hass).release = MIN_SEXTANT
+        house.listeners["hot_reload"](types.SimpleNamespace(data={"domain": "sextant"}))
+        assert len(checks) == 1
+        await asyncio.gather(*checks)
+        assert house.reloads == [] and hass.data[DOMAIN] is cal
+        assert cal["mode"] == "auto" and cal["task"] is task and _runs() == [task]
+        assert len(_registered(hass)) == 7 and api.range_window(hass) == {}
+        await _unload(house)
+        assert _registered(hass) == [] and api.range_window(hass) is None
+    run(scenario())
+
+
+def test_a_moved_proxy_reaches_a_running_window(tmp_path):
+    house = _placed(tmp_path, auto=True)
+    hass = house.hass
+
+    async def scenario():
+        cal = await _set_up(house)
+        assert cal["receivers"]["r0"]["x"] == 100
+        moved = st.get_layout_for_edit(hass)
+        moved["floor"][0]["receivers"][0]["cords"]["x"] = 333
+        hass.events.clear()
+        await st.save_layout(hass, moved)
+        for name, _data in hass.events:
+            house.listeners[name](None)
+        assert cal["receivers"]["r0"]["x"] == 333
+        await _unload(house)
+    run(scenario())
+
+
+def test_a_service_s_refusal_reads_as_an_action_failure(tmp_path):
+    house = _placed(tmp_path)
+
+    async def scenario():
+        await _set_up(house)
+        with pytest.raises(HomeAssistantError, match='^No floor named "Attic".$'):
+            await _call(house.hass, "start_calibration", floor="Attic")
+    run(scenario())
+
+
+def test_home_assistant_stopping_saves_the_window(tmp_path):
+    house = _placed(tmp_path, auto=True)
+
+    async def scenario():
+        cal = await _set_up(house)
+        cal["samples"].update(SAMPLES)
+        await house.listeners["homeassistant_stop"](None)
+        assert _runs() == [] and house.hass._store_backing[STORE_KEY]["samples"] == SAMPLES
+    run(scenario())

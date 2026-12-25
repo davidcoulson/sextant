@@ -1,19 +1,18 @@
 """The calibrating sensor changes owner, from the core to the add-on and back, and stays the same entity."""
 import asyncio
-import types
 
 import pytest
 
 import sextant_calibration as addon
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import ConfigEntryNotReady, PlatformNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from sextant import api
 from sextant import binary_sensor as core_platform
 from sextant import calibration as core_cal
 from sextant_calibration import binary_sensor, calibration
-from sextant_calibration.const import CORE_DEVICE, DOMAIN, ENTITY_ID, MIN_SEXTANT, STORE_KEY, UNIQUE_ID
-from test_setup import _house, _set_up
+from sextant_calibration.const import CORE_DEVICE, DOMAIN, ENTITY_ID, STORE_KEY, UNIQUE_ID
+from test_setup import _changed, _house, _set_up
 
 SAMPLES = {f"r{i}|r{j}": [8.0] * 12 for i in range(5) for j in range(5) if i != j}
 
@@ -21,9 +20,6 @@ SAMPLES = {f"r{i}|r{j}": [8.0] * 12 for i in range(5) for j in range(5) if i != 
 def _with_sensor(tmp_path, *, entity_id=ENTITY_ID, platform="sextant"):
     """A house with the core's own interface; on platform "sextant" the core has the sensor loaded."""
     house = _house(tmp_path)
-    house.cores.append(types.SimpleNamespace(entry_id="cal", domain=DOMAIN, state=None, disabled_by=None))
-    house.api = house.hass.data["sextant"]["api"] = api.SextantApi(house.hass)
-    house.api.release = MIN_SEXTANT
     house.released, house.moved, house.failures = [], [], []
     house.registry = registry = er.async_get(house.hass)
     release, move = house.api.release_entities, registry.async_update_entity_platform
@@ -119,6 +115,44 @@ def test_a_window_the_core_could_not_save_is_tried_again(tmp_path, monkeypatch):
             _set_up(house)
     assert house.platforms == [] and _owner(house) == _on("sextant", "core")
     assert _set_up(house) is True and _owner(house) == _on(DOMAIN, "cal")
+
+
+def test_a_change_of_the_core_during_the_take_over_is_not_missed(tmp_path):
+    house = _with_sensor(tmp_path)
+    release, checks = house.api.release_entities, []
+    house.entry.async_create_background_task = lambda hass, coro, name: checks.append(asyncio.ensure_future(coro))
+
+    async def release_entities(entity_ids):
+        await release(entity_ids)
+        house.core.state = ConfigEntryState.SETUP_ERROR
+        _changed(house)
+
+    async def set_up():
+        await addon.async_setup_entry(house.hass, house.entry)
+        await asyncio.gather(*checks)
+
+    house.api.release_entities = release_entities
+    asyncio.run(set_up())
+    assert house.reloads == ["cal"]
+
+
+def test_a_move_the_registry_refuses_makes_setup_wait(tmp_path):
+    house = _with_sensor(tmp_path)
+    loaded = house.hass.data["sextant_binary_sensors"].pop(ENTITY_ID)   # the core does not unload it
+    with pytest.raises(ConfigEntryNotReady, match="migrated"):
+        _set_up(house)
+    assert house.platforms == [] and _owner(house) == _on("sextant", "core") and house.moved == [ENTITY_ID]
+    house.hass.data["sextant_binary_sensors"][ENTITY_ID] = loaded
+    assert _set_up(house) is True and _owner(house) == _on(DOMAIN, "cal")
+
+
+def test_with_the_core_s_sensor_deleted_its_window_is_still_waited_for(tmp_path):
+    house = _with_sensor(tmp_path)
+    house.registry.entities.clear()   # the user deleted it, and the core still calibrates
+    core_cal.get_calibration_state(house.hass)["samples"] = dict(SAMPLES)
+    _set_up(house)
+    assert house.released == [[ENTITY_ID]] and house.moved == []
+    assert house.hass._store_backing[STORE_KEY]["samples"] == SAMPLES
 
 
 def test_removed_again_the_entry_goes_back_and_the_core_is_not_called(tmp_path):

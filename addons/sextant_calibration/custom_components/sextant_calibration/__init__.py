@@ -4,16 +4,20 @@ It imports nothing from Sextant: it asks the object in hass.data["sextant"]["api
 so a reload of Sextant's code never leaves it holding the old one.
 """
 import json
+import logging
 from pathlib import Path
 
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange, ConfigEntryState
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from . import handover, requires
 from .const import DOMAIN, INTERFACES, MIN_SEXTANT, PARENT, PARENT_NAME, PARENT_URL
+
+_LOGGER = logging.getLogger(__name__)
 
 # The version this module's code is, read at import (which runs in the import executor).
 _CODE_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text())["version"]
@@ -25,6 +29,18 @@ _HALFWAY = (ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGR
 def core(hass):
     """Sextant's interface while it is set up, else None."""
     return (hass.data.get(PARENT) or {}).get("api")
+
+
+from . import calibration  # noqa: E402 - it imports core; here, as a first import in a coroutine blocks the event loop
+
+# What Sextant's five services do here. It has checked the caller and the fields.
+_SERVICES = {
+    "start_calibration": lambda hass, data: calibration.start(hass, data["floor"], data.get("duration")),
+    "cancel_calibration": lambda hass, data: calibration.cancel(hass),
+    "apply_corrections": lambda hass, data: calibration.apply(hass, data.get("floor")),
+    "reset_corrections": lambda hass, data: calibration.reset(hass, data.get("floor")),
+    "set_auto_calibration": lambda hass, data: calibration.set_auto(hass, bool(data["enabled"])),
+}
 
 
 def _parent_entries(hass) -> list:
@@ -63,6 +79,32 @@ def _clear_marketplace_restart(hass) -> None:
             ir.async_delete_issue(hass, domain, issue_id)
 
 
+def _register(hass, api) -> list:
+    """Answer Sextant's calibration commands and services, and give its self-test the window: the removers."""
+    async def status(hass, msg) -> dict:
+        return calibration.status(calibration.get_state(hass))
+
+    def service(run):
+        async def handler(call) -> None:
+            try:
+                await run(hass, call.data)
+            except ValueError as err:   # a refusal: an action that failed, not a traceback in the log
+                raise HomeAssistantError(str(err)) from err
+        return handler
+
+    return [api.register_command("sextant/calibration/status", status),
+            api.register_command("sextant/calibration/action", calibration.action),
+            *(api.register_service(name, service(run)) for name, run in _SERVICES.items()),
+            api.range_window_source(lambda: calibration.window(hass))]
+
+
+async def _stop(hass) -> None:
+    """End the run and save the window, and then take the registrations back: no later call starts a run nobody owns."""
+    await calibration.shutdown(hass)
+    for remove in calibration.get_state(hass).get("removers", ()):
+        remove()
+
+
 async def async_setup_entry(hass, entry) -> bool:
     """Set up, or wait for Sextant: Home Assistant tries again by itself."""
     if not await check_parent(hass):
@@ -95,14 +137,54 @@ async def async_setup_entry(hass, entry) -> bool:
     # The next try goes on from here, but a removal that failed raises its first error again until a restart.
     except Exception as err:  # noqa: BLE001 - whatever stopped it, setup waits
         raise ConfigEntryNotReady(f"Could not take the calibrating sensor over from Sextant: {err}") from err
-    # Last, so nothing after it can fail and leave the platform behind.
+    await calibration.restore(hass)
+    if (api := core(hass)) is None:   # gone while this waited
+        raise ConfigEntryNotReady("Waiting for Sextant")
+    # In the state, for an unload to call them early; a second call does nothing.
+    calibration.get_state(hass)["removers"] = removers = _register(hass, api)
+    for remove in removers:
+        entry.async_on_unload(remove)
+
+    @callback
+    def _on_layout_changed(event) -> None:
+        calibration.refresh(hass)
+
+    async def _on_stop(event) -> None:
+        await calibration.shutdown(hass)
+
+    entry.async_on_unload(hass.bus.async_listen("sextant_layout_changed", _on_layout_changed))
+    entry.async_on_unload(hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, _on_stop))
+    # Last of what can fail, so nothing after it leaves the platform behind.
     entry.runtime_data = None   # what binary_sensor.py says of its own setup, not what it said the time before
-    await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
-    # Home Assistant only logs what a platform raises. The entry would be loaded, with no sensor.
-    # shortcut: not seen when the platform fails in Home Assistant's own retry of it (binary_sensor.py), have it reload the entry if that happens
-    if entry.runtime_data is None:
-        await hass.config_entries.async_unload_platforms(entry, _PLATFORMS)   # or the next try finds it set up already
-        raise ConfigEntryNotReady("Its sensor could not be set up; the log has the cause")
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
+        # Home Assistant only logs what a platform raises. The entry would be loaded, with no sensor.
+        # shortcut: not seen when the platform fails in Home Assistant's own retry of it (binary_sensor.py), have it reload the entry if that happens
+        if entry.runtime_data is None:
+            await hass.config_entries.async_unload_platforms(entry, _PLATFORMS)   # or the next try finds it set up already
+            raise ConfigEntryNotReady("Its sensor could not be set up; the log has the cause")
+    except Exception:
+        await _stop(hass)   # a call can have started a run by now, and a failed setup is never unloaded
+        hass.data.pop(DOMAIN, None)
+        raise
+
+    async def _resume_auto() -> None:
+        try:
+            proxies = core(hass).proxies()
+            if not proxies["version"]:   # at a restart Sextant reads its layout once Home Assistant has started
+                removers.append(core(hass).after_cycle(_after_cycle))
+            elif proxies["auto_calibration"]:
+                await calibration.set_auto(hass, True)
+        except Exception as err:  # noqa: BLE001 - the user can still turn it on
+            _LOGGER.warning("Could not resume auto-calibration: %s", err)
+
+    @callback
+    def _after_cycle() -> None:
+        if core(hass).proxies()["version"]:
+            removers.pop()()   # its own, the last one added: this happens once
+            entry.async_create_background_task(hass, _resume_auto(), f"{DOMAIN} resume auto")
+
+    await _resume_auto()
     return True
 
 
@@ -110,7 +192,11 @@ async def async_unload_entry(hass, entry) -> bool:
     """What it adds to hass.data goes here, as reload_code leaves it to this unload.
 
     Never the flags "<domain>_reloading" and "<domain>_reload_blocked": they are reload_code's."""
-    return await hass.config_entries.async_unload_platforms(entry, _PLATFORMS)
+    await _stop(hass)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, _PLATFORMS)
+    if unloaded:
+        hass.data.pop(DOMAIN, None)   # after the platform: the sensor's reads make it
+    return unloaded
 
 
 async def async_remove_entry(hass, entry) -> None:

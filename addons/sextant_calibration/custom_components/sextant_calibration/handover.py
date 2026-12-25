@@ -26,7 +26,8 @@ async def take_over(hass, entry) -> None:
     With it Sextant ends its own calibration run and saves its window, which this add-on reads."""
     from . import core  # noqa: PLC0415 - the package imports this module
 
-    if _registered(hass, PARENT):
+    # Also with neither holding it, the user having deleted it: Sextant may still be saving its window.
+    if _registered(hass, PARENT) or not _registered(hass, DOMAIN):
         # First: the registry refuses to move an entity that is loaded. Sextant keeps it under its fixed id.
         await core(hass).release_entities([ENTITY_ID])
         _move(hass, PARENT, DOMAIN, entry.entry_id)
