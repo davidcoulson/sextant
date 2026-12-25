@@ -189,6 +189,7 @@ test("the core's copy of the card, loaded after, throws nothing and leaves Toybo
   assert.deepEqual(window.customCards.map((c) => c.type), ["sextant-cat-board"]);
   await import(new URL("sextant-cat-board.js", CORE));
   assert.equal(defined.get("sextant-cat-board"), mine);
+  assert.equal(window.customCards.length, 1);   // one entry in the card picker
 
   defined.delete("sextant-cat-board");
   await import(new URL("sextant-cat-board.js?alone", CORE));
@@ -204,6 +205,10 @@ test("the core's copy of the card, loaded after, throws nothing and leaves Toybo
     assert.equal(drawn(mine, config), drawn(theirs, config));
   }
   assert.match(drawn(mine, { christmas_pictures: { leela: "/lx.jpg" } }), /\/lx\.jpg/);
+  assert.equal(mine.prototype.getCardSize(), theirs.prototype.getCardSize());
+  const refusal = (Card, config) => { try { Card.prototype.setConfig.call({}, config); } catch (err) { return err.message; } return null; };
+  assert.equal(refusal(mine, { span: "month" }), "span: one of day, week");
+  assert.equal(refusal(theirs, { span: "month" }), "span: one of day, week");
 });
 
 test("the board asks Strimmer once a connection, with the core's own list", async () => {
@@ -214,4 +219,13 @@ test("the board asks Strimmer once a connection, with the core's own list", asyn
   card.updated(new Map([["hass"]]));
   const { STRIMMER_WANT } = await import(new URL("sextant-occupancy-data.js", CORE));
   assert.deepEqual(sent, [STRIMMER_WANT, [BOARD, HOLIDAY]].map((entity_ids) => ({ type: "strimmer/want", entity_ids })));
+});
+
+test("the board redraws when the holiday sensor changes, not for a sensor it does not show", async () => {
+  await import(CARD);
+  const was = { [HOLIDAY]: { state: "none" }, [BOARD]: { attributes: { day: [], week: [] } } };
+  const redraws = (states) => Object.create(defined.get("sextant-cat-board").prototype, { hass: { value: { states } }, _config: { value: { entity: BOARD, span: "day" } } })
+    .shouldUpdate(new Map([["hass", { states: was }]]));
+  assert.equal(redraws({ ...was, [HOLIDAY]: { state: "christmas" } }), true);
+  assert.equal(redraws({ ...was, "sensor.other": { state: "1" } }), false);
 });

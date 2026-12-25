@@ -140,7 +140,8 @@ class SextantCatBoard extends LitElement {
   `;
 }
 
-if (!customElements.get("sextant-cat-board")) customElements.define("sextant-cat-board", SextantCatBoard);
-
-window.customCards = window.customCards || [];
-window.customCards.push({ type: "sextant-cat-board", name: "Sextant Cat Board", description: "Which cat moved most, on a podium or as zoomie meters.", preview: true, documentationURL: "https://github.com/davidcoulson/sextant" });
+if (!customElements.get("sextant-cat-board")) {
+  customElements.define("sextant-cat-board", SextantCatBoard);
+  window.customCards = window.customCards || [];
+  window.customCards.push({ type: "sextant-cat-board", name: "Sextant Cat Board", description: "Which cat moved most, on a podium or as zoomie meters.", preview: true, documentationURL: "https://github.com/davidcoulson/sextant" });
+}
