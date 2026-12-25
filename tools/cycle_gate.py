@@ -11,6 +11,8 @@ What is published are the lines of every kind but `unknown` and `miss`, `borrowe
 and got no answer to, or only one that another tick read later (`borrowed`). Published lines have to be the same, in the
 same order, tick by tick. Of the questions, one more on this side fails; one fewer is said, and fails nothing by itself.
 How often the same one is asked is no difference, nor when an `untapped` one is first asked, but with --self.
+An `untapped` one that this checkout asks more often is said with the verdict, though: a line of it does not hold all of
+the question, so another look into the same table of a registry shows as nothing but a higher count.
 An `unknown` line names a reader that is newer than the recording: both sides went on with its default, so what depends
 on it was NOT COMPARED. That fails nothing, and is said with the verdict every time.
 
@@ -153,6 +155,7 @@ class Comparison:
         self.differ, self.new, self.gone = Found(), Found(), Found()
         self.excused = {text: [0, 0] for text, _regex in patterns}
         self.unknown = set()
+        self.times = Counter(), Counter()   # by side, how often each `untapped` question was asked
         around = {}, {}   # by side, the first line of each `untapped` question: it is written at its first ask alone
         both = heapq.merge(*(_by_tick(path, side) for side, path in enumerate(outputs)), key=lambda part: part[:2])
         for _at, parts in itertools.groupby(both, lambda part: part[0]):
@@ -170,6 +173,7 @@ class Comparison:
                             self.excused[name][side] += 1
                     elif kind == "untapped" and not strict:
                         around[side].setdefault(key, (line, text))
+                        self.times[side][key] += line.get("n", 0)   # on its last line
                     elif kind in QUESTIONS and not strict:
                         lines_of.setdefault(key, (line, text))
                         asked[side][key] += 1
@@ -199,7 +203,15 @@ class Comparison:
 
     def beside(self) -> list:
         """What has to be read with the verdict, whatever that is."""
-        return [f"NOT COMPARED: this recording is older than {name}; what depends on it is not proven." for name in sorted(self.unknown)]
+        base, head, more = *self.times, {}
+        for key in base.keys() & head.keys():   # one the base never asked is among the new
+            if head[key] > base[key]:
+                counts = more.setdefault(f"untapped {untapped_kind(key.partition(' ')[2])}", [0, 0])
+                counts[0] += base[key]
+                counts[1] += head[key]
+        return [*(f"NOT COMPARED: this recording is older than {name}; what depends on it is not proven." for name in sorted(self.unknown)),
+                *(f"ASKED MORE OFTEN around the recording (not a failure): {kind}, {was} on the base, {now} on this checkout"
+                  for kind, (was, now) in sorted(more.items()))]
 
     def text(self, values: bool):
         yield "Compared, both sides together: " + ", ".join(f"{self.kinds[kind]} {kind}" for kind in SUBJECT if self.kinds[kind])

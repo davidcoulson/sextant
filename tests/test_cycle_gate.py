@@ -489,6 +489,25 @@ def test_a_reader_the_recording_never_knew_is_no_failure_and_no_question(tmp_pat
     assert _compare(tmp_path, [], []).beside() == []
 
 
+def test_what_is_asked_around_the_recording_more_often_is_said_beside_the_verdict(tmp_path):
+    def asked(**counts):
+        return [{"i": None, "k": "untapped", "what": what.replace("__", ".").replace("_of_", " "), "n": n} for what, n in counts.items()]
+    base = asked(states__get_of_robin=3, states__get_of_tom=9, entity_registry__entities=5)
+    more = _compare(tmp_path, base, asked(states__get_of_robin=8, states__get_of_tom=1, entity_registry__entities=7))
+    assert more.code() == 0 and more.beside() == [
+        "ASKED MORE OFTEN around the recording (not a failure): untapped entity_registry.entities, 5 on the base, 7 on this checkout",
+        "ASKED MORE OFTEN around the recording (not a failure): untapped states.get, 3 on the base, 8 on this checkout"], "less often of one thing hides nothing"
+    assert _compare(tmp_path, base, base).beside() == [] and _compare(tmp_path, base, asked(states__get_of_robin=1)).beside() == []
+    assert _compare(tmp_path, base, [*base, *asked(states__get_of_ann=4)]).beside() == [], "a new question: that is said as one, and fails"
+    assert _compare(tmp_path, base, asked(states__get_of_robin=8), "untapped states.get robin").beside() == []
+
+
+def test_another_look_into_a_table_already_asked_is_said_with_the_verdict(versions, recorded):  # noqa: F811
+    done = versions(head=_each_cycle("er_mod = __import__('homeassistant.helpers.entity_registry', fromlist=['x']); er_mod.async_get(hass).entities.get('sensor.x')"))(recorded[0])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.splitlines()[-2].startswith("ASKED MORE OFTEN around the recording (not a failure): untapped entity_registry.entities, ")
+
+
 @pytest.mark.parametrize("kind", ["miss", "borrowed"])
 def test_how_often_a_question_was_asked_is_no_difference_but_against_itself(tmp_path, kind):
     def asked(n):
