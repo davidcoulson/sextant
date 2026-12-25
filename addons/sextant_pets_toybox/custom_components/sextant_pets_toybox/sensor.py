@@ -33,6 +33,7 @@ class _ToyboxSensor(SensorEntity):
 
     _attr_should_poll = False
     _attr_native_value = None
+    _stop = staticmethod(lambda: None)
 
     async def async_will_remove_from_hass(self) -> None:
         self._stop()
@@ -51,7 +52,12 @@ class ToyboxCatActivitySensor(_ToyboxSensor):
         self._attr_extra_state_attributes = {"day": [], "week": []}
 
     async def async_added_to_hass(self) -> None:
-        self._stop = core(self.hass).after_cycle(self._on_cycle)
+        api = core(self.hass)
+        if api is None:   # renamed during a reload of Sextant: the entry's own setup waits for it
+            # Once this add is finished: a reload starts at once, and would remove a sensor that is then still written.
+            self.hass.loop.call_soon(self.hass.config_entries.async_schedule_reload, self.platform.config_entry.entry_id)
+            return
+        self._stop = api.after_cycle(self._on_cycle)
 
     @callback
     def _on_cycle(self) -> None:

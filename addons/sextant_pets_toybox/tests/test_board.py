@@ -63,7 +63,8 @@ def test_the_board_from_the_core_s_activity_matches_the_core_s_own(tmp_path, mon
     hass.states.get = lambda e: SimpleNamespace(attributes={}) if e == "person.nameless" else _state_of(
         {"person.willow": "Willow", "person.leela": "Leela", "person.primrose": "Primrose"})(e)
     hass.data["sextant"] = {"layout": layout, "api": api.SextantApi(hass)}
-    assert board.cat_board(api.get(hass).pet_activity(), hass.states.get, now) == sextant._cat_board(hass, layout, now)
+    # By repr, which also holds the order of the attributes.
+    assert repr(board.cat_board(api.get(hass).pet_activity(), hass.states.get, now)) == repr(sextant._cat_board(hass, layout, now))
 
 
 def test_the_spans_are_the_core_s():

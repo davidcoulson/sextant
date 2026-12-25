@@ -136,6 +136,25 @@ def test_an_unloaded_cat_sensor_leaves_nothing_with_the_core(tmp_path, monkeypat
     assert hass.data[api.AFTER_CYCLE] == {}
 
 
+def test_a_cat_sensor_added_while_the_core_is_away_reloads_the_entry(tmp_path, monkeypatch):
+    hass, reloaded = _house(tmp_path, monkeypatch, {}), []
+    hass.config_entries.async_schedule_reload = reloaded.append
+    cats = sensor.ToyboxCatActivitySensor()
+    cats.hass, cats.platform = hass, SimpleNamespace(config_entry=SimpleNamespace(entry_id="toybox"))
+
+    async def scenario():
+        hass.loop = asyncio.get_running_loop()
+        del hass.data["sextant"]["api"]
+        await cats.async_added_to_hass()
+        assert reloaded == []   # not before Home Assistant has finished adding it
+        await asyncio.sleep(0)
+        assert reloaded == ["toybox"]
+        await cats.async_will_remove_from_hass()   # what the reload does first
+
+    asyncio.run(scenario())
+    assert not hass.data.get(api.AFTER_CYCLE)
+
+
 def test_the_holiday_sensor_follows_the_local_date(tmp_path, monkeypatch):
     midnight = {}
 
