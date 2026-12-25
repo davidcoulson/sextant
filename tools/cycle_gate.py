@@ -60,7 +60,7 @@ SHOWN = 20
 # The runner's words for a tick or push the code does not have (cycle_run._play). It writes them as an `error` line.
 ABSENT = ("this code has no tick of that name", "this code has no push of that name")
 # What the runner itself writes last on its screen; the first only once it has played to the end.
-FINISHED = re.compile(r"(\d+) ticks, \d+ s, \d+ misses\. Lines: .+")
+FINISHED = re.compile(r"(\d+) ticks, \d+ s, \d+ misses, \d+ borrowed\. Lines: .+")
 RUNNER_SAYS = re.compile(rf"{FINISHED.pattern}|Seconds: .+ Most memory: \d+ MB|cycle_run: .+|cycle_run failed: \w+ at \S+:\d+")
 
 
