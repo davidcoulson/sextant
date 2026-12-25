@@ -14,18 +14,20 @@ from .const import CORE_DEVICE
 
 
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
-    """Make both sensors."""
+    """Make both sensors. entry.runtime_data says how it ended; left alone, it failed (__init__.py)."""
     registry = dr.async_get(hass)
     device = next((found for parent in _parent_entries(hass)
                    if (found := registry.async_get_device_by_identifier(CORE_DEVICE, parent.entry_id))), None)
     # No api: it began a reload since the entry's check, and the cat sensor registers with it.
     if core(hass) is None or device is None:
+        entry.runtime_data = "waiting"   # no failure: Home Assistant runs this again by itself
         raise PlatformNotReady("Waiting for Sextant")
     sensors = [ToyboxCatActivitySensor(), ToyboxHolidaySensor()]
     for sensor in sensors:
         # Not device_info: a device belongs to one config entry, so that would make a second one.
         sensor.device_entry = device
     async_add_entities(sensors)
+    entry.runtime_data = "ready"
 
 
 class _ToyboxSensor(SensorEntity):
@@ -54,8 +56,15 @@ class ToyboxCatActivitySensor(_ToyboxSensor):
     async def async_added_to_hass(self) -> None:
         api = core(self.hass)
         if api is None:   # renamed during a reload of Sextant: the entry's own setup waits for it
+            entries, entry_id = self.hass.config_entries, self.platform.config_entry.entry_id
+
+            @callback
+            def reload() -> None:
+                if entries.async_get_entry(entry_id) is not None:   # it may have been removed since
+                    entries.async_schedule_reload(entry_id)
+
             # Once this add is finished: a reload starts at once, and would remove a sensor that is then still written.
-            self.hass.loop.call_soon(self.hass.config_entries.async_schedule_reload, self.platform.config_entry.entry_id)
+            self.hass.loop.call_soon(reload)
             return
         self._stop = api.after_cycle(self._on_cycle)
 

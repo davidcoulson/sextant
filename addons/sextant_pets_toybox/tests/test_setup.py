@@ -12,9 +12,11 @@ import sextant_pets_toybox as toybox
 from conftest import make_hass
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange, ConfigEntryState
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from sextant_pets_toybox import sensor
 from sextant_pets_toybox.config_flow import ToyboxConfigFlow
-from sextant_pets_toybox.const import DOMAIN, INTERFACES, MIN_SEXTANT
+from sextant_pets_toybox.const import CORE_DEVICE, DOMAIN, INTERFACES, MIN_SEXTANT
 
 NOTICE = (DOMAIN, "needs_sextant")
 PACKAGE = Path(toybox.__file__).parent
@@ -42,6 +44,7 @@ def _house(tmp_path, *, on_disk=None, release=MIN_SEXTANT, interface=INTERFACES[
 
     async def forward(entry, platforms):
         house.platforms.extend(platforms)
+        entry.runtime_data = "ready"   # as sensor.py says once both sensors are made
 
     async def unload(entry, platforms):
         for platform in platforms:
@@ -104,7 +107,7 @@ def test_a_core_without_the_interface_is_too_old(tmp_path):
     issue = _waits(_house(tmp_path, release=None, on_disk="2026.12.24.4"))
     assert issue["translation_key"] == "needs_too_old"
     assert issue["translation_placeholders"]["installed"] == "2026.12.24.4"
-    assert issue["translation_placeholders"]["minimum"] == "2026.12.24.5"
+    assert issue["translation_placeholders"]["minimum"] == MIN_SEXTANT
 
 
 def test_an_old_core_or_a_lower_interface_is_too_old(tmp_path):
@@ -142,6 +145,51 @@ def test_a_good_core_sets_up_and_clears_the_notice(tmp_path, release):
     assert _set_up(house) is True
     assert house.platforms == ["sensor"]
     assert house.hass.data["issues"] == {} and house.reloads == []
+
+
+def _with_the_real_platform(house, monkeypatch):
+    """The forward as Home Assistant does it: whatever the platform raises stops there."""
+    dr.async_get(house.hass).add({CORE_DEVICE})
+    added = []
+
+    async def forward(entry, platforms):
+        house.platforms.extend(platforms)
+        try:
+            await sensor.async_setup_entry(house.hass, entry, added.extend)
+        except Exception:  # noqa: BLE001 - PlatformNotReady gets a retry of its own, the rest a line in the log
+            pass
+
+    house.hass.config_entries.async_forward_entry_setups = forward
+    return added
+
+
+def test_a_sensor_platform_that_fails_makes_setup_wait_and_leaves_nothing_behind(tmp_path, monkeypatch):
+    house = _house(tmp_path)
+    added = _with_the_real_platform(house, monkeypatch)
+
+    def broken():
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(sensor, "ToyboxHolidaySensor", broken)
+    with pytest.raises(ConfigEntryNotReady, match="sensors could not be set up"):
+        _set_up(house)
+    assert house.platforms == added == []   # unloaded, or the next try would find it set up already
+    monkeypatch.undo()
+    assert _set_up(house) is True
+    assert house.platforms == ["sensor"] and len(added) == 2
+    # And again after one that worked: what it said then does not count now.
+    house.platforms.clear()
+    monkeypatch.setattr(sensor, "ToyboxHolidaySensor", broken)
+    with pytest.raises(ConfigEntryNotReady):
+        _set_up(house)
+
+
+def test_a_sensor_platform_that_waits_for_the_core_is_left_to_home_assistants_own_retry(tmp_path, monkeypatch):
+    house = _house(tmp_path)
+    added = _with_the_real_platform(house, monkeypatch)
+    dr.async_get(house.hass).devices.clear()
+    assert _set_up(house) is True
+    assert house.platforms == ["sensor"] and added == []
 
 
 def test_a_core_reload_to_an_unsupported_version_reloads_toybox(tmp_path):

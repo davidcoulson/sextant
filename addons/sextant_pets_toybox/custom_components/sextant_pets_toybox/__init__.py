@@ -96,8 +96,14 @@ async def async_setup_entry(hass, entry) -> bool:
     except Exception as err:  # noqa: BLE001 - whatever stopped it, setup waits
         raise ConfigEntryNotReady(f"Could not take the sensors over from Sextant: {err}") from err
     await resources.async_load(hass, entry, _CODE_VERSION)
-    # Last, so a setup that fails leaves no platform behind.
+    # Last, so nothing after it can fail and leave the platform behind.
+    entry.runtime_data = None   # what sensor.py says of its own setup, not what it said the time before
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
+    # Home Assistant only logs what a platform raises. The entry would be loaded, with no sensors.
+    # shortcut: not seen when the platform fails in Home Assistant's own retry of it (sensor.py), have it reload the entry if that happens
+    if entry.runtime_data is None:
+        await hass.config_entries.async_unload_platforms(entry, _PLATFORMS)   # or the next try finds it set up already
+        raise ConfigEntryNotReady("Its sensors could not be set up; the log has the cause")
     return True
 
 

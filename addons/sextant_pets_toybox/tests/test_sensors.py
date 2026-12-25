@@ -58,7 +58,7 @@ def test_each_sensor_looks_like_the_core_s(ours, cores):
 def test_the_platform_puts_both_on_the_core_s_device(tmp_path, monkeypatch):
     hass, added = _house(tmp_path, monkeypatch, {}), []
     device = dr.async_get(hass).add({CORE_DEVICE})
-    asyncio.run(sensor.async_setup_entry(hass, None, added.extend))
+    asyncio.run(sensor.async_setup_entry(hass, SimpleNamespace(), added.extend))
     assert [e.entity_id for e in added] == ["sensor.sextant_cat_activity", "sensor.sextant_holiday"]
     assert all(e.device_entry is device for e in added)
 
@@ -72,7 +72,7 @@ def test_the_platform_waits_for_the_core(tmp_path, monkeypatch, missing):
     if missing == "entry":
         hass.config_entries.async_entries = lambda *a, **k: []
     with pytest.raises(PlatformNotReady):
-        asyncio.run(sensor.async_setup_entry(hass, None, added.extend))
+        asyncio.run(sensor.async_setup_entry(hass, SimpleNamespace(), added.extend))
     assert added == []
 
 
@@ -136,9 +136,11 @@ def test_an_unloaded_cat_sensor_leaves_nothing_with_the_core(tmp_path, monkeypat
     assert hass.data[api.AFTER_CYCLE] == {}
 
 
-def test_a_cat_sensor_added_while_the_core_is_away_reloads_the_entry(tmp_path, monkeypatch):
-    hass, reloaded = _house(tmp_path, monkeypatch, {}), []
+@pytest.mark.parametrize("removed", [False, True])
+def test_a_cat_sensor_added_while_the_core_is_away_reloads_the_entry(tmp_path, monkeypatch, removed):
+    hass, reloaded, entries = _house(tmp_path, monkeypatch, {}), [], {"toybox": object()}
     hass.config_entries.async_schedule_reload = reloaded.append
+    hass.config_entries.async_get_entry = entries.get
     cats = sensor.ToyboxCatActivitySensor()
     cats.hass, cats.platform = hass, SimpleNamespace(config_entry=SimpleNamespace(entry_id="toybox"))
 
@@ -147,8 +149,10 @@ def test_a_cat_sensor_added_while_the_core_is_away_reloads_the_entry(tmp_path, m
         del hass.data["sextant"]["api"]
         await cats.async_added_to_hass()
         assert reloaded == []   # not before Home Assistant has finished adding it
+        if removed:   # Home Assistant raises for an entry it no longer has
+            entries.clear()
         await asyncio.sleep(0)
-        assert reloaded == ["toybox"]
+        assert reloaded == ([] if removed else ["toybox"])
         await cats.async_will_remove_from_hass()   # what the reload does first
 
     asyncio.run(scenario())
