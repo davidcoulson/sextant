@@ -11770,11 +11770,7 @@ async def async_setup(hass, config):
         if "sextant_services_registered" not in hass.data:
             _register_calibration_services(hass)
             hass.data["sextant_services_registered"] = True
-        # A code reload keeps the services of the code before it: a calibration service with no handler of
-        # Sextant Calibration's behind it is that code's own, and would start its run.
-        for name in api_mod.ADDON_SERVICES:
-            if api_mod.service(hass, name) is None and hass.services.has_service(DOMAIN, name):
-                hass.services.async_remove(DOMAIN, name)
+        _drop_stale_calibration_services(hass)
         _register_websocket(hass)
 
         config_path = hass.config.path()
@@ -12095,8 +12091,10 @@ async def async_setup_entry(hass, entry):
     @callback
     def _on_entry_change(change, changed) -> None:
         """Any integration's config entry was added, removed or changed state."""
-        if changed.domain == ADDON_CALIBRATION and change is not ConfigEntryChange.UPDATED:
-            entry.async_create_background_task(hass, _check_moved_calibration(hass), "sextant check moved calibration")
+        if changed.domain == ADDON_CALIBRATION:
+            _drop_stale_calibration_services(hass)   # its removers have run by the time its state is told
+            if change is not ConfigEntryChange.UPDATED:
+                entry.async_create_background_task(hass, _check_moved_calibration(hass), "sextant check moved calibration")
         if changed.domain in FAMILY[1:]:
             if changed.state is ConfigEntryState.LOADED:
                 waited.discard(changed.entry_id)
@@ -12851,6 +12849,15 @@ MISPLACED_FIT_RATIO = 0.5
 def _range_misfit_m(pts, x, y, scale):
     """Median of how far each proxy's projected range misses the point (m)."""
     return float(np.median([abs(math.hypot(px - x, py - y) - pr) for px, py, pr, _slant in pts])) / scale
+
+
+def _drop_stale_calibration_services(hass) -> None:
+    """Remove each calibration service with no handler of Sextant Calibration's behind it. A code reload keeps the
+    services of the code before it, and that code's removers take the handler out and leave the service: it would
+    start the old core's own run, or refuse for good."""
+    for name in api_mod.ADDON_SERVICES:
+        if api_mod.service(hass, name) is None and hass.services.has_service(DOMAIN, name):
+            hass.services.async_remove(DOMAIN, name)
 
 
 MOVED_CALIBRATION_URL = "https://github.com/davidcoulson/sextant-calibration"

@@ -5,6 +5,8 @@ import asyncio
 
 import math
 
+import pytest
+
 import sextant
 from sextant import bermuda_source
 from sextant import calibration as cal_mod
@@ -174,3 +176,39 @@ def test_calibration_target_reads_pre_rename_bps_value():
     assert _calibration_target({"tuning": {"calibration_target": "bps"}}) == "sextant"
     assert _calibration_target({"tuning": {"calibration_target": "bermuda"}}) == "bermuda"
     assert _calibration_target({}) == "sextant"
+
+
+def test_a_reset_bermuda_cannot_do_keeps_the_offsets_to_go_back_to(monkeypatch, tmp_path, caplog):
+    """Bermuda still names its scanners but no longer takes offsets (another build): the offsets Sextant wrote stay
+    in it, so what was there before must stay in the layout, or no later reset could put it back."""
+    hass = make_hass(tmp_path)
+    run(st.save_layout(hass, _layout(target="sextant", corrections={"unlinked_rrn00_ffff00": 1.2})))
+    lay = st.get_layout_for_edit(hass)
+    lay["tuning"]["calibration_target"] = "bermuda"
+    run(st.save_layout(hass, lay))
+    fake = _FakeBermuda(offsets={"aa:aa:aa:aa:aa:01": 1.0}).install(monkeypatch)
+    _apply(hass, _result({"kitchen_rrn00_aaaa01": 0.5, "office_rrn00_aaaa02": 2.0}))
+    base = {"aa:aa:aa:aa:aa:01": 1.0, "aa:aa:aa:aa:aa:02": 0.0}
+    assert st.get_layout(hass)["bermuda_offset_base"] == base
+    written = dict(fake.offsets)
+
+    with monkeypatch.context() as other_build:
+        other_build.setattr(bermuda_source, "async_set_rssi_offsets", lambda hass, updates: None)
+        assert run(cal_mod.reset_corrections(hass, "F")) == 0, "nothing was restored, and it does not say so"
+    assert fake.offsets == written and st.get_layout(hass)["bermuda_offset_base"] == base
+    assert "calibration" in st.get_layout(hass)["floor"][0], "the floor still says its offsets are in Bermuda"
+    assert "could not" in caplog.text
+
+    assert run(cal_mod.reset_corrections(hass, "F")) == 2   # the build that takes offsets is back
+    assert fake.offsets == base and "bermuda_offset_base" not in st.get_layout(hass)
+    assert "calibration" not in st.get_layout(hass)["floor"][0]
+
+
+def test_an_apply_bermuda_did_not_take_is_refused_and_not_announced(monkeypatch, tmp_path):
+    """Support went between the check and the write (the save in between waits)."""
+    hass = make_hass(tmp_path)
+    run(st.save_layout(hass, _layout()))
+    _FakeBermuda().install(monkeypatch)
+    monkeypatch.setattr(bermuda_source, "async_set_rssi_offsets", lambda hass, updates: None)
+    with pytest.raises(ValueError, match="did not take"):
+        _apply(hass, _result({"kitchen_rrn00_aaaa01": 0.5}))

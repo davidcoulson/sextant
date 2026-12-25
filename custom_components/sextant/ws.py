@@ -2176,6 +2176,7 @@ async def ws_snapshots_restore(hass, connection, msg):
 
     # Shielded: a cancelled call must not leave new images under the old layout, or the lock released mid-way.
     await asyncio.shield(asyncio.ensure_future(_put_back()))
+    await core._check_moved_calibration(hass)   # the snapshot's auto flag and stamps are the layout's now
     connection.send_result(msg["id"], {"version": get_layout_version(hass)})
 
 

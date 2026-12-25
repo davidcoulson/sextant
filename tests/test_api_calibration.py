@@ -232,6 +232,18 @@ def test_revert_refuses_what_it_would_store_unchecked(tmp_path, over):
     assert (st.get_layout(hass), st.get_layout_version(hass)) == (before, version)
 
 
+def test_a_revert_takes_out_a_factor_set_by_hand_before_auto_wrote_the_others(tmp_path):
+    """Kept behaviour, pinned: the stamp is the floor's, so once auto has written any factor every one on the floor
+    is auto's to take out, and the stamp keeps each. The verdict that leads to a revert compared the floor with
+    all of them against the floor with none, which is what is then stored."""
+    hass, a = _api(tmp_path)
+    run(a.apply_corrections("F", {"r0": 1.4}, auto=False, stats=STATS))                 # by hand
+    run(a.apply_corrections("F", {"r1": 0.9, "r2": 0.8}, auto=True, stats=STATS))      # r0 not heard this time
+    assert _stored(hass)["r0"] == 1.4
+    assert run(a.revert_corrections("F", reason="none beat them")) == {"r0": 1.4, "r1": 0.9, "r2": 0.8}
+    assert _stored(hass)["r0"] is None and st.get_layout(hass)["floor"][0]["calibration"]["removed"]["r0"] == 1.4
+
+
 def test_revert_takes_out_only_what_auto_wrote_and_only_once(tmp_path):
     hass, a = _api(tmp_path)
     run(a.apply_corrections("F", dict.fromkeys(ADDR, 0.9), auto=False, stats=STATS))   # set by hand since the add-on scored

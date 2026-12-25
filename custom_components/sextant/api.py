@@ -114,6 +114,7 @@ class SextantApi:
         called: the service goes with its last handler. It is for administrators and has the fields the core keeps
         for it (services.yaml). Like a command's handler it stays across a reload of Sextant."""
         hass = self._hass
+        before = _registered(hass, "services").get(name)
         forget = self._register("services", ADDON_SERVICES, name, handler)
 
         async def answer(call: ServiceCall) -> None:
@@ -125,6 +126,8 @@ class SextantApi:
             async_register_admin_service(hass, DOMAIN, name, answer, schema=_SERVICE_SCHEMAS[name])
         except BaseException:
             forget()   # no handler without its service
+            if before is not None:   # whose service is still the one there, and whose remover knows this entry
+                _registered(hass, "services")[name] = before
             raise
 
         def remove() -> None:
@@ -222,7 +225,8 @@ class SextantApi:
 
     async def revert_corrections(self, floor: str, *, reason: str, selftest: dict | None = None,
                                  if_version: int | None = None) -> dict[str, float]:
-        """Take out the factors an automatic run stored on this floor, and keep why with it: what was removed.
+        """Take out the factors of a floor an automatic run last stored on, and keep why with it: what was removed.
+        That is every factor on the floor, one set by hand before that run too: the stamp is the floor's.
 
         A proxy left out of calibration keeps its own. Nothing is removed or written, and the answer is {}, when the
         floor's corrections are not an automatic run's (set by hand since, or taken out already) or the layout is no

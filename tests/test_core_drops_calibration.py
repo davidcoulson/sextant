@@ -244,10 +244,58 @@ def test_every_save_path_tells_of_a_moved_proxy(tmp_path):
              handlers["update_layout"], handlers["import_layout"]]
     for path in paths:
         assert "await save_layout(hass, " in inspect.getsource(inspect.unwrap(path)), path
-    hass.events.clear() if hasattr(hass, "events") else None
     fired = []
     hass.bus = types.SimpleNamespace(async_fire=lambda name, data=None: fired.append((name, data)))
     layout = st.get_layout_for_edit(hass)
     layout["floor"][0]["receivers"][0]["cords"]["x"] += 50
     run(st.save_layout(hass, layout))
     assert [(name, data["floors"]) for name, data in fired] == [("sextant_layout_changed", ["F"])]
+
+
+def test_a_replacement_that_cannot_be_made_leaves_the_handler_before_it(tmp_path):
+    hass, handlers = _hass(tmp_path)
+    hass.services.async_remove = lambda domain, name: handlers.pop(name, None)
+    hass.data["sextant"]["api"] = a = api.SextantApi(hass)
+    calls = []
+
+    async def first(call):
+        calls.append("first")
+
+    remove_first, register = a.register_service("start_calibration", first), hass.services.async_register
+    hass.services.async_register = lambda *_a, **_k: 1 / 0
+    with pytest.raises(ZeroDivisionError):
+        a.register_service("start_calibration", lambda call: None)
+    hass.services.async_register = register
+    run(handlers["start_calibration"](_Call(floor="F")))
+    assert calls == ["first"]
+    remove_first()
+    assert api.service(hass, "start_calibration") is None and "start_calibration" not in handlers
+
+
+def test_services_left_by_removers_of_the_code_before_go_when_the_add_on_s_entry_changes(house, monkeypatch):  # noqa: F811
+    """After a code reload of the core alone, the add-on still holds the old code's removers, which take the handler
+    out and leave the service: unloaded or removed, its five services would stay, and with no entry run the old run."""
+    _with_addon(house, monkeypatch, ADDON_CALIBRATION)
+    hass = house.hass
+    left, removed = {("sextant", name) for name in ADDON_SERVICES} | {("sextant", "get_map")}, []
+    hass.services.has_service = lambda domain, name: (domain, name) in left
+    hass.services.async_remove = lambda domain, name: removed.append(name) or left.discard((domain, name))
+    hass.data[api.REGISTERED] = {"services": {name: (object(), lambda call: None) for name in ADDON_SERVICES}}
+    run(sextant.async_setup_entry(hass, house.entry))
+    assert removed == [], "each has the add-on's handler behind it"
+    del hass.data[api.REGISTERED]["services"]["start_calibration"]   # an old remover ran: the entry was disabled
+    _to(house, "NOT_LOADED")
+    assert removed == ["start_calibration"] and ("sextant", "get_map") in left
+
+
+def test_restoring_a_snapshot_checks_the_notice_again(tmp_path, monkeypatch):
+    checked = []
+
+    async def check(hass):
+        checked.append(hass)
+    monkeypatch.setattr(sextant, "_check_moved_calibration", check)
+    source = inspect.getsource(ws.ws_snapshots_restore)
+    assert "_check_moved_calibration" in source   # shortcut: read from the source, the restore's own test (test_ws) runs it
+    import test_ws  # noqa: PLC0415
+    test_ws.test_restoring_a_snapshot_puts_its_kept_plan_back(tmp_path)
+    assert len(checked) == 1

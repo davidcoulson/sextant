@@ -473,8 +473,10 @@ def _commit_bermuda_offsets(hass, updates: dict) -> None:
 
     The ranges these proxies heard before predate the new offsets: whoever holds a window of them starts those
     over (the names go back to the caller of _write_floor_corrections), or the next solve adds the same again."""
-    if updates:
-        bermuda_source.async_set_rssi_offsets(hass, updates)
+    if updates and bermuda_source.async_set_rssi_offsets(hass, updates) is None:
+        # The API went between the plan and here. What Bermuda had is in the layout, and is what it still has.
+        raise ValueError("Bermuda did not take the offsets: its rssi_offsets API is gone. Nothing was written into "
+                         "Bermuda; apply again when it is back.")
 
 
 async def _write_floor_corrections(hass, coords, floor, result, *, auto: bool) -> tuple[int, list[str]]:
@@ -537,18 +539,24 @@ async def reset_corrections(hass, floor_name: str) -> int:
         # is set to now).
         base = coords.get("bermuda_offset_base")
         slug_to_addr = bermuda_source.async_get_scanner_addresses_by_slug(hass) or {}
+        in_bermuda = False
         if isinstance(base, dict) and base:
-            restore = {}
-            for receiver in floor.get("receivers", []):
-                address = slug_to_addr.get(str(receiver.get("entity_id") or ""))
-                if address and str(address).lower() in base:
-                    restore[str(address).lower()] = base.pop(str(address).lower())
-            if restore:
-                bermuda_source.async_set_rssi_offsets(hass, restore)
+            addresses = (str(slug_to_addr.get(str(r.get("entity_id") or "")) or "").lower() for r in floor.get("receivers", []))
+            restore = {address: base[address] for address in addresses if address in base}
+            if restore and bermuda_source.async_set_rssi_offsets(hass, restore) is None:
+                # Not forgotten: the offsets Sextant wrote are still in Bermuda, and only these say what to go back to.
+                in_bermuda = True
+                _LOGGER.warning("This Bermuda could not take back the offsets Sextant wrote for %d proxies on %s. What they "
+                                "were before is kept: reset again with a Bermuda that has the rssi_offsets API",
+                                len(restore), floor.get("name"))
+            else:
+                for address in restore:
+                    del base[address]
                 removed += len(restore)
             if not base:
                 coords.pop("bermuda_offset_base", None)
-        floor.pop("calibration", None)
+        if not in_bermuda:
+            floor.pop("calibration", None)
 
         await save_layout(hass, coords)
         return removed
