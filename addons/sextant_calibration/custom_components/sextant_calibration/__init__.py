@@ -141,7 +141,8 @@ async def async_setup_entry(hass, entry) -> bool:
     if (api := core(hass)) is None:   # gone while this waited
         raise ConfigEntryNotReady("Waiting for Sextant")
     # In the state, for an unload to call them early; a second call does nothing.
-    calibration.get_state(hass)["removers"] = removers = _register(hass, api)
+    cal = calibration.get_state(hass)
+    cal["removers"] = removers = _register(hass, api)
     for remove in removers:
         entry.async_on_unload(remove)
 
@@ -173,10 +174,11 @@ async def async_setup_entry(hass, entry) -> bool:
             proxies = core(hass).proxies()
             if not proxies["version"]:   # at a restart Sextant reads its layout once Home Assistant has started
                 removers.append(core(hass).after_cycle(_after_cycle))
-            elif proxies["auto_calibration"]:
+            elif proxies["auto_calibration"] and cal["mode"] == "off":   # the user's own run goes on
                 await calibration.set_auto(hass, True)
         except Exception as err:  # noqa: BLE001 - the user can still turn it on
-            _LOGGER.warning("Could not resume auto-calibration: %s", err)
+            if not cal.get("closed"):   # an unload or a stop refuses it, which is no fault
+                _LOGGER.warning("Could not resume auto-calibration: %s", err)
 
     @callback
     def _after_cycle() -> None:

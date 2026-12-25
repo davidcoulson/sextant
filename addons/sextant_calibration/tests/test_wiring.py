@@ -266,6 +266,42 @@ def test_a_resume_after_a_restart_that_fails_is_only_logged(tmp_path, caplog):
     assert [r.levelname for r in caplog.records] == ["WARNING"] and "disk full" in caplog.text
 
 
+def test_a_manual_run_started_before_the_first_cycle_is_left_alone(tmp_path):
+    house = _restarted(tmp_path)
+
+    async def scenario():
+        cal = await _set_up(house)
+        await st.load_layout(house.hass)
+        await _call(house.hass, "start_calibration", floor="F")
+        manual = cal["task"]
+        assert await _cycle(house) == 0
+        assert cal["mode"] == "manual" and cal["task"] is manual and _runs() == [manual]
+        await _unload(house)
+    run(scenario())
+
+
+def test_a_cycle_while_an_unload_saves_the_window_says_nothing(tmp_path, caplog):
+    house = _restarted(tmp_path)
+    hass = house.hass
+
+    async def scenario():
+        cal = await _set_up(house)
+        await st.load_layout(hass)
+        cal["samples"].update(SAMPLES)
+        store, cycles = calibration._store(hass), []
+        save = store.async_save
+
+        async def slow(payload):
+            cycles.append(await _cycle(house))
+            await save(payload)
+
+        store.async_save = slow
+        await _unload(house)
+        assert cycles == [0] and _runs() == []   # the cycle came during the save, and the callback ran
+    run(scenario())
+    assert caplog.records == []
+
+
 def test_a_core_hot_reload_leaves_the_run_and_the_registrations(tmp_path):
     house, checks = _placed(tmp_path, auto=True), []
     hass = house.hass
