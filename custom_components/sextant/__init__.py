@@ -63,6 +63,7 @@ from .calibration import (
     _scanner_token,
     apply_corrections,
     async_cancel_calibration,
+    async_hand_over_calibration,
     async_restore_calibration_state,
     async_shutdown_calibration,
     async_start_auto_if_enabled,
@@ -99,7 +100,7 @@ from .storage import (
     save_layout,
 )
 from .const import BERMUDA_FEATURES, BERMUDA_URL, MIN_BERMUDA_FORK
-from .const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
+from .const import ACCURACY_ENTITY_ID, ADDON_CALIBRATION, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
 from . import history as history_mod
 from . import habits as habits_mod
 from . import bermuda_source
@@ -12161,9 +12162,18 @@ async def async_setup_entry(hass, entry):
     def _check_addon_soon(addon: str, started: bool = False) -> None:
         entry.async_create_background_task(hass, _check_addon(hass, addon, started), f"sextant check {addon}")
 
+    async def _hand_over_calibration() -> None:
+        try:
+            await async_hand_over_calibration(hass)
+        except Exception as e:  # noqa: BLE001 - the run has ended; the add-on's release tries the save again
+            _LOGGER.warning("Sextant Calibration was added: %s", e)
+
     @callback
     def _on_entry_change(change, changed) -> None:
         """Any integration's config entry was added, removed or changed state."""
+        if change is ConfigEntryChange.ADDED and changed.domain == ADDON_CALIBRATION:
+            # Not left to its setup, which may fail before it releases the sensor: from now on nothing here stops the run.
+            entry.async_create_background_task(hass, _hand_over_calibration(), "sextant hand over calibration")
         if changed.domain in FAMILY[1:]:
             if changed.state is ConfigEntryState.LOADED:
                 waited.discard(changed.entry_id)

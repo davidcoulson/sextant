@@ -1269,6 +1269,29 @@ async def async_shutdown_calibration(hass) -> None:
             await save_calibration_state(hass)
 
 
+# The add-on's release can come while the core still ends the run it saw the entry for: the second waits for the first.
+_HAND_OVER_LOCK = asyncio.Lock()
+
+
+async def async_hand_over_calibration(hass) -> None:
+    """Leave calibration to Sextant Calibration: the run is ended, its window saved for the add-on, and the state
+    dropped, or the core would save it over the add-on's when it unloads or Home Assistant stops.
+
+    Raises when the window was not saved. The state is then kept, and a later call tries again."""
+    async with _HAND_OVER_LOCK:
+        state = hass.data.get(DOMAIN, {}).get("calibration")
+        if not state:
+            return
+        began = time.time()
+        await async_shutdown_calibration(hass)
+        if state["samples"] or state["results"]:
+            # Read back: a Store only logs a write that fails.
+            stored = await load_calib_state(hass)
+            if not isinstance(stored, dict) or stored.get("saved_at", 0) < began:
+                raise RuntimeError("Sextant's calibration window was not saved; the log has the cause")
+        hass.data[DOMAIN].pop("calibration", None)
+
+
 PATH_LOSS_EXPONENT_DEFAULT = 3.0  # Bermuda's default attenuation, if it does not report one
 APPLY_MIN_DB = 0.5  # smallest offset change worth writing into Bermuda
 

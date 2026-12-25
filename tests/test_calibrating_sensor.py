@@ -64,7 +64,10 @@ def _set_up(tmp_path, monkeypatch, *addon):
         monkeypatch.setattr(sextant, name, noted(name))
     entry = _Entry()
     hass = _full_hass(tmp_path, entry)
-    hass.config_entries.async_entries = lambda domain: {"sextant": [entry], "sextant_calibration": list(addon)}.get(domain, [])
+    entries = {"sextant": [entry], "sextant_calibration": list(addon)}
+    # Home Assistant's own signature: a disabled entry is listed unless the caller leaves it out.
+    hass.config_entries.async_entries = lambda domain, include_ignore=True, include_disabled=True: [
+        e for e in entries.get(domain, []) if include_disabled or getattr(e, "disabled_by", None) is None]
     added = []
 
     async def scenario():

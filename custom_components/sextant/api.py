@@ -206,29 +206,27 @@ class SextantApi:
     async def release_entities(self, entity_ids) -> None:
         """Unload these of the core's sensors, so an add-on can take them over. Their registry entries stay.
 
-        With the calibrating sensor goes the core's calibration: its run is ended and its window of samples saved
-        first, in the store the add-on reads, and the core forgets both.
+        With the calibrating sensor goes the core's calibration: before it is unloaded the run is ended and its
+        window of samples saved, in the store the add-on reads. A window that was not saved is an error like the rest.
 
         Each is tried; then the first error is raised. A second call tries the ones that failed again, but Home
         Assistant raises a failed removal's first error on every later call, so that may take a restart."""
-        entity_ids = list(entity_ids)
-        if CALIBRATING_ENTITY_ID in entity_ids:
-            await calibration.async_shutdown_calibration(self._hass)
-            # Kept, the old samples would be saved over the add-on's when the core unloads or Home Assistant stops.
-            self._hass.data.get(DOMAIN, {}).pop("calibration", None)
         plain = self._hass.data.get("sextant_sensors") or {}
         binary = self._hass.data.get("sextant_binary_sensors") or {}
         error = None
         for entity_id in entity_ids:
             sensors = binary if entity_id in binary else plain
             entity = sensors.pop(entity_id, None)
-            # One disabled in the registry was never added to Home Assistant: there is nothing to unload.
-            if getattr(entity, "hass", None) is not None:
-                try:
+            try:
+                if entity_id == CALIBRATING_ENTITY_ID:
+                    await calibration.async_hand_over_calibration(self._hass)
+                # One disabled in the registry was never added to Home Assistant: there is nothing to unload.
+                if getattr(entity, "hass", None) is not None:
                     await entity.async_remove()
-                except Exception as err:  # noqa: BLE001 - raised below, once the others have gone
+            except Exception as err:  # noqa: BLE001 - raised below, once the others have gone
+                if entity is not None:
                     sensors[entity_id] = entity
-                    error = error or err
+                error = error or err
         if error is not None:
             raise error
 

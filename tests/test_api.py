@@ -615,6 +615,122 @@ def test_releasing_the_sensor_ends_the_core_s_run_and_saves_its_window(tmp_path)
     asyncio.run(scenario())
 
 
+def test_an_entry_whose_setup_never_releases_still_ends_the_core_s_run(tmp_path, monkeypatch):
+    async def nothing(*_args, **_kw):
+        pass
+
+    corrections = []
+
+    async def correct(*_args):
+        corrections.append(1)
+
+    monkeypatch.setattr(sextant.panel_custom, "async_register_panel", nothing)
+    monkeypatch.setattr(calibration, "_collect_samples", nothing)
+    monkeypatch.setattr(calibration, "_auto_solve_and_apply", correct)
+    monkeypatch.setattr(calibration, "_round_gap", lambda *_args: 0)
+    for wait in ("AUTO_MIN_WINDOW", "AUTO_SOLVE_INTERVAL"):
+        monkeypatch.setattr(calibration, wait, 0)
+    hass = _full_hass(tmp_path, entry := _Entry())
+    hass.data["sextant"] = {}
+    samples = {"r0|r1": [8.0] * 12}
+
+    async def turns():
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    async def scenario():
+        await calibration.save_layout(hass, {"floor": [{"name": "F", "scale": 100.0, "receivers": [], "zones": [], "subzones": []}], "tuning": {}})
+        assert await sextant.async_setup_entry(hass, entry) is True
+        for task in hass.tasks:
+            task.cancel()
+        background = []
+        hass.async_create_task = asyncio.create_task
+        entry.async_create_background_task = lambda _hass, coro, _name: background.append(asyncio.create_task(coro))
+
+        def told(change, domain, state):
+            sextant.async_dispatcher_send(hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange[change], types.SimpleNamespace(
+                entry_id="new", domain=domain, state=ConfigEntryState[state], disabled_by=None))
+
+        await calibration.set_auto_calibration(hass, True)
+        cal = calibration.get_calibration_state(hass)
+        cal["samples"] = dict(samples)
+        task = cal["task"]
+        told("ADDED", ADDON_TOYBOX, "NOT_LOADED")
+        await turns()
+        assert cal["mode"] == "auto" and not task.done() and corrections, "another add-on's entry leaves the run alone"
+
+        entries = hass.config_entries.async_entries
+        hass.config_entries.async_entries = lambda domain: (
+            [types.SimpleNamespace(entry_id="new", state=ConfigEntryState.SETUP_ERROR, disabled_by=None)]
+            if domain == ADDON_CALIBRATION else entries(domain))
+        told("ADDED", ADDON_CALIBRATION, "NOT_LOADED")
+        told("UPDATED", ADDON_CALIBRATION, "SETUP_ERROR")
+        await turns()
+        assert cal["mode"] == "off" and task.cancelled()
+        assert hass._store_backing["sextant_calibration_state"]["samples"] == samples
+        assert calibration.get_calibration_state(hass)["samples"] == {}, "and the core forgot its window"
+        written = len(corrections)
+        await turns()
+        assert len(corrections) == written
+        await asyncio.gather(*background)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("raises", [True, False])   # Home Assistant's store only logs a write that fails
+def test_a_window_that_could_not_be_saved_is_kept_and_the_release_fails(tmp_path, monkeypatch, raises):
+    hass, _services = _with_calibration(tmp_path, types.SimpleNamespace(entry_id="cal"))
+    removed = []
+
+    async def async_remove():
+        removed.append(1)
+
+    async def failing(_hass, _payload):
+        if raises:
+            raise OSError("disk full")
+
+    async def scenario():
+        cal = calibration.get_calibration_state(hass)
+        cal["samples"] = {"r0|r1": [8.0]}
+        sensor = types.SimpleNamespace(hass=hass, async_remove=async_remove)
+        hass.data["sextant_binary_sensors"] = {CALIBRATING_ENTITY_ID: sensor}
+        hass._store_backing["sextant_calibration_state"] = {"saved_at": 1.0, "samples": {}}   # an earlier save
+        with monkeypatch.context() as broken:
+            broken.setattr(calibration, "save_calib_state", failing)
+            with pytest.raises(RuntimeError, match="not saved"):
+                await api.get(hass).release_entities([CALIBRATING_ENTITY_ID])
+        assert calibration.get_calibration_state(hass) is cal and cal["samples"] == {"r0|r1": [8.0]}
+        assert removed == [] and hass.data["sextant_binary_sensors"] == {CALIBRATING_ENTITY_ID: sensor}
+        await api.get(hass).release_entities([CALIBRATING_ENTITY_ID])   # the add-on's next try
+        assert hass._store_backing["sextant_calibration_state"]["samples"] == {"r0|r1": [8.0]}
+        assert removed == [1] and hass.data["sextant_binary_sensors"] == {}
+
+    asyncio.run(scenario())
+
+
+def test_the_entry_added_and_the_release_at_once_save_the_window_once(tmp_path):
+    hass, _services = _with_calibration(tmp_path, types.SimpleNamespace(entry_id="cal"))
+
+    async def slow_to_end():
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+    async def scenario():
+        calibration.get_calibration_state(hass).update({"mode": "auto", "samples": {"r0|r1": [8.0]}, "task": asyncio.create_task(slow_to_end())})
+        await asyncio.sleep(0)
+        added = asyncio.create_task(calibration.async_hand_over_calibration(hass))
+        await asyncio.sleep(0)
+        await api.get(hass).release_entities([CALIBRATING_ENTITY_ID])
+        assert hass._store_backing["sextant_calibration_state"]["samples"] == {"r0|r1": [8.0]}
+        await added
+        assert [key for key, _data in hass._store_saves].count("sextant_calibration_state") == 1
+
+    asyncio.run(scenario())
+
+
 def test_the_self_test_reads_the_add_on_s_window(tmp_path, monkeypatch):
     hass, _services = _with_calibration(tmp_path, types.SimpleNamespace(entry_id="cal"))
     calibration.get_calibration_state(hass)["samples"] = {"r1|r0": [3.0]}   # the core's own is not read
