@@ -12,7 +12,7 @@ import sextant
 from sextant import api
 from sextant import calibration as cal_mod
 from sextant import storage as st
-from test_calibration_chain import ADDR, POS, _dump, _hass, _layout, run
+from test_calibration_chain import ADDR, POS, _directory, _dump, _hass, _layout, _ranging, run
 from test_calibration_target import _FakeBermuda
 
 STATS = {"pairs_used": 20, "error_factor_before": 1.3, "error_factor_after": 1.05}
@@ -95,7 +95,20 @@ def test_a_round_is_every_pair_by_slug(tmp_path, monkeypatch):
     assert got["source"] == "dump" and got["matched"] == ["r0", "r1", "r2", "r3", "r4"]
     assert len(got["pairs"]) == 20 and all(len(v) == 1 for v in got["pairs"].values())
     _no_address(got)
-    assert cal_mod.get_calibration_state(hass)["samples"] == {}, "the core's own window is another one"
+    assert all(type(v) is float for values in got["pairs"].values() for v in values)
+
+
+def test_a_round_from_the_fork_s_ranging_table_is_the_same_pairs(tmp_path, monkeypatch):
+    hass, a = _api(tmp_path)
+    bias = {s: 1.0 for s in ADDR}
+    monkeypatch.setattr(sextant.bermuda_source, "async_get_scanner_ranging", lambda hass, max_age=None: _ranging(bias, random.Random(1)))
+    monkeypatch.setattr(sextant.bermuda_source, "async_get_scanner_directory", lambda hass: _directory())
+    monkeypatch.setattr(cal_mod, "_dump_devices", lambda hass: pytest.fail("the dump was asked for"))
+    got = run(a.proxy_ranges())
+    assert got["source"] == "ranging" and got["matched"] == sorted(ADDR) and len(got["pairs"]) == 20
+    _no_address(got)
+    _use_dump(monkeypatch)
+    assert run(a.proxy_ranges())["pairs"] == got["pairs"]
 
 
 def test_a_failed_dump_reaches_the_caller(tmp_path, monkeypatch):

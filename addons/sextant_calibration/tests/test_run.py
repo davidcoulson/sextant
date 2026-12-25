@@ -1,8 +1,11 @@
 """The heart of a run (calibration.py): the window of samples, a round through the core's interface, and the solve."""
 import asyncio
+import json
 import math
 import random
+import time
 from collections import deque
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +17,13 @@ from sextant import storage as st
 from sextant_calibration import calibration, solver_numpy
 
 run = asyncio.run
+# What the core's own calibration answered to the same input, taken down before it left the core (Sextant 2026.12.25.4).
+CORE = json.loads((Path(__file__).parent / "core_results.json").read_text(encoding="utf-8"))
+
+
+def plain(value):
+    """As JSON makes it, to set against CORE."""
+    return json.loads(json.dumps(value))
 HONEST = dict.fromkeys(ADDR, 1.0)
 
 
@@ -41,8 +51,8 @@ def test_the_add_on_solves_what_the_core_solves_from_the_same_rounds(tmp_path, m
     hass = house(tmp_path)
     rng, bias = random.Random(3), {**HONEST, "r2": 1.3}
     rounds = [dump(bias, rng, 1000.0 + k) for k in range(12)]
-    theirs = core_cal.get_calibration_state(hass)   # the core's own code, on the same dumps
-    theirs["receivers"], theirs["all_placed_slugs"] = core_cal._build_receiver_map(st.get_layout(hass), "F"), set(ADDR)
+    # The core's own ingest, which it keeps, on the same dumps.
+    theirs = {"samples": {}, "receivers": core_cal._build_receiver_map(st.get_layout(hass), "F"), "all_placed_slugs": set(ADDR)}
     for devices in rounds:
         core_cal._ingest_dump(theirs, devices)
     _bermuda_dumps(monkeypatch, rounds)
@@ -50,9 +60,9 @@ def test_the_add_on_solves_what_the_core_solves_from_the_same_rounds(tmp_path, m
     mine["receivers"] = calibration.receiver_map(sextant.api.get(hass).proxies(), "F")
     for _ in rounds:
         assert run(calibration.round_once(hass, mine)) == "dump"
-    a, b = calibration.solve(calibration.solve_snapshot(mine), "F"), core_cal.solve(core_cal.solve_snapshot(theirs), "F")
+    a, b = calibration.solve(calibration.solve_snapshot(mine), "F"), CORE["solve"]
     assert a["pairs_used"] == b["pairs_used"] == 20 and a["receivers"] == pytest.approx(b["receivers"])
-    assert {**a, "solved_at": None} == {**b, "solved_at": None}
+    assert plain({**a, "solved_at": None}) == b
     assert set(mine["matched_placed"]) == set(ADDR)
     assert mine["sample_source"] == "dump"
     assert calibration.window(hass) == {pair: list(values) for pair, values in theirs["samples"].items()}
@@ -60,7 +70,7 @@ def test_the_add_on_solves_what_the_core_solves_from_the_same_rounds(tmp_path, m
 
 def test_the_state_starts_with_the_core_s_keys(tmp_path):
     hass = house(tmp_path)
-    assert calibration.get_state(hass) == core_cal.get_calibration_state(hass)
+    assert calibration.get_state(hass) == CORE["state"]
     assert calibration.get_state(hass) is hass.data["sextant_calibration"]
 
 
@@ -159,8 +169,7 @@ def test_the_window_survives_a_restart_in_the_same_file(tmp_path):
 
 def test_it_starts_with_the_window_the_core_saved(tmp_path):
     hass = house(tmp_path)
-    core_cal.get_calibration_state(hass)["samples"]["r0|r1"] = core_cal.SampleWindow([8.1, 8.2])
-    run(core_cal.save_calibration_state(hass))
+    hass._store_backing["sextant_calibration_state"] = {**CORE["saved"], "saved_at": time.time()}
     run(calibration.restore(hass))
     assert calibration.window(hass) == {"r0|r1": [8.1, 8.2]}
 

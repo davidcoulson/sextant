@@ -9,7 +9,6 @@
  *   things     what Bermuda tracks, and what it hears but does not
  *   bermuda      Bermuda's own things: global options, FindMy, Tiles
  *   proxies      proxy health, grouped by floor and room, plus the self-test
- *   calibration  proxy calibration runs
  *   tuning       stability KPI, live tuning, history retention
  * An add-on can add a mode, or take the place of one (sextant-addons.js).
  */
@@ -43,14 +42,13 @@ const MODES = [
   ["things", "Things", "mdi:tag-multiple"],
   ["bermuda", "Bermuda", "mdi:bluetooth-settings"],
   ["proxies", "Proxies", "mdi:access-point-network"],
-  ["calibration", "Calibration", "mdi:tune-vertical"],
   ["tuning", "Tuning", "mdi:chart-timeline-variant"],
   ["advice", "Advice", "mdi:lightbulb-on-outline"],
 ];
 // Pages for setting up and tuning, behind the one Setup tab.
-const SETUP_MODES = ["proxies", "bermuda", "calibration", "tuning", "advice"];
+const SETUP_MODES = ["proxies", "bermuda", "tuning", "advice"];
 const EXPERT_MODES = ["tuning"];   // pages shown only in expert mode
-const FLOOR_MODES = new Set(["live", "edit", "proxies", "calibration"]);
+const FLOOR_MODES = new Set(["live", "edit", "proxies"]);
 // Pages with no form to lose: they reload themselves into a new version (Edit too, with no draft).
 const AUTO_RELOAD_MODES = new Set(["live", "occupancy"]);
 const EDIT_RELOAD_MS = 15000;   // how long after the tab comes back Edit may still reload itself
@@ -73,7 +71,7 @@ async function reloadFresh(stillWanted = () => true) {
 // Pages that change the layout, the things or Bermuda, or expose every
 // address the house hears: administrators only (the backend refuses the
 // commands too; this just keeps the tabs out of a non-admin's way).
-const ADMIN_MODES = new Set(["edit", "things", "bermuda", "proxies", "calibration", "tuning", "advice"]);
+const ADMIN_MODES = new Set(["edit", "things", "bermuda", "proxies", "tuning", "advice"]);
 // Modes from before the page split (3.7.0) still stored in the browser.
 const MODE_ALIASES = { devices: "things", health: "proxies", trackers: "things" };
 const REPO_URL = "https://github.com/davidcoulson/sextant";
@@ -454,7 +452,6 @@ class SextantPanel extends LitElement {
                                      @thing-opened=${() => { this._openThing = null; }}
                                      @quick-nav=${(e) => this._setMode(e.detail)}></sextant-devices>`;
       case "proxies":
-      case "calibration":
       case "tuning":
       case "advice":
         return html`<sextant-health .expert=${this._expert} .hass=${this.hass} .data=${this._data} .positions=${this._positions} .floor=${this._floor} .section=${this._mode}

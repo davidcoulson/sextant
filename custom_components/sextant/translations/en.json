@@ -27,6 +27,10 @@
     }
   },
   "issues": {
+    "moved_calibration": {
+      "title": "Calibration has moved to Sextant Calibration",
+      "description": "This house has calibrated its proxies, and Sextant no longer does that itself: calibration runs, auto-calibration and the Calibration page are now the add-on Sextant Calibration.\n\nThe corrections already stored keep being applied, so positions stay as they are. Nothing measures new ones until it is installed: a proxy that is moved, added or replaced keeps its old correction or has none. The self-test on the Proxies page and the position accuracy sensor have no samples until then either.\n\nInstall Sextant Calibration from the Marketplace, restart Home Assistant and add it under Settings > Devices & services. This notice then clears itself, and auto-calibration goes on if it was on."
+    },
     "needs_missing": {
       "title": "{name} is not set up",
       "description": "Sextant needs {name}. Install it from [the Marketplace]({url}), then add it under Settings > Devices & services."
@@ -323,7 +327,7 @@
       "message": "{integration} was not reloaded: {entries} failed to migrate or to unload earlier. Restart Home Assistant"
     },
     "calibration_not_running": {
-      "message": "Sextant Calibration is not running. See Repairs."
+      "message": "Sextant Calibration is not installed, or not running"
     },
     "unknown_tuning_key": {
       "message": "unknown tuning key {key}; known: {known}"
