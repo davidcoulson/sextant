@@ -1,0 +1,224 @@
+"""The runner (tools/cycle_run.py): a recording played through the whole engine on a stand-in Home Assistant.
+
+The scripted house (cycle_house.py) is lived once, in a process of its own with the hash seed the runner pins, on
+the same stand-in: its recording and what it published are what the runs below are held against."""
+import gzip
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+from sextant import cycle_log
+from test_cycle_log import unpacked
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import cycle_standin  # noqa: E402
+
+TICKS = 60
+DOOR = "binary_sensor.dining_door"
+
+
+def _python(*args, **env):
+    return subprocess.run([sys.executable, *map(str, args)], env={**os.environ, "PYTHONHASHSEED": "0", **env},
+                          capture_output=True, text=True, timeout=300)
+
+
+def run_recording(recording, out, *args, seed="0"):
+    """tools/cycle_run.py in a process of its own, its temporary files beside `out`: (the process, the output's lines)."""
+    done = _python(ROOT / "tools" / "cycle_run.py", recording, "--out", out, *args, PYTHONHASHSEED=seed, TMPDIR=str(out.parent))
+    return done, [json.loads(line) for line in out.read_text().splitlines()] if out.exists() else None
+
+
+def _published(lines):
+    """What a replay has to repeat of the live house: all but what was asked around the door (live, the door's own
+    readers ask Home Assistant too) and the bytes of the saved layout (it holds the things' ids, and a recording
+    holds a stand-in for each)."""
+    return [{**line, "sha": None} if line["k"] == "save" and line["key"] == "sextant" else line
+            for line in lines if line["k"] != "untapped"]
+
+
+def _ticks(recording) -> int:
+    return sum(json.loads(text)["k"] in ("tick", "push") for path in sorted(recording.glob("*.jsonl.*")) for text in unpacked(path).splitlines())
+
+
+def _rewritten(recording, to, change):
+    """A copy of the recording with `change(line)` in place of each line of its files; None drops the line."""
+    shutil.copytree(recording, to)
+    for path in sorted(to.glob("*.jsonl.*")):
+        lines = [change(json.loads(text)) for text in unpacked(path).splitlines()]
+        data = "".join(json.dumps(line) + "\n" for line in lines if line is not None).encode()
+        path.write_bytes((cycle_log.zstd if path.suffix == ".zst" else gzip).compress(data))
+    return to
+
+
+def _engine_copy(tmp_path):
+    """A custom_components folder with a copy of the engine, to change."""
+    shutil.copytree(ROOT / "custom_components" / "sextant", tmp_path / "custom_components" / "sextant",
+                    ignore=shutil.ignore_patterns("__pycache__", "frontend", "brand"))
+    return tmp_path / "custom_components"
+
+
+@pytest.fixture(scope="module")
+def recorded(tmp_path_factory):
+    """(the recording's folder, the lines the house published while it was made)."""
+    home = tmp_path_factory.mktemp("house")
+    done = _python(ROOT / "tests" / "cycle_house.py", home, TICKS)
+    assert done.returncode == 0, done.stderr
+    (recording,) = (home / "sextant_cycle_log").iterdir()
+    return recording, [json.loads(line) for line in (home / "live.jsonl").read_text().splitlines()]
+
+
+@pytest.fixture(scope="module")
+def played(recorded, tmp_path_factory):
+    """One run of the recording: (the process, its lines, the output file)."""
+    out = tmp_path_factory.mktemp("run") / "out.jsonl"
+    return (*run_recording(recorded[0], out), out)
+
+
+def test_the_runner_repeats_what_the_recorded_house_published(recorded, played):
+    _recording, live = recorded
+    done, out, _path = played
+    assert done.returncode == 0, done.stderr
+    # The house did what it is for: the phone was published in the Kitchen and then in the Dining room.
+    rooms = [line["state"] for line in live if line["k"] == "state" and line["e"] == "sensor.phone_sextant_room"]
+    assert "Kitchen" in rooms and rooms[-1] == "Dining", rooms
+    assert {"entity", "state", "signal", "save"} <= {line["k"] for line in live}
+    assert not [line for line in out if line["k"] in ("miss", "error")]
+    assert _published(out) == _published(live), "record then replay must be exact in a house we control"
+
+
+def test_the_same_recording_twice_gives_the_same_bytes(recorded, played, tmp_path):
+    again, _lines = run_recording(recorded[0], tmp_path / "out.jsonl")
+    assert again.returncode == 0, again.stderr
+    assert (tmp_path / "out.jsonl").read_bytes() == played[2].read_bytes()
+
+
+def test_the_hash_seed_is_pinned(recorded, tmp_path):
+    # The scripted walk publishes nothing in the order of a set, so here the engine is made to.
+    code = _engine_copy(tmp_path)
+    with open(code / "sextant" / "__init__.py", "a") as f:
+        f.write('\n_LOGGER.error("%s", list({"a", "b", "c", "d", "e", "f", "g", "h"}))\n')
+    for seed in ("0", "123"):
+        done, _lines = run_recording(recorded[0], tmp_path / f"{seed}.jsonl", "--code", code, seed=seed)
+        assert done.returncode == 3, done.stderr   # the error it logged
+    assert (tmp_path / "0.jsonl").read_bytes() == (tmp_path / "123.jsonl").read_bytes()
+
+
+def test_a_read_the_recording_cannot_answer_is_named(recorded, tmp_path):
+    def without_the_door(line):
+        return None if line["k"] == "read" and line["n"] == "state" and DOOR in json.dumps(line["a"]) else line
+
+    done, out = run_recording(_rewritten(recorded[0], tmp_path / "rec", without_the_door), tmp_path / "out.jsonl")
+    assert done.returncode == 0, done.stderr
+    misses = [line for line in out if line["k"] == "miss"]
+    assert misses and all(line["n"] == "state" and DOOR in json.dumps(line["a"]) for line in misses), misses
+    assert all(isinstance(line["i"], int) for line in misses)
+
+
+@pytest.mark.parametrize("constant, where", [
+    ("sextant.RECEIVER_DUMP_INTERVAL", "cycle"),   # raised out of the tick
+    ("sextant.STALE_POSITION_SECS", "cycle"),      # caught by the engine, and logged as an error
+])
+def test_an_error_inside_a_tick_fails_the_run(recorded, tmp_path, constant, where):
+    done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--set", f'{constant}="not a number"')
+    assert done.returncode == 3, done.stderr
+    errors = [line for line in out if line["k"] == "error"]
+    assert errors and {line["where"] for line in errors} == {where}
+    assert "TypeError" in errors[0]["what"]
+    assert "not a number" not in done.stderr + done.stdout   # an error's text may quote the house: it stays in the file
+    assert done.stderr.startswith(f"{_ticks(recorded[0])} ticks, "), "the run went on to the end"
+
+
+def test_a_tick_this_code_does_not_have_is_an_error_and_the_run_goes_on(recorded, tmp_path):
+    renamed = []
+
+    def two_radars(line):   # as a recording from a later release would have
+        if line["k"] == "tick" and line["n"] == "cycle" and len(renamed) < 2:
+            renamed.append(line["i"])
+            return {**line, "n": "radar.nonesuch"}
+        return line
+
+    done, out = run_recording(_rewritten(recorded[0], tmp_path / "rec", two_radars), tmp_path / "out.jsonl")
+    assert done.returncode == 3, done.stderr
+    assert [(line["i"], line["where"], line["what"]) for line in out if line["k"] == "error"] == [
+        (renamed[0], "radar.nonesuch", "this code has no tick of that name")]
+    assert done.stderr.startswith(f"{_ticks(recorded[0])} ticks, "), "the run went on to the end"
+
+
+def test_a_setting_that_names_nothing_is_refused(recorded, tmp_path):
+    done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--set", "sextant.NO_SUCH_CONSTANT=1")
+    assert done.returncode == 2 and "NO_SUCH_CONSTANT" in done.stderr and out is None, "no output is left"
+
+
+def test_ticks_ends_the_run_early_and_keep_leaves_the_engine_s_own_files(recorded, played, tmp_path):
+    done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--ticks", "12", "--keep")
+    assert done.returncode == 0, done.stderr
+    numbered = [line for line in out if line["i"] is not None]
+    assert numbered == [line for line in played[1] if line["i"] is not None and line["i"] <= numbered[-1]["i"]]
+    assert len({line["i"] for line in numbered}) <= 12 < len({line["i"] for line in played[1]})
+    kept = Path(re.match(r"The engine's own files are in (\S+)\n12 ticks, ", done.stderr)[1])
+    assert kept.parent == tmp_path and stat.S_IMODE(kept.stat().st_mode) == 0o700 and any(kept.iterdir())
+
+
+def test_the_code_is_the_one_named_and_the_reader_is_the_runner_s(recorded, played, tmp_path):
+    code = _engine_copy(tmp_path)
+    with open(code / "sextant" / "cycle_log.py", "a") as f:   # an older release's cannot read this recording
+        f.write("\nReader = None\n")
+    done, _lines = run_recording(recorded[0], tmp_path / "out.jsonl", "--code", code)
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "out.jsonl").read_bytes() == played[2].read_bytes()
+
+    with open(code / "sextant" / "world.py", "a") as f:
+        f.write("\nCONTRACT = 99\n")
+    refused, out = run_recording(recorded[0], tmp_path / "refused.jsonl", "--code", code)
+    assert refused.returncode == 2 and "contract" in refused.stderr and out is None
+
+
+def test_the_output_is_private_and_the_screen_gets_numbers_only(recorded, played):
+    done, out, path = played
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert [left.name for left in path.parent.iterdir()] == [path.name], "the engine's own files are gone with the run"
+    assert done.stdout == ""
+    # Every name of the house is in the output, and none is on the screen.
+    assert "Kitchen" in path.read_text() and "robin" in path.read_text()
+    kinds = ", ".join(f"{count} {kind}" for kind, count in sorted(Counter(line["k"] for line in out).items()))
+    assert re.fullmatch(rf"{_ticks(recorded[0])} ticks, \d+ s, 0 misses\. Lines: {kinds}\n"
+                        r"Seconds: ([a-z_.]+ \d+ in [\d.]+(, |\. ))+Most memory: \d+ MB\n", done.stderr), done.stderr
+
+
+def test_the_run_ends_with_how_often_each_thing_was_asked_around_the_door(played):
+    _done, out, _path = played
+    first = [line["what"] for line in out if line["k"] == "untapped" and line["i"] is not None]
+    counts = {line["what"]: line["n"] for line in out if line["k"] == "untapped" and line["i"] is None}
+    # The platforms keep their own entities' registry entries in order, around the door. If they ever stop, find another ask.
+    assert "entity_registry.entities" in first
+    assert sorted(first) == sorted(set(first)) == sorted(counts) and counts["entity_registry.entities"] > 1
+    assert [line["k"] for line in out[-len(counts):]] == ["untapped"] * len(counts)
+
+
+def test_what_is_asked_around_the_door_is_answered_with_nothing_and_named_once(tmp_path):
+    lines = []
+    hass = cycle_standin.build(tmp_path, lines.append)
+    for _ in range(3):
+        assert hass.states.get("light.hall") is None
+        assert hass.services.has_service("notify", "phone") is False
+        assert hass.config_entries.async_entries("bermuda") == []
+        assert list(hass.data["_test_entity_registry"].entities.values()) == []
+        assert "recorder" not in hass.config.components
+    assert lines == [{"k": "untapped", "what": what} for what in (
+        "states.get light.hall", "services.has_service notify phone", "config_entries.async_entries bermuda",
+        "entity_registry.entities", "config.components recorder")]
+    assert set(hass.untapped.values()) == {3}
+
+
+def test_a_line_is_the_same_bytes_whatever_order_its_values_were_made_in():
+    assert cycle_standin.text({"b": {2: "x", "a": 0.1 + 0.2}, "a": {"y", "x"}}) == '{"a":["x","y"],"b":{"2":"x","a":0.30000000000000004}}'
+    assert cycle_standin.text({"at": object()}) == cycle_standin.text({"at": object()})   # no address of an object

@@ -1,0 +1,430 @@
+"""A stand-in Home Assistant, for playing a cycle recording through the whole engine (cycle_run.py).
+
+It is `make_hass` of tests/conftest.py, plus the edge the engine publishes through: every entity write,
+event, action, save, repair and signal becomes one line, handed to `out` as a dictionary. What the engine
+asks Home Assistant around world.py's door is answered with nothing and named in an `untapped` line, once
+for each thing asked; `hass.untapped` counts the asks.
+
+`build` changes only the hass it returns. `install` changes the process, so it is for one that does nothing
+else: the runner's, and the scripted house's (tests/cycle_house.py).
+"""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import hashlib
+import inspect
+import json
+import logging
+import re
+import sys
+import time
+import types
+import warnings
+import zoneinfo
+from collections import Counter, deque
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from conftest import make_hass  # noqa: E402 - importing it also puts the stubbed homeassistant modules in place
+
+# What an entity says of itself, as written in a `state` line.
+_SAID = ("native_value", "is_on", "state", "extra_state_attributes", "available", "latitude", "longitude",
+         "location_accuracy", "location_name", "source_type", "icon", "entity_picture", "name")
+_UNSAID = object()
+_ADDRESS = re.compile(r" at 0x[0-9a-f]+")   # in an object's own text: another number in every process
+
+
+# --- the lines --------------------------------------------------------------- #
+
+
+def _plain(value):
+    """For what JSON cannot hold: the same text for the same value, in any process."""
+    if isinstance(value, (set, frozenset)):
+        return sorted(value, key=repr)
+    if hasattr(value, "tolist"):   # numpy's numbers and arrays
+        return value.tolist()
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return _ADDRESS.sub("", str(value))
+
+
+def _text_keys(value):
+    if isinstance(value, dict):
+        return {str(key): _text_keys(inner) for key, inner in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_text_keys(inner) for inner in value]
+    if isinstance(value, (set, frozenset)):
+        return [_text_keys(inner) for inner in sorted(value, key=repr)]
+    return value
+
+
+def text(line) -> str:
+    """One line of output: keys sorted, floats by repr, so equal values are equal bytes."""
+    try:
+        return json.dumps(line, sort_keys=True, separators=(",", ":"), default=_plain)
+    except TypeError:   # a dictionary whose keys JSON cannot sort or hold
+        return json.dumps(_text_keys(line), sort_keys=True, separators=(",", ":"), default=_plain)
+
+
+def sha(value) -> str:
+    return hashlib.sha256(text(value).encode()).hexdigest()
+
+
+def _error(where, err: BaseException) -> dict:
+    return {"k": "error", "where": where, "what": _ADDRESS.sub("", f"{type(err).__name__}: {err}")}
+
+
+# --- the clock --------------------------------------------------------------- #
+
+
+class Clock:
+    """Stands where the `time` module does in every engine module, and stands still until `t` and `m` are set."""
+
+    def __init__(self):
+        self.t = self.m = 0.0
+        self._modules = 0   # how many modules the process had when the engine's were last looked through
+
+    def time(self) -> float:
+        return self.t
+
+    def monotonic(self) -> float:
+        return self.m
+
+    perf_counter = monotonic
+
+    def __getattr__(self, name):   # gmtime, strftime and the rest are the real ones
+        return getattr(time, name)
+
+    def reach(self) -> None:
+        """Take the place of `time` in the engine's modules. Again after any import: the engine imports some of its
+        modules on first use."""
+        if len(sys.modules) != self._modules:
+            self._modules = len(sys.modules)
+            for name, module in list(sys.modules.items()):
+                if name.partition(".")[0] == "sextant" and getattr(module, "time", None) is time:
+                    module.time = self
+
+
+# --- Home Assistant's parts -------------------------------------------------- #
+
+
+class _Outside:
+    """A part of Home Assistant the engine reaches around the door: it answers nothing, and the ask is named.
+    `holds` are its tables, asked by being read; `answers` make the empty answer of a method that has one."""
+
+    def __init__(self, name: str, ask, holds=(), **answers):
+        self._name, self._ask, self._holds, self._answers = name, ask, holds, answers
+
+    def __getattr__(self, attr):
+        if attr.startswith("__"):   # copy and its like look for these: they are not asks
+            raise AttributeError(attr)
+        what = f"{self._name}.{attr}"
+        if attr in self._holds:
+            self._ask(what)
+            return {}
+
+        def answer(*args, **_kwargs):
+            self._ask(what, *args)
+            return self._answers.get(attr, type(None))()
+        return answer
+
+
+class _Services(_Outside):
+    def __init__(self, out, ask):
+        super().__init__("services", ask, has_service=bool)
+        self._out = out
+
+    async def async_call(self, domain, service, data=None, blocking=False, context=None, target=None, return_response=False):
+        if return_response:   # a question, and nobody is there to answer it
+            self._ask("services.async_call", domain, service)
+            return None
+        self._out({"k": "call", "domain": domain, "service": service, "d": data})
+
+
+class _Components:
+    """hass.config.components: nothing else is installed."""
+
+    def __init__(self, ask):
+        self._ask = ask
+
+    def __contains__(self, name) -> bool:
+        self._ask("config.components", name)
+        return False
+
+    def __iter__(self):
+        self._ask("config.components")
+        return iter(())
+
+
+class _States:
+    """The state machine: it holds what the engine's own entities wrote, and nothing else."""
+
+    def __init__(self, hass, ask):
+        self._hass, self._ask, self._own = hass, ask, {}
+
+    def get(self, entity_id):
+        if entity_id in self._own:
+            return self._own[entity_id]
+        self._ask("states.get", entity_id)
+        return None
+
+    def async_all(self, domain=None):
+        self._ask("states.async_all", domain)
+        return [st for entity_id, st in self._own.items() if domain is None or entity_id.startswith(f"{domain}.")]
+
+    def async_remove(self, entity_id) -> None:
+        self._own.pop(entity_id, None)
+        self._hass.out({"k": "entity", "op": "remove", "e": entity_id})
+
+    def write(self, entity) -> None:
+        said = {}
+        for key in _SAID:   # its own property, else the `_attr_` Home Assistant would read for it
+            for name in (key, f"_attr_{key}"):
+                if (value := getattr(entity, name, _UNSAID)) is not _UNSAID:
+                    said[key] = value
+                    break
+        self._hass.out({"k": "state", "e": entity.entity_id, **said})
+        value = said.get("state", said.get("native_value", said.get("is_on")))
+        now = datetime.fromtimestamp(self._hass.clock.t, timezone.utc)
+        self._own[entity.entity_id] = types.SimpleNamespace(
+            entity_id=entity.entity_id, attributes=said.get("extra_state_attributes") or {}, last_changed=now, last_updated=now,
+            state="unknown" if value is None else ("on" if value else "off") if isinstance(value, bool) else str(value))
+
+
+class _Bus:
+    """Listeners hear what the engine itself fires: nothing else happens in a stand-in."""
+
+    def __init__(self, hass):
+        self._hass, self._heard = hass, {}
+
+    def async_listen(self, event, heard, **_kwargs):
+        self._heard.setdefault(event, []).append(heard)
+        return lambda: heard in self._heard[event] and self._heard[event].remove(heard)
+
+    async_listen_once = async_listen   # shortcut: not taken off after its first event; the engine fires none it listens for once
+
+    def async_fire(self, event, data=None, context=None) -> None:
+        self._hass.out({"k": "event", "ev": event, "d": data})
+        for heard in list(self._heard.get(event, ())):
+            if inspect.isawaitable(told := heard(types.SimpleNamespace(event_type=event, data=data or {}, context=context))):
+                self._hass.async_create_task(told)
+
+
+class _Issues(dict):
+    """conftest's repairs registry, (domain, id) -> the create call's keywords: a change to it is a line."""
+
+    def __init__(self, out):
+        super().__init__()
+        self._out = out
+
+    def __setitem__(self, key, issue) -> None:
+        if self.get(key) != issue:
+            self._out({"k": "issue", "op": "create", "id": key[1]})
+        super().__setitem__(key, issue)
+
+    def pop(self, key, *default):
+        if key in self:
+            self._out({"k": "issue", "op": "delete", "id": key[1]})
+        return super().pop(key, *default)
+
+
+class _Signals(dict):
+    """conftest's dispatcher table, signal -> targets. A send asks it for the signal's targets: the first one it is
+    given here writes the send down."""
+
+    def __init__(self, out):
+        super().__init__()
+        self._out = out
+
+    def get(self, signal, default=None):
+        return [lambda *args: self._out({"k": "signal", "n": signal, "sha": sha(args)}), *super().get(signal, ())]
+
+
+class _Stores(dict):
+    """conftest's Store files, key -> data. One the run has not saved is empty, and reading it around the door is named."""
+
+    def __init__(self, ask):
+        super().__init__()
+        self._ask = ask
+
+    def get(self, key, default=None):
+        if key not in self:
+            self._ask("store", key)
+        return super().get(key, default)
+
+
+class _Saves:
+    """Where conftest's Store notes each save: here it is a line, and nothing is kept."""
+
+    def __init__(self, out):
+        self._out = out
+
+    def append(self, saved) -> None:
+        self._out({"k": "save", "key": saved[0], "sha": sha(saved[1])})
+
+
+class _Loop:
+    """hass.loop: whichever loop is running when it is asked."""
+
+    def __getattr__(self, name):
+        return getattr(asyncio.get_running_loop(), name)
+
+
+class Entity:
+    """What Home Assistant gives an entity, as far as the engine uses it. `hass` is set when it is added."""
+
+    hass = None
+
+    async def async_added_to_hass(self) -> None:
+        pass
+
+    def async_on_remove(self, remove) -> None:
+        pass
+
+    def async_write_ha_state(self) -> None:
+        self.hass.states.write(self)
+
+    async def async_remove(self) -> None:
+        self.hass.states.async_remove(self.entity_id)
+        self.hass = None
+
+
+async def _add(hass, entities) -> None:
+    for entity in entities:
+        if getattr(entity, "_attr_entity_registry_enabled_default", True) is False:
+            continue   # Home Assistant adds it only once someone enables it
+        try:
+            entity.hass = hass
+            hass.out({"k": "entity", "op": "add", "e": entity.entity_id})
+            await entity.async_added_to_hass()
+            entity.async_write_ha_state()
+        except Exception as err:  # noqa: BLE001 - as Home Assistant does: the others are still added
+            hass.out(_error(hass.where, err))
+
+
+def build(config_dir: str, out):
+    """A hass whose every published thing is handed to `out`, with `entry` and `add` for the platforms' start,
+    `clock`, and `drain()` for the tasks the engine started."""
+    hass = make_hass(config_dir)
+    hass.out, hass.untapped, hass.where, hass.clock = out, Counter(), None, Clock()
+
+    def ask(what, *args) -> None:
+        what = " ".join([what, *[a for a in args if isinstance(a, str)]])
+        hass.untapped[what] += 1
+        if hass.untapped[what] == 1:
+            out({"k": "untapped", "what": what})
+
+    hass.is_running = True
+    hass.config.time_zone, hass.config.latitude, hass.config.longitude = "UTC", 0.0, 0.0
+    hass.config.components = _Components(ask)
+    hass.states, hass.bus, hass.services, hass.loop = _States(hass, ask), _Bus(hass), _Services(out, ask), _Loop()
+    hass.config_entries = _Outside("config_entries", ask, async_entries=list, async_loaded_entries=list)
+    hass.http, hass.auth = _Outside("http", ask), _Outside("auth", ask)
+    # Where conftest's stubs keep what Home Assistant would.
+    hass.data.update({"_test_entity_registry": _Outside("entity_registry", ask, holds=("entities",)),
+                      "_test_device_registry": _Outside("device_registry", ask, holds=("devices",)),
+                      "issues": _Issues(out), "_test_dispatcher": _Signals(out)})
+    hass._store_backing, hass._store_saves = _Stores(ask), _Saves(out)
+
+    tasks: deque = deque()
+
+    def create_task(coro, name=None, eager_start=False):
+        """Queued until the tick is over, under the tick's number: what it reads is that tick's."""
+        done = asyncio.get_running_loop().create_future()
+        tasks.append((coro, contextvars.copy_context(), done))
+        return done
+
+    async def drain() -> None:
+        # shortcut: a task that never ends holds the run; the engine starts none inside a tick. Give it a limit if one appears.
+        while tasks:
+            coro, context, done = tasks.popleft()
+            if done.cancelled():   # the engine took it back
+                coro.close()
+                continue
+            result = None
+            try:
+                result = await asyncio.get_running_loop().create_task(coro, context=context)
+            except Exception as err:  # noqa: BLE001 - Home Assistant logs it, and goes on
+                out(_error(hass.where, err))
+            if not done.done():   # else it was taken back while it ran
+                done.set_result(result)
+
+    def executor(function, *args):
+        """Inline, and at once: the engine does not always wait for it.
+        shortcut: the error of a job nobody waits for is lost, where Home Assistant logs it; make it a line if one shows up."""
+        done = asyncio.get_running_loop().create_future()
+        try:
+            done.set_result(function(*args))
+        except Exception as err:  # noqa: BLE001 - for whoever waits for it
+            done.set_exception(err)
+        return done
+
+    hass.async_create_task = hass.async_create_background_task = create_task
+    hass.async_add_executor_job, hass.drain = executor, drain
+    hass.add = lambda entities, update_before_add=False: create_task(_add(hass, list(entities)))
+    hass.entry = types.SimpleNamespace(
+        entry_id="stand-in", domain="sextant", options={}, data={}, async_on_unload=lambda remove: None,
+        add_update_listener=lambda listener: (lambda: None),
+        async_create_background_task=lambda hass, coro, name=None, eager_start=False: create_task(coro))
+    return hass
+
+
+# --- the process ------------------------------------------------------------- #
+
+
+class _Errors(logging.Handler):
+    def __init__(self, hass):
+        super().__init__(logging.ERROR)
+        self._hass = hass
+
+    def emit(self, record) -> None:
+        what = record.getMessage()
+        if record.exc_info and record.exc_info[0] is not None:
+            what = f"{record.exc_info[0].__name__}: {what}"
+        self._hass.out({"k": "error", "where": self._hass.where, "what": _ADDRESS.sub("", what)})
+
+
+async def _at_once(_delay, result=None):
+    return result
+
+
+def install(hass, time_zone: str = "UTC") -> None:
+    """Make this process the stand-in's, before the engine's device tracker platform is imported: entities can be
+    added and write, an error the engine logs is an `error` line of `hass`, and nothing it logs reaches the screen
+    (it names people and rooms)."""
+    for module, name in (("sensor", "SensorEntity"), ("binary_sensor", "BinarySensorEntity"),
+                         ("switch", "SwitchEntity"), ("button", "ButtonEntity")):
+        for key, value in vars(Entity).items():
+            if not key.startswith("__"):
+                setattr(getattr(sys.modules[f"homeassistant.components.{module}"], name), key, value)
+    # Not in conftest. Without `_attr_in_zones` a tracker says where it is in `location_name`.
+    sys.modules["homeassistant.components.device_tracker"] = types.SimpleNamespace(
+        SourceType=types.SimpleNamespace(GPS="gps", ROUTER="router", BLUETOOTH_LE="bluetooth_le"),
+        TrackerEntity=type("TrackerEntity", (Entity,), {}))
+    sys.modules["homeassistant.helpers.device_registry"].DeviceInfo = dict
+    # The house's zone, not this machine's: the engine reads the hour of the day in it.
+    sys.modules["homeassistant.util.dt"].get_default_time_zone = lambda: zoneinfo.ZoneInfo(time_zone)
+    hass.config.time_zone = time_zone
+    asyncio.sleep = _at_once   # a quiet pass sleeps ten seconds inside its tick
+    log = logging.getLogger("sextant")
+    log.addHandler(_Errors(hass))
+    log.propagate = False
+    # And nothing else Python would print by itself: a warning's or a lost error's text can quote a value.
+    logging.getLogger().addHandler(logging.NullHandler())
+    logging.lastResort, logging.raiseExceptions = None, False
+    warnings.simplefilter("ignore")
+    sys.unraisablehook = lambda _unraisable: None
+
+
+async def step(hass, where: str, function, *args) -> None:
+    """One tick or push, then the tasks it started, in the order it started them. An error is a line, and the run goes on."""
+    hass.where = where
+    hass.clock.reach()
+    try:
+        if inspect.isawaitable(told := function(*args)):
+            await told
+    except Exception as err:  # noqa: BLE001
+        hass.out(_error(where, err))
+    await hass.drain()
