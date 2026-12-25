@@ -50,7 +50,8 @@ class NotPlain(TypeError):
 
 class Ready:
     """An answer that needs no encoding: a dictionary with text for keys, whose values JSON can hold as they are (a tuple
-    becomes a list), and which nothing changes from here on. It is queued as it stands and written by the flush."""
+    becomes a list). It is held by reference until the flush, in another thread, has written it: nothing may write into
+    the dictionary or anything in it after it is handed over."""
 
     __slots__ = ("mapping",)
 
@@ -188,6 +189,7 @@ class Scrubber:
         self._lock = threading.Lock()
         self._known: dict[str, tuple] = {}   # id -> (text to look for first, pattern, stand-in)
         self._longest_first: list[tuple] = []
+        self.learned = 0   # goes up whenever a name may be written differently from now on
         self.add(secrets)
 
     def add(self, secrets) -> None:
@@ -199,6 +201,7 @@ class Scrubber:
                     continue
                 self._known[low] = (_probe(low), _pattern(low), self.stand_in(secret))
             if len(self._known) != before:
+                self.learned += 1
                 # Longest first: an id that holds a shorter one must go whole.
                 self._longest_first = [self._known[k] for k in sorted(self._known, key=lambda k: -len(_bare(k)))]
 
@@ -281,6 +284,31 @@ def _chars(line) -> int:
                for part in line if isinstance(part, (str, Ready)))
 
 
+class Answered:
+    """Which questions each of the latest ticks and pushes has had an answer to. A replay takes the first answer a tick's
+    number stands on for all it had, and a first answer often needs no line: a later one under that number would take its
+    place. So a tick this has forgotten may put its number on nothing more."""
+
+    def __init__(self):
+        self._ticks: dict[int, set] = {}
+        self._forgotten = 0   # up to and with this one: they count up
+
+    def has(self, i, key) -> bool:
+        return key in self._ticks.get(i, ())
+
+    def number(self, i):
+        """The number to record a read of tick `i` under: None, as for one outside every tick, once it is forgotten."""
+        return i if i is not None and i > self._forgotten else None
+
+    def add(self, i, key) -> None:
+        if self.number(i) is None:
+            return
+        self._ticks.setdefault(i, set()).add(key)
+        if len(self._ticks) > 64:   # far more than are ever under way at once
+            self._forgotten = min(self._ticks)
+            del self._ticks[self._forgotten]
+
+
 def _open_private(path: str, flags: int):
     return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | flags, 0o600), "ab")
 
@@ -313,8 +341,9 @@ class Recording:
 
     Making one writes its header, so that too belongs in an executor thread. `on_close(reason)` is
     called when it stops by itself, from whichever thread noticed: the loop's for "time", flush's for "size".
-    After "time" or `close()`, one more `flush` writes what was queued; after "size", "overload" (the disk does
-    not keep up) or "error" nothing is written.
+    One more `flush` is due after every close, and the files are finished once it returns: it ends the last one. After
+    "time" or `close()` it first writes what was queued; after "size", "overload" (the disk does not keep up) or
+    "error" no line is written.
     """
 
     def __init__(self, folder: str, header: dict, scrubber: Scrubber, *, until: float, max_mb: int, on_close=None):
@@ -332,10 +361,9 @@ class Recording:
         self._taken = 0
         self._chars_queued = 0    # ever: counted on the loop, and the next by flush
         self._chars_written = 0
-        self._held: dict[int, set] = {}   # of the latest ticks: the reads already queued, as (name, arguments)
+        self._held = Answered()   # the reads already queued, as (name, arguments)
         self._newest = 0   # the number of the latest tick or push: they count up
-        # Name and arguments -> the last answer, all as written, the newest tick at the time, and the last tick that
-        # needed no line for it: flush's own.
+        # Name and arguments -> the last answer, all as written, and the newest tick at the time: flush's own.
         self._last: dict[tuple, tuple] = {}
         self._segment = 0
         self._frame = None   # the compressor of the segment being written, in format 2
@@ -368,13 +396,11 @@ class Recording:
     def read(self, i, name, args, value) -> None:
         if name in _IDS_IN:
             self._scrubber.add(_IDS_IN[name](value))   # before the line is queued: a flush may be running
-        if i is not None:
-            held = self._held.setdefault(i, set())
-            if len(self._held) > 64:   # far more than are ever under way at once
-                del self._held[next(iter(self._held))]
-            if name in _IDS_IN and (name, repr(args)) in held:   # see skip()
-                return
-            held.add((name, repr(args)))
+        key = (name, repr(args))
+        if self._held.has(i, key):   # see skip()
+            return
+        i = self._held.number(i)
+        self._held.add(i, key)
         try:
             if name == "store.layout":
                 value = self._without_ids(value)
@@ -387,7 +413,11 @@ class Recording:
     def skip(self, i, name, args) -> bool:
         """Whether this tick already has the answer to this: the reader gives the first one it finds, so a second is
         never needed. Not of the answers that carry ids: `read` learns from each before it drops it."""
-        return name not in _IDS_IN and (name, repr(args)) in self._held.get(i, ())
+        return name not in _IDS_IN and self._held.has(i, (name, repr(args)))
+
+    @property
+    def learned(self) -> int:
+        return self._scrubber.learned
 
     def _without_ids(self, layout):
         """The layout with a stand-in for each of its device ids, those too short for the scrubber included."""
@@ -420,18 +450,14 @@ class Recording:
         n, a = scrub(n), scrub(a)
         # Entry by entry, as they were made: no id reaches over the quotes between two of them.
         v = scrub(v) if isinstance(v, str) else "{" + ",".join([scrub(entry)[1:-1] for entry in v]) + "}"
-        old, since, without = last.get((n, a)) or self._last.get((n, a)) or (None, 0, None)
-        start = f'{{"k":"read","i":{_dumps(i)},"n":{n},"a":{a},"v":'
+        old, since = last.get((n, a)) or self._last.get((n, a)) or (None, 0)
         if old != v:
-            last[n, a] = v, newest, None
-            if i is not None and without == i:   # this would be the tick's first line for it, and so taken for its first answer
-                return f"{start}{_SAME}}}\n{start}{v}}}"
-            return f"{start}{v}}}"
-        if zstd and (i is None or since < i):
-            last[n, a] = v, since, i
+            last[n, a] = v, newest
+        elif zstd and (i is None or since < i):
             return None
-        # In format 2: it changed after tick `i` began, and the reader would give that tick the answer from before.
-        return f"{start}{_SAME}}}"
+        else:   # in format 2: it changed after tick `i` began, and the reader would give that tick the answer from before
+            v = _SAME
+        return f'{{"k":"read","i":{_dumps(i)},"n":{n},"a":{a},"v":{v}}}'
 
     @_guarded
     def flush(self, upto: int | None = None) -> None:
@@ -445,20 +471,19 @@ class Recording:
                 except IndexError:   # closed, and so emptied, since the check
                     break
                 self._taken += 1
-            if self._discard:
-                return
+            full = False
             try:
-                if taken:
+                if taken and not self._discard:
                     self._write(taken)
-                # shortcut: checked after the write, so a recording ends up to one batch over its limit; check before it if that ever matters
-                full = bool(taken) and self._bytes >= self._max_bytes
-                if full or (self.closed and not self._queue):
-                    self._end_frame()
+                    # shortcut: checked after the write, so a recording ends up to one batch over its limit; check before it if that ever matters
+                    if full := self._bytes >= self._max_bytes:
+                        self._discard = True
             except Exception:
                 self._discard = True   # part of it may be on the disk: a later batch would not fit after it
                 raise
-            if full:
-                self._discard = True
+            finally:
+                if self._discard or (self.closed and not self._queue):
+                    self._end_frame()
         if full:
             self._end("size")
 
@@ -479,7 +504,12 @@ class Recording:
             self._end_frame()
             self._segment = segment
         if text := "".join([line + "\n" for line in written if line is not None]):
-            self._append(self._pack(text.encode()))
+            frame = None
+            try:
+                self._append(self._pack(text.encode()))
+                frame = self._frame
+            finally:
+                self._frame = frame   # none after a failure: what part of the block is in the file is not known
         self._last.update(last)
         self._chars_written += sum(_chars(line) for _t, *line in taken)
 
@@ -525,6 +555,21 @@ class Recording:
 
 # --- the reader -------------------------------------------------------------- #
 
+def _lost_nothing(path: str) -> bool:
+    """Whether a zstd file that was never ended, as after a crash, holds whole flushes: an empty last block then ends it."""
+    frame, last, ended = zstd.ZstdDecompressor(), b"", False
+    try:
+        with open(path, "rb") as f:
+            while not frame.eof and not (ended and frame.needs_input):
+                data = b""
+                if frame.needs_input and not (data := f.read(1 << 20)):
+                    data, ended = b"\x01\0\0", True
+                last = frame.decompress(data, 1 << 20)[-1:] or last
+    except zstd.ZstdError:
+        return False
+    return frame.eof and last == b"\n"
+
+
 _CUT_SHORT = (EOFError, zlib.error, gzip.BadGzipFile, ValueError) + ((zstd.ZstdError,) if zstd else ())
 
 
@@ -552,12 +597,14 @@ class Reader:
             # Its limit on the window of a file is 128 MB as it comes, and ours is 16.
             # shortcut: damage inside a file (not a cut) also loses up to 128 KB before it; feed smaller pieces if that ever happens
             packed = zstd
+        path = os.path.join(self._folder, name)
         try:
-            with packed.open(os.path.join(self._folder, name), "rt", encoding="utf-8") as f:
+            with packed.open(path, "rt", encoding="utf-8") as f:
                 for line in f:
                     lines.append(json.loads(line))
-        except _CUT_SHORT:
-            _LOGGER.warning("%s was cut short: read up to the cut (%d lines)", name, len(lines))
+        except _CUT_SHORT as err:
+            if packed is gzip or not isinstance(err, EOFError) or not _lost_nothing(path):
+                _LOGGER.warning("%s was cut short: read up to the cut (%d lines)", name, len(lines))
         return lines
 
     def ticks(self):

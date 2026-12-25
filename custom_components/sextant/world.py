@@ -15,12 +15,12 @@ import time
 import types
 from datetime import datetime, timezone
 
-from .cycle_log import Ready  # noqa: F401 - a reader's `plain` returns one for a big answer that is JSON as it stands
+from .cycle_log import Answered, Ready  # noqa: F401 - a reader's `plain` returns one for a big answer that is JSON as it stands
 from .wifi import ROUTER
 
 _LOGGER = logging.getLogger(__name__)
 
-CONTRACT = 1
+CONTRACT = 2
 mode = "off"  # "off", "record" or "replay"
 # The number of the tick or push in progress. In replay the runner sets it from the recording.
 current: contextvars.ContextVar[int | None] = contextvars.ContextVar("sextant_world_current", default=None)
@@ -36,28 +36,32 @@ _warned = False   # of a read of every state, in this recording
 _newest = 0       # the last number given to a tick or a push
 # Of the readers marked `replaced`, while recording:
 _recorded: dict = {}   # (reader, arguments) -> the object last recorded for it, and _newest then
-_answered: dict[int, set] = {}   # of the latest ticks: the (reader, arguments) a replay already has an answer to
+_answered = Answered()   # the (reader, arguments) a replay already has an answer to
+_learned = 0             # what the sink's `learned` stood at
+
+
+def _forget() -> None:
+    global _answered, _learned
+    _recorded.clear()
+    _answered, _learned = Answered(), 0
 
 
 def record(sink) -> None:
     global mode, _sink, _source, _warned
-    _recorded.clear()
-    _answered.clear()
+    _forget()
     _sink, _source, mode, _warned = sink, None, "record", False
 
 
 def replay(source) -> None:
     global mode, _sink, _source
     _sink, _source, mode = None, source, "replay"
-    _recorded.clear()
-    _answered.clear()
+    _forget()
 
 
 def off() -> None:
     global mode, _sink, _source
     _sink, _source, mode = None, None, "off"
-    _recorded.clear()
-    _answered.clear()
+    _forget()
 
 
 def _tell(send) -> None:
@@ -88,11 +92,12 @@ def _args(args: tuple, kwargs: dict) -> tuple:
     return args + (tuple(sorted(kwargs.items())),) if kwargs else args
 
 
-def reads(name: str, *, default=None, plain=lambda value: value, back=lambda args, value: value, replaced=False):
+def reads(name: str, *, default=None, plain=lambda value: value, back=lambda args, value: value, replaced=lambda value: False):
     """Tap f(hass, *args). `plain` makes its value recordable; `back` undoes that in replay.
-    `replaced` says that a changed answer is always another object, so the same one again is not looked at.
+    `replaced(value)` says whether a change always makes another object of it, so the same one again is not looked at.
 
-    A sink with a `skip(i, name, args)` that answers true already holds the answer to that question in that tick."""
+    A sink with a `skip(i, name, args)` that answers true already holds the answer to that question in that tick. One with
+    a `learned` changes it when it may write a name differently from then on."""
     def deco(f):
         _register(READERS, name, f)
 
@@ -104,26 +109,22 @@ def reads(name: str, *, default=None, plain=lambda value: value, back=lambda arg
             recorded before it began. (One recorded by a push that came in later is written after the tick's line,
             where the reader does not look.)"""
             key = (name, args)
-            if i is not None and key in _answered.get(i, ()):
+            if _answered.has(i, key):
                 return True
             last = _recorded.get(key)
             if last is None or last[0] is not value or (i is not None and last[1] >= i):
                 return False
-            answered(i, key)
+            _answered.add(i, key)
             return True
-
-        def answered(i, key):
-            if i is not None:
-                _answered.setdefault(i, set()).add(key)
-                if len(_answered) > 64:   # far more than are ever under way at once
-                    del _answered[next(iter(_answered))]
 
         def note(args, value):
             def send(sink):
-                i = current.get()
-                # shortcut: an id learned meanwhile gives an entity named after it a new name, under which its state is
-                # missing until it changes; clear _recorded when the scrubber learns one if a replay ever misses that
-                if replaced and known(i, args, value):
+                global _learned
+                i = _answered.number(current.get())
+                if (learned := getattr(sink, "learned", 0)) != _learned:   # an entity named after an id has another name now
+                    _recorded.clear()
+                    _learned = learned
+                if known(i, args, value):
                     return
                 if hasattr(sink, "skip") and sink.skip(i, name, args):
                     return
@@ -132,9 +133,9 @@ def reads(name: str, *, default=None, plain=lambda value: value, back=lambda arg
                 except Exception as err:  # noqa: BLE001 - its text may quote the value, so only its type is passed on
                     raise TypeError(f"The answer of {name} cannot be recorded ({type(err).__name__})") from None
                 sink.read(i, name, args, recordable)
-                if replaced:   # only now: an answer that was skipped is not in the recording
+                if replaced(value):   # only now: an answer that was skipped is not in the recording
                     _recorded[name, args] = (value, _newest)
-                    answered(i, (name, args))
+                    _answered.add(i, (name, args))
             _tell(send)
 
         if inspect.iscoroutinefunction(f):
@@ -242,9 +243,13 @@ def _recorded_state(args: tuple, recorded: dict | None) -> RecordedState | None:
     return None if recorded is None else RecordedState(args[0], recorded)
 
 
-# Home Assistant makes a new State for every change of state or attributes; in the old one it moves only last_reported,
-# which is not recorded.
-@reads("state", plain=_plain_state, back=_recorded_state, replaced=True)
+def _state_is_replaced(st) -> bool:
+    """Home Assistant makes a new State for a change of state or attributes, and moves only last_reported, which is not
+    recorded, in the old one. But it does not see a list or a dictionary inside an attribute being changed where it stands."""
+    return st is None or all(v is None or isinstance(v, (str, int, float)) for v in st.attributes.values())   # a bool is an int
+
+
+@reads("state", plain=_plain_state, back=_recorded_state, replaced=_state_is_replaced)
 def state(hass, entity_id: str):
     return hass.states.get(entity_id)
 
@@ -302,7 +307,7 @@ def device_trackers(hass) -> list:
 
 # The entity stands where hass does: it is what gets asked, and only its id is recorded.
 # The State kept from the last run is one object too, until the entity is removed.
-@reads("last_state", plain=_plain_state, back=_recorded_state, replaced=True)
+@reads("last_state", plain=_plain_state, back=_recorded_state, replaced=_state_is_replaced)
 async def _last_state(entity, entity_id: str):
     return await entity.async_get_last_state()
 
