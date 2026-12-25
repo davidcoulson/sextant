@@ -113,8 +113,10 @@ entities:
     new_year_picture: /local/socks-newyear.jpg      # 31 December and 1 January; beats all the others
 ```
 
-All three beat the card's own `moving_picture` and `resting_picture`. A card
-with holiday pictures also asks Strimmer for `sensor.sextant_holiday`.
+All three beat the card's own `moving_picture` and `resting_picture`.
+If you serve dashboards through Strimmer, which sends a page only the entities
+its cards ask for, a card with holiday pictures asks it for
+`sensor.sextant_holiday` too.
 
 ## The sensors
 
@@ -136,6 +138,18 @@ day. The cat board and where card show their holiday pictures by it.
   the cat board stop.
 - **Disabling Toybox stops both sensors** until you enable it again or remove
   it. Sextant does not run them while Toybox is only disabled.
+
+## Removing
+
+1. Under Settings > Devices & services, delete the **Sextant Pets Toybox**
+   entry. That gives the two sensors back to Sextant, with their history.
+2. Then remove the download in the Marketplace, and restart Home Assistant.
+
+Disabling the entry is not removing it: the sensors stay with Toybox, and are
+unavailable. The same goes for a Toybox that fails to start, or whose files
+were deleted while its entry is still there. Sextant then says "Sextant Pets
+Toybox is not running" in Repairs. Enable it, do what its own notice says, or
+delete its entry; the repair clears itself when Toybox runs again.
 
 ## Problems and source
 

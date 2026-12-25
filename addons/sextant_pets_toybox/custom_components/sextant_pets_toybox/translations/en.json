@@ -10,11 +10,11 @@
   "issues": {
     "needs_missing": {
       "title": "Sextant Pets Toybox needs {name}",
-      "description": "{name} is not set up, or it is disabled. Install it from [the Marketplace]({url}) if it is not there yet, then add or enable it under Settings > Devices & services."
+      "description": "{name} is not set up, or it is disabled. Install it from the Marketplace if it is not there yet ([its page on GitHub]({url})), then add or enable it under Settings > Devices & services."
     },
     "needs_too_old": {
       "title": "Sextant Pets Toybox needs a newer {name}",
-      "description": "Sextant Pets Toybox needs {name} {minimum} or later. Update it from [the Marketplace]({url}). The version there is now: {installed}"
+      "description": "Sextant Pets Toybox needs {name} {minimum} or later. Update it from the Marketplace ([its page on GitHub]({url})). The version there is now: {installed}"
     },
     "needs_not_loaded": {
       "title": "Sextant Pets Toybox needs a restart",
