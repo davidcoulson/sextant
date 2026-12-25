@@ -383,12 +383,16 @@ def test_a_pattern_is_the_whole_key_with_only_a_star_special(tmp_path):
             cycle_gate._pattern(wrong)
 
 
-def test_asking_more_often_is_new_and_less_often_is_not(tmp_path):
-    def asked(n):
-        return [{"i": 1, "k": "untapped", "what": "states.get x"}, {"i": None, "k": "untapped", "what": "states.get x", "n": n}]
-    assert _compare(tmp_path, asked(3), asked(5)).code() == 2
-    fewer = _compare(tmp_path, asked(5), asked(3))
-    assert fewer.code() == 0 and len(fewer.gone) == 2
+def test_what_is_asked_around_the_recording_is_new_only_if_the_base_never_asked_it(tmp_path):
+    def asked(what, i, n):   # as the stand-in writes it: the first ask, and the count at the end
+        return [{"i": i, "k": "untapped", "what": f"states.get {what}"}, {"i": None, "k": "untapped", "what": f"states.get {what}", "n": n}]
+    for base, head in ((asked("x", 1, 3), asked("x", 1, 5)), (asked("x", 1, 5), asked("x", 1, 3)), (asked("x", 4, 1), asked("x", 2, 1))):
+        found = _compare(tmp_path, base, head)
+        assert found.code() == 0 and not found.new and not found.gone, "how often, and when first"
+        assert cycle_gate.Comparison([tmp_path / "base", tmp_path / "head"], strict=True).code() == 1
+    found = _compare(tmp_path, asked("x", 1, 3), asked("y", 2, 3))
+    assert found.code() == 2 and [(sign, line["i"]) for sign, line, _text in found.new.first] == [("+", 2)], "once, with the tick that asked"
+    assert len(found.gone) == 1 and _compare(tmp_path, asked("x", 1, 3), []).code() == 0
 
 
 @pytest.mark.parametrize("kind", ["miss", "borrowed"])

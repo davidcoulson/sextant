@@ -10,7 +10,7 @@ This checkout is played as it stands on the disk, uncommitted changes too, and b
 What is published are the lines of every kind but `miss`, `borrowed` and `untapped`, which are the questions a run asked
 and got no answer to, or only one that another tick read later (`borrowed`). Published lines have to be the same, in the
 same order, tick by tick. Of the questions, one more on this side fails; one fewer is said, and fails nothing by itself.
-How often a tick asked the same one (`asks`) is no difference, but with --self.
+How often the same one is asked is no difference, nor when an `untapped` one is first asked, but with --self.
 
 --allow leaves the lines whose key matches out of the comparison, on both sides, and says how many there were on each.
 A line's key is its kind, a space, and what it is about:
@@ -147,6 +147,7 @@ class Comparison:
         self.kinds, self.left_out, self.errors = Counter(), Counter(), Counter()
         self.differ, self.new, self.gone = Found(), Found(), Found()
         self.excused = {text: [0, 0] for text, _regex in patterns}
+        around = {}, {}   # by side, the first line of each `untapped` question: it is written at its first ask alone
         both = heapq.merge(*(_by_tick(path, side) for side, path in enumerate(outputs)), key=lambda part: part[:2])
         for _at, parts in itertools.groupby(both, lambda part: part[0]):
             said, asked, lines_of = ([], []), (Counter(), Counter()), {}
@@ -157,9 +158,11 @@ class Comparison:
                         self.left_out[kind] += 1
                         for name in excuses:
                             self.excused[name][side] += 1
+                    elif kind == "untapped" and not strict:
+                        around[side].setdefault(key, (line, text))
                     elif kind in QUESTIONS and not strict:
                         lines_of.setdefault(key, (line, text))
-                        asked[side][key] += line.get("n", 1) if kind == "untapped" else 1
+                        asked[side][key] += 1
                     else:
                         lines_of[text] = line, text
                         said[side].append(text)
@@ -176,6 +179,10 @@ class Comparison:
                         self.differ.add(sign, *lines_of[text], n)
                 if len(self.differ) == before:   # the same lines, in another order
                     self.differ.add("~", *lines_of[next(b for a, b in zip(*said) if a != b)])
+        for found, sign, more, less in ((self.new, "+", 1, 0), (self.gone, "-", 0, 1)):
+            for key, first in around[more].items():
+                if key not in around[less]:
+                    found.add(sign, *first)
 
     def code(self) -> int:
         return 1 if self.differ or self.errors else 2 if self.new else 0
