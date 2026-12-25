@@ -707,6 +707,38 @@ def test_the_streaming_reader_answers_like_the_old_one(tmp_path, monkeypatch, fa
     assert late > 20   # lines of ticks that read on after the recorder had forgotten them
 
 
+@pytest.mark.parametrize("fallback", [True, False])
+def test_every_tick_gets_its_live_answer_wherever_the_file_change_falls(tmp_path, monkeypatch, fallback):
+    """Ticks under way together, written in parts by flushes that stop anywhere, in hours that end anywhere. The reader
+    that forgot a tick's answers at each file change (ReaderBefore) gave some of these an older answer, or none."""
+    if fallback:
+        monkeypatch.setattr(cycle_log, "zstd", None)
+    keys, files, wrong_before = [("x",), ("y",)], 0, 0
+    for seed in range(150):
+        rng, folder = random.Random(seed), tmp_path / str(seed)
+        rec, live, i, t = recording(folder), {}, 0, _START
+        for _ in range(rng.randrange(10, 60)):
+            do = rng.random()
+            if do < 0.3:
+                i, t = i + 1, t + rng.choice([1, 1, 1, 3600])
+                rec.tick(i, "cycle", t, float(i))
+            elif do < 0.85 and i:
+                asker, key, value = max(1, i - rng.choice([0, 0, 0, 1, 2])), rng.choice(keys), rng.choice(["A", "A", "B", None])
+                live.setdefault((asker, key), value)   # a tick stands on the first answer it had
+                rec.read(asker, "state", key, value)
+            else:
+                rec.flush(rng.choice([None, rec.queued - 1]))
+        rec.close()
+        rec.flush()
+        files += len(list((folder / "rec").glob("*.jsonl.*")))
+        r, before = reader(folder), ReaderBefore(folder / "rec")
+        asked = [{(line["i"], key): r.answer(line["i"], "state", key, "default") for line in r.ticks() for key in keys
+                  if (line["i"], key) in live} for r in (r, before)]   # what each tick asked in the house, and no more
+        assert asked[0] == live and not r.misses, seed
+        wrong_before += sum(asked[1][at] != live[at] for at in live)
+    assert files > 300 and wrong_before > 10, (files, wrong_before)
+
+
 def write_segment(tmp_path, number, *rows):
     (tmp_path / "rec").mkdir(exist_ok=True)
     (tmp_path / "rec" / "header.json").write_text("{}")
