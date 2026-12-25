@@ -13,7 +13,7 @@ import pytest
 
 import sextant
 from conftest import make_hass
-from sextant import bermuda_source, cycle_log, cycle_recorder, diagnostics, storage, world
+from sextant import bermuda_source, cycle_log, cycle_recorder, diagnostics, sensor, storage, world, ws
 from test_bermuda_source import _install_bermuda_api
 from test_cycle_log import unpacked
 from test_setup import _Entry, _full_hass
@@ -212,6 +212,47 @@ def test_a_private_ble_device_registered_while_recording_is_scrubbed(tmp_path, b
         _cycle(lambda hass: (world.states(hass, "sensor"), bermuda_source.async_get_tracked_devices(hass)))(hass)
         _run_held(hass)
         assert "h_" in _text(tmp_path) and _absent(tmp_path, _IRK)
+
+    asyncio.run(scenario())
+
+
+def _ask_the_registry(hass, slug, name):
+    """The four readers of the registries, for a thing that has all they look for."""
+    ent_reg, dev_reg = sextant.er.async_get(hass), sextant.dr.async_get(hass)
+    device = dev_reg.add({("bermuda", slug)}, device_id=f"device-{slug}")
+    device.name_by_user = name
+    ent_reg.add(f"sensor.{slug}_area", platform="bermuda", device_id=device.id)
+    ent_reg.add(f"sensor.{slug}_sextant_battery", unique_id=f"sextant_battery_{slug}")
+    _cycle(lambda hass: [ws._typed_device_name(hass, slug), world.in_registry(ent_reg, f"sensor.{slug}_area"),
+                         sensor._registered_battery(hass, slug), sextant._device_count(hass)])(hass)
+
+
+_REGISTRY_READERS = {"registry.device_name", "registry.has", "registry.battery", "registry.device_count"}
+
+
+@pytest.mark.parametrize("form", [
+    _ID, _ID.upper(), ":".join(re.findall("..", _ID)), "_".join(re.findall("..", _ID)), f"findmy_{_ID}", f"{_ID}_101_20202",
+    f"{_ID[:8]}-{_ID[8:12]}-{_ID[12:16]}-{_ID[16:20]}-{_ID[20:]}", f"{_ID[:8]}_{_ID[8:12]}_{_ID[12:16]}_{_ID[16:20]}_{_ID[20:]}".upper()])
+def test_an_id_in_a_slug_reaches_the_disk_by_none_of_the_registrys_readers(tmp_path, bermuda, form):
+    async def scenario():
+        bermuda[_ID] = {"slug": "phone", "name": "Phone", "unique_id": _ID}
+        hass = await _open(tmp_path)
+        _ask_the_registry(hass, form, f"The {form} one")
+        await cycle_recorder.async_close(hass)
+        read = {line["n"]: line for line in _lines(tmp_path) if line["k"] == "read"}
+        assert _REGISTRY_READERS <= set(read) and _absent(tmp_path, _ID)
+        assert all("h_" in json.dumps(read[name]) for name in _REGISTRY_READERS - {"registry.device_count"})
+        assert "device-" not in _text(tmp_path)
+
+    asyncio.run(scenario())
+
+
+def test_an_id_only_a_typed_name_holds_is_learned_from_it(tmp_path, bermuda):
+    async def scenario():
+        hass = await _open(tmp_path)
+        _ask_the_registry(hass, "keys", f"Keys {_OTHER}")
+        await cycle_recorder.async_close(hass)
+        assert "Keys h_" in _text(tmp_path) and _absent(tmp_path, _OTHER)
 
     asyncio.run(scenario())
 
