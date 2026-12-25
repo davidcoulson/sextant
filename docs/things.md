@@ -24,7 +24,7 @@ person, child or pet they), who it belongs to (a Home Assistant person),
 a colour used everywhere it is drawn, a
 photo framed in a circle that replaces the icon, the height it is carried
 at, a reference-power trim (with Expert on), and its own position estimator. **Untrack** removes it from Bermuda and
-removes its five Sextant sensors and its device with it; a device untracked
+removes its six Sextant sensors and its device with it; a device untracked
 while Home Assistant was down is cleaned up on the next cycle.
 
 Sextant also learns that trim on its own. Every fix compares the ranges the
