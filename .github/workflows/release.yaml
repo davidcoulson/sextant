@@ -6,15 +6,17 @@ on:
       - published
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release-zip:
     name: Build and attach sextant.zip
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # to attach the zip
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set the release version in the files
         env:
@@ -31,9 +33,65 @@ jobs:
       - name: Create sextant.zip
         run: |
           cd custom_components/sextant
-          zip -r "${{ github.workspace }}/sextant.zip" . -x '*/__pycache__/*' '__pycache__/*'
+          zip -r "$GITHUB_WORKSPACE/sextant.zip" . -x '*/__pycache__/*' '__pycache__/*'
 
       - name: Upload sextant.zip to release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           files: sextant.zip
+
+  # After the zip, in jobs of their own: a publish that fails leaves the core's release as it is.
+  changed-addons:
+    name: Find the add-ons to publish
+    needs: release-zip
+    runs-on: ubuntu-latest
+    outputs:
+      addons: ${{ steps.find.outputs.addons }}
+      version: ${{ steps.find.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # the previous tag, to compare with
+          persist-credentials: false
+
+      - name: Compare with the previous release
+        id: find
+        env:
+          TAG: ${{ github.event.release.tag_name }}   # as data: never pasted into the script
+        run: |
+          version="${TAG#v}"
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "Release tag $TAG is not a version"; exit 1; }
+          export GIT_TERMINAL_PROMPT=0
+          previous="$(git describe --tags --abbrev=0 "refs/tags/$TAG^" || true)"
+          addons=()
+          for dir in addons/*/; do
+            [ -d "$dir" ] || continue
+            addon="$(basename "$dir")"
+            [[ "$addon" =~ ^[a-z0-9_]+$ ]] || { echo "::error::A folder in addons/ is not an add-on's name"; exit 1; }
+            # Left out only when it is the same as in the previous release and its install repository has a release.
+            if [ -n "$previous" ] && git diff --quiet "refs/tags/$previous" "refs/tags/$TAG" -- "$dir" \
+              && git ls-remote --exit-code --tags "https://github.com/davidcoulson/${addon//_/-}.git" > /dev/null; then
+              echo "$addon: no change since $previous"
+            else
+              echo "$addon: to publish"
+              addons+=("$addon")
+            fi
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "addons=$(jq -cn '$ARGS.positional' --args "${addons[@]}")" >> "$GITHUB_OUTPUT"
+
+  # One such job per add-on: tests/test_build_addon.py fails when a folder in addons/ has none.
+  publish-pets-toybox:
+    name: Publish Sextant Pets Toybox
+    needs: changed-addons
+    if: ${{ contains(fromJSON(needs.changed-addons.outputs.addons), 'sextant_pets_toybox') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-addon.yaml
+    with:
+      addon: sextant_pets_toybox
+      version: ${{ needs.changed-addons.outputs.version }}
+      dry_run: false
+    secrets:   # named, not inherited; its value comes from the environment that publish-addon.yaml sets
+      ADDON_PUBLISH_TOKEN: ${{ secrets.ADDON_PUBLISH_TOKEN }}
