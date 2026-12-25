@@ -11,12 +11,16 @@
  *   proxies      proxy health, grouped by floor and room, plus the self-test
  *   calibration  proxy calibration runs
  *   tuning       stability KPI, live tuning, history retention
+ * An add-on can add a mode, or take the place of one (sextant-addons.js).
  */
+import * as lit from "./lit.js";
+import * as ui from "./sextant-ui.js";
 import { LitElement, html, css, nothing } from "./lit.js";
 import { signalColour, distanceColour, SextantMap, thingColor, thingHue, staleness, shortAge, heatCells, pointInPolygon, polygonCentroid } from "./sextant-map.js";
 import { sharedStyles, widgetStyles, fmtAge, fmtNum, toast, confirmAsync, ensureHaComponents, uiSelect, uiButton, callWS, sortFloors, thingName, proxyName, fmtLen, fmtSpeed, classIcon, pronounsFor, uiIconButton, uiSegmented, uiMenu, expertMode, setExpertMode, isImperial, mapOverlayStyles, renderScaleBar, signalLegend, mapUrlFor, retryWait, loadLayout, subscribePositions } from "./sextant-ui.js";
 import { personGroups, petBattery, PET_CLASSES } from "./sextant-groups.js";
 import { spotInRoom, askStrimmer } from "./sextant-occupancy-data.js";
+import { panelTabs } from "./sextant-addons.js";
 
 // What this page is running: the version of the files it was loaded from
 // (sextant-version.js), not the one in its URL - see that file.
@@ -107,7 +111,8 @@ class SextantPanel extends LitElement {
     super();
     this._mode = (() => { try { const m = localStorage.getItem("sextant.mode") || "live"; return MODE_ALIASES[m] || m; } catch { return "live"; } })();
     this._expert = expertMode();
-    if (!this._modes().some(([id]) => id === this._mode)) this._mode = "live";
+    // The remembered page may be an add-on's that has not registered yet: Live until it does (_onAddons).
+    if (!this._modes().some(([id]) => id === this._mode)) { this._awaited = this._mode; this._mode = "live"; }
     this._data = null;
     this._positions = { positions: [], offline_receivers: [], stamp: 0 };
     this._now = Date.now() / 1000;
@@ -132,12 +137,15 @@ class SextantPanel extends LitElement {
       this._load();
     };
     document.addEventListener("visibilitychange", this._onVisible);
+    window.addEventListener("sextant-addons", this._onAddons);
+    this._onAddons();   // one may have registered while the panel was not listening
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
     clearInterval(this._clock);
     document.removeEventListener("visibilitychange", this._onVisible);
+    window.removeEventListener("sextant-addons", this._onAddons);
     if (this._unsub) { this._unsub.then((u) => u()).catch(() => {}); this._unsub = null; }
   }
 
@@ -207,7 +215,22 @@ class SextantPanel extends LitElement {
 
   _isAdmin() { return this.hass?.user?.is_admin !== false; }
 
-  _modes() { return (this._isAdmin() ? MODES : MODES.filter(([id]) => !ADMIN_MODES.has(id))).filter(([id]) => this._expert || !EXPERT_MODES.includes(id)); }
+  /** The tables of the tabs, with the add-ons' in them. */
+  _tabs() { return panelTabs({ modes: MODES, setup: SETUP_MODES, floors: FLOOR_MODES, admin: ADMIN_MODES }); }
+
+  _modes() {
+    const { modes, admin } = this._tabs();
+    return (this._isAdmin() ? modes : modes.filter(([id]) => !admin.has(id))).filter(([id]) => this._expert || !EXPERT_MODES.includes(id));
+  }
+
+  /** An add-on registered: draw its tab, and open it if it is the remembered page and nobody has picked another. */
+  _onAddons = () => {
+    if (this._awaited && this._modes().some(([id]) => id === this._awaited)) {
+      this._mode = this._awaited;
+      this._awaited = null;
+    }
+    this.requestUpdate();
+  };
 
   /** Switch pages. `target` is a mode id, or {mode, thing} to open that
    * thing's dialog once the destination page has loaded - which is how the
@@ -224,6 +247,7 @@ class SextantPanel extends LitElement {
     const { mode: wanted, thing } = typeof target === "string" ? { mode: target } : (target || {});
     const mode = this._modes().some(([id]) => id === wanted) ? wanted : "live";
     if (this._mode === "edit" && mode !== "edit" && !(await this._mayLeaveEdit(`Leave the floor plan`))) return;
+    this._awaited = null;
     this._mode = mode;
     this._openThing = mode === "things" ? thing || null : null;
     if (mode !== "edit") this._spots = NO_SPOTS;
@@ -234,7 +258,8 @@ class SextantPanel extends LitElement {
 
   render() {
     const floors = this._data?.layout?.floor || [];
-    const setup = this._modes().filter(([id]) => SETUP_MODES.includes(id));
+    const { setup: setupIds } = this._tabs();
+    const setup = this._modes().filter(([id]) => setupIds.includes(id));
     const inSetup = setup.some(([id]) => id === this._mode);
     if (inSetup) this._lastSetup = this._mode;
     return html`
@@ -245,7 +270,7 @@ class SextantPanel extends LitElement {
           <span class="brand-text"><span class="brand-name">Sextant</span><span class="brand-sub">Powered by Bermuda</span></span>
         </a>
         <nav class="modes" role="tablist">
-          ${[...this._modes().filter(([id]) => !SETUP_MODES.includes(id)), ...(setup.length ? [["setup", "Setup", "mdi:cog-outline"]] : [])].map(([id, label, icon]) => {
+          ${[...this._modes().filter(([id]) => !setupIds.includes(id)), ...(setup.length ? [["setup", "Setup", "mdi:cog-outline"]] : [])].map(([id, label, icon]) => {
             const on = id === "setup" ? inSetup : this._mode === id;
             return html`<button role="tab" class=${on ? "active" : ""} aria-selected=${on}
                     @click=${() => this._setMode(id === "setup" ? (inSetup ? this._mode : this._lastSetup || setup[0][0]) : id)} title=${label}>
@@ -297,7 +322,7 @@ class SextantPanel extends LitElement {
    * which copy renders - see .wide-only/.narrow-only). */
   _renderFloorAndStamp(floors) {
     return html`
-      ${floors.length && FLOOR_MODES.has(this._mode) ? html`
+      ${floors.length && this._tabs().floors.has(this._mode) ? html`
         <div class="floor-tabs" role="tablist" aria-label="Floor">
           ${sortFloors(floors, true).map((f) => {
             const on = f.name === this._floor && !(this._mode === "live" && this._property);
@@ -408,6 +433,11 @@ class SextantPanel extends LitElement {
 
   _renderMode() {
     if (!this._data && !this._error) return html`<div class="empty">Loading…</div>`;
+    const tab = this._tabs().addon.get(this._mode);
+    if (tab) {
+      return html`<sextant-addon-tab .tab=${tab} .expert=${this._expert} .hass=${this.hass} .data=${this._data} .floor=${this._floor} .narrow=${this.narrow}
+                                     @layout-changed=${() => this._onLayoutChanged()}></sextant-addon-tab>`;
+    }
     switch (this._mode) {
       case "edit":
         return html`<sextant-edit .expert=${this._expert} .hass=${this.hass} .data=${this._data} .floor=${this._floor} .narrow=${this.narrow} .spots=${this._spots || NO_SPOTS}
@@ -2463,5 +2493,49 @@ class SextantLive extends LitElement {
   `];
 }
 
+// Each add-on tab's tag name, as a promise: kept for the page, as an element is defined only once.
+const addonTags = new WeakMap();
+
+/** The page of an add-on's tab: loads it, and passes on what the panel gives its own pages. */
+class SextantAddonTab extends LitElement {
+  static properties = {
+    tab: { attribute: false },
+    hass: { attribute: false },
+    data: { attribute: false },
+    floor: { attribute: false },
+    expert: { attribute: false },
+    narrow: { attribute: false },
+    _page: { state: true },
+    _error: { state: true },
+  };
+
+  willUpdate(changed) {
+    if (changed.has("tab")) this._open(this.tab);
+    if (this._page) Object.assign(this._page, { hass: this.hass, data: this.data, floor: this.floor, expert: this.expert, narrow: this.narrow });
+  }
+
+  async _open(tab) {
+    this._page = this._error = null;
+    try {
+      if (!addonTags.has(tab)) addonTags.set(tab, (async () => tab.load({ lit, ui }))());
+      const tag = await addonTags.get(tab);
+      if (!customElements.get(tag)) throw new Error(`no element is defined as ${tag}`);
+      if (this.tab === tab) this._page = document.createElement(tag);
+    } catch (err) {
+      addonTags.delete(tab);   // opening the tab again tries again
+      console.error(`sextant add-on tab ${tab.id}`, err);
+      if (this.tab === tab) this._error = `The ${tab.label} page did not load: ${err?.message || err}`;
+    }
+  }
+
+  render() { return this._page || html`<div class="empty">${this._error || "Loading…"}</div>`; }
+
+  static styles = [sharedStyles, css`
+    :host { display: flex; min-height: 0; }
+    :host > * { flex: 1; min-width: 0; }
+  `];
+}
+
+if (!customElements.get("sextant-addon-tab")) customElements.define("sextant-addon-tab", SextantAddonTab);
 if (!customElements.get("sextant-live")) customElements.define("sextant-live", SextantLive);
 if (!customElements.get("sextant-panel")) customElements.define("sextant-panel", SextantPanel);

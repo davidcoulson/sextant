@@ -13,15 +13,28 @@
 //       st      the state object of the entry's location sensor; undefined when there is none
 //       away    true only while that sensor places it away; false while it is unknown, unavailable or missing
 //       spot    the spot it is heard in at home, or null
+//
+// An add-on can also give Sextant's panel a tab, registered by id in the same way. An add-on from before tabs may
+// have made the global without them, so:
+//   const tabs = ((globalThis.sextantAddons ||= { interface: 1, pictures: [], tabs: [] }).tabs ||= []);
+// A tab is { id, label, icon, admin, setup, floors, load }, every one of them required:
+//   id      your own, or the id of one of the panel's tabs to take its place; "setup" is the Setup button's, and refused
+//   label, icon  the tab's text, and its icon ("mdi:...")
+//   admin, setup, floors  true or false: only administrators see it; it is behind Setup; it has the floor picker
+//   load({ lit, ui })  define the tab's element and answer its tag name, or a promise of it. Asked once, when the tab
+//     is first opened (again only after a failure). lit and ui are the panel's own lit.js and sextant-ui.js: use
+//     them rather than import a second copy.
+// The panel sets hass, data (the answer of sextant/layout/get), floor, expert and narrow on the element, before it is
+// shown and at every change. The element fires "layout-changed", bubbling and composed, after it changes the layout.
 
 export function addons() {
-  return (globalThis.sextantAddons ||= { interface: 1, pictures: [] });
+  return (globalThis.sextantAddons ||= { interface: 1, pictures: [], tabs: [] });
 }
 
 // Anyone can write the global, and a resolver is someone else's code: nothing here may throw into the card's render.
 // A copy, so a resolver that registers another while it is asked does not make the walk longer.
-const list = () => {
-  try { const p = addons().pictures; return Array.isArray(p) ? [...p] : []; } catch { return []; }
+const list = (kind) => {
+  try { const p = addons()[kind]; return Array.isArray(p) ? [...p] : []; } catch { return []; }
 };
 
 const warned = new WeakSet();
@@ -36,7 +49,7 @@ function warnOnce(r, what, err) {
 
 /** The first resolver's picture for a where-card entry, or null. A broken add-on is skipped, never the row. */
 export function pictureFrom(entry, ctx) {
-  for (const r of list()) {
+  for (const r of list("pictures")) {
     try {
       const url = r?.picture?.(entry, ctx);
       if (url && typeof url === "string") return url;
@@ -47,10 +60,35 @@ export function pictureFrom(entry, ctx) {
 
 /** The entities the resolvers read for an entry, which a dashboard does not name. */
 export function pictureEntities(entry) {
-  return list().flatMap((r) => {
+  return list("pictures").flatMap((r) => {
     try {
       const ids = r?.entities?.(entry);
       return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];
     } catch (err) { warnOnce(r, "entities", err); return []; }
   });
+}
+
+const text = (v) => typeof v === "string" && v !== "";
+const wellFormed = (t) => {
+  try {
+    return text(t.id) && t.id !== "setup" && text(t.label) && text(t.icon) && typeof t.load === "function"
+      && [t.admin, t.setup, t.floors].every((v) => typeof v === "boolean");
+  } catch { return false; }
+};
+
+/** The well-formed tabs, the later of two with one id. */
+export function tabs() {
+  return [...new Map(list("tabs").filter(wellFormed).map((t) => [t.id, t])).values()];
+}
+
+/** The panel's tables of its tabs ({ modes, setup, floors, admin }) with the add-ons' tabs in them, and those by id. */
+export function panelTabs(core, added = tabs()) {
+  const modes = [...core.modes], addon = new Map(added.map((t) => [t.id, t]));
+  for (const { id, label, icon } of added) {
+    const at = modes.findIndex(([core]) => core === id);
+    at < 0 ? modes.push([id, label, icon]) : (modes[at] = [id, label, icon]);
+  }
+  // An add-on's tab says for itself which of these it is in, also in the place of one of the core's.
+  const which = (ids, key) => [...[...ids].filter((id) => !addon.has(id)), ...added.filter((t) => t[key]).map((t) => t.id)];
+  return { modes, setup: which(core.setup, "setup"), floors: new Set(which(core.floors, "floors")), admin: new Set(which(core.admin, "admin")), addon };
 }
