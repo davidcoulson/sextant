@@ -37,6 +37,34 @@ def _with_sensor(tmp_path, *, entity_id=ENTITY_ID, platform="sextant"):
             raise house.failures.pop()
         registry.states[entity_id] = {"restored": True}
 
+    async def forward(entry, platforms):
+        """As Home Assistant adds a platform's entities: each is looked up in the registry by its platform and unique
+        id. Found, it is that entry, with the id, name and area the user gave it; not found, a new one is made under
+        a free id. Its device is the one its device info makes, else the one it was given."""
+        house.platforms.extend(platforms)
+        added = []
+        await binary_sensor.async_setup_entry(house.hass, entry, added.extend)
+        for sensor in added:
+            device = devices.add({("sextant_calibration", "its own")}) if getattr(sensor, "device_info", None) else sensor.device_entry
+            found = registry.async_get_entity_id("binary_sensor", DOMAIN, sensor._attr_unique_id)
+            if found is None:
+                found = next(name for name in (sensor.entity_id, *(f"{sensor.entity_id}_{n}" for n in range(2, 9)))
+                             if name not in registry.entities)
+                registry.add(found, DOMAIN, sensor._attr_unique_id).config_entry_id = entry.entry_id
+            registry.entities[found].device_id = device.id if device else None
+            registry.states[found] = {}   # loaded: the registry will not move it
+            house.loaded[found] = sensor
+
+    async def unload(entry, platforms):
+        for platform in platforms:
+            house.platforms.remove(platform)
+        while house.loaded:
+            registry.states[house.loaded.popitem()[0]] = {"restored": True}
+        return True
+
+    house.loaded, devices = {}, dr.async_get(house.hass)
+    devices.add({CORE_DEVICE}, "the core's device")
+    house.hass.config_entries.async_forward_entry_setups, house.hass.config_entries.async_unload_platforms = forward, unload
     house.api.release_entities, registry.async_update_entity_platform = release_entities, update_platform
     entry = registry.add(entity_id, platform, UNIQUE_ID, "the core's device")
     entry.config_entry_id = "core" if platform == "sextant" else "cal"
@@ -85,6 +113,43 @@ def test_a_renamed_sensor_is_released_by_its_fixed_id_and_keeps_its_name(tmp_pat
     _set_up(house)
     assert house.released == [[ENTITY_ID]]   # the core keeps it under its fixed id
     assert _owner(house) == _on(DOMAIN, "cal", "binary_sensor.proxies_busy")
+
+
+def _as_the_user_left_it(house):
+    return [(e, e.entity_id, e.unique_id, e.name, e.area_id, e.device_id) for e in house.registry.entities.values()]
+
+
+def test_the_user_s_name_and_area_and_the_core_s_device_stay_through_take_over_reload_and_removal(tmp_path):
+    house = _with_sensor(tmp_path, entity_id="binary_sensor.proxies_busy")
+    hass, mine = house.hass, house.registry.entities["binary_sensor.proxies_busy"]
+    mine.name, mine.area_id = "Proxies busy", "attic"
+    same = [(mine, "binary_sensor.proxies_busy", UNIQUE_ID, "Proxies busy", "attic", "the core's device")]
+    for _ in range(2):   # the take-over, and a reload
+        _set_up(house)
+        assert _as_the_user_left_it(house) == same and (mine.platform, mine.config_entry_id) == (DOMAIN, "cal")
+        assert list(house.loaded) == ["binary_sensor.proxies_busy"] and list(dr.async_get(hass).devices) == ["the core's device"]
+        with pytest.raises(ValueError, match="loaded"):   # the registry's own rule, which the removal below meets
+            house.registry.async_update_entity_platform("binary_sensor.proxies_busy", "sextant", new_config_entry_id="core")
+        assert asyncio.run(addon.async_unload_entry(hass, house.entry)) is True
+        assert house.loaded == {}
+    asyncio.run(addon.async_remove_entry(hass, house.entry))
+    assert _as_the_user_left_it(house) == same and (mine.platform, mine.config_entry_id) == ("sextant", "core")
+
+
+@pytest.mark.parametrize("fault", ["not moved", "its own device"])
+def test_a_second_entity_or_another_device_would_show(tmp_path, monkeypatch, fault):
+    """What the test above rests on: the platform's entity is resolved in the registry, not assumed."""
+    house = _with_sensor(tmp_path)
+    if fault == "not moved":
+        monkeypatch.setattr(addon.handover, "_move", lambda *args: None)
+    else:
+        monkeypatch.setattr(binary_sensor.CalibratingSensor, "device_info", {"identifiers": {"its own"}}, raising=False)
+    _set_up(house)
+    owned = _owner(house)
+    if fault == "not moved":
+        assert [row[0] for row in owned] == [ENTITY_ID, ENTITY_ID + "_2"]
+    else:
+        assert owned != _on(DOMAIN, "cal") and len(dr.async_get(house.hass).devices) == 2
 
 
 def test_on_later_starts_nothing_is_migrated_again(tmp_path):

@@ -260,15 +260,23 @@ def test_auto_holds_when_nothing_was_taken_out(tmp_path, monkeypatch, meanwhile)
 
 def test_auto_judges_on_readings_the_fit_never_saw(tmp_path, monkeypatch):
     hass, cal = sampled(tmp_path, monkeypatch)
-    for pair in cal["samples"]:   # 15 in each window
-        cal["samples"][pair] = calibration.SampleWindow([*cal["samples"][pair], *list(cal["samples"][pair])[:3]])
-    seen = {}
+    for pair, values in cal["samples"].items():   # 15 in each window, no two alike
+        cal["samples"][pair] = calibration.SampleWindow([*values, *[v + 0.001 * (k + 1) for k, v in enumerate(list(values)[:3])]])
+    fitted, seen, solve = {}, {}, calibration.solve
+
+    def fit(snap, floor):   # what the executor is handed
+        fitted.update(snap["samples"])
+        return solve(snap, floor)
+    monkeypatch.setattr(calibration, "solve", fit)
     _says(monkeypatch, {**NONE_IN_PLACE, "new_m": 2.4}, seen)
     run(calibration.auto_solve_and_apply(hass, cal))
-    key = next(iter(seen))
-    window = list(cal["samples"][key])
-    assert len(window) == 15 and seen[key] == window[-5:]
-    # The solve's matrix counts only the older readings, three short of the held ones.
+    assert set(fitted) == set(seen) == set(cal["samples"]) and len(seen) == 20
+    for pair, values in cal["samples"].items():
+        window = list(values)
+        assert len(set(window)) == 15
+        # The oldest seven to the fit, the newest five to the judge, and the three between them to neither.
+        assert fitted[pair] == window[:7] and seen[pair] == window[-5:]
+        assert not set(fitted[pair]) & set(seen[pair])
     assert {row["samples"] for row in cal["results"]["F"]["matrix"]} == {7}
 
 
