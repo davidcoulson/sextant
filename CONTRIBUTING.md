@@ -83,8 +83,11 @@ The same workflow then publishes each add-on in `addons/` that changed since
 the previous release, or that has no release yet, to its own install
 repository (`sextant_pets_toybox` to `davidcoulson/sextant-pets-toybox`), with
 the same version. An add-on whose `MIN_SEXTANT` is newer than the release is
-refused. If a publish fails, Sextant's own release stands: run the failed job
-again, or run "Publish an add-on" by hand from the release's tag. To see what
+refused, and so is a version no newer than the install repository's newest. If a
+publish fails, Sextant's own release stands: run the failed job again, or run
+"Publish an add-on" by hand from the release's tag. A pre-release publishes no
+add-on. The next release does not make up for either when the add-on has not
+changed since the tag before it, so then publish it by hand. To see what
 would be published, run `tools/build_addon.sh sextant_pets_toybox <version>
 <new folder>`.
 

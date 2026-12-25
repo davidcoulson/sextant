@@ -85,7 +85,8 @@ jobs:
   publish-pets-toybox:
     name: Publish Sextant Pets Toybox
     needs: changed-addons
-    if: ${{ contains(fromJSON(needs.changed-addons.outputs.addons), 'sextant_pets_toybox') }}
+    # A pre-release gets Sextant's zip only.
+    if: ${{ !github.event.release.prerelease && contains(fromJSON(needs.changed-addons.outputs.addons), 'sextant_pets_toybox') }}
     permissions:
       contents: read
     uses: ./.github/workflows/publish-addon.yaml
