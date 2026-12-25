@@ -38,10 +38,19 @@ Open **Calibration** in Sextant.
   new set only when the self-test (how far each proxy lands from where it is
   placed) gets at least 2 % better. It takes its own earlier corrections out if
   having none is better, and otherwise leaves the floor alone. What it decided
-  shows beside each floor's result.
+  shows beside each floor's result. The self-test is taken on the newest third
+  of the readings, which the corrections were not worked out from; a pair of
+  proxies with too few readings to split is judged on the same ones. When the
+  self-test can place fewer than three of the floor's proxies it gives no
+  verdict, and auto calibration goes by the fit alone: it uses the new set
+  unless the fit's own error got worse. Pins are scored too and shown with the
+  result, but nothing is decided on them.
 - **Start run** samples the floor picked in the header for the time you set,
   then works its corrections out. Nothing changes until you choose **Apply
-  corrections**. A result that would not help is marked *do not apply*.
+  corrections**. A result that would not help is marked *do not apply*. A
+  result can be applied once, and only while the layout is as it was when it
+  was worked out: after an apply, a change to the layout or a restart, solve
+  again.
 - **Reset** removes the floor's corrections.
 
 After a Home Assistant restart, auto calibration goes on by itself a few seconds
@@ -102,12 +111,17 @@ the requirements.
 
 **Disabling it stops all calibration**, and the sensor is unavailable, until you
 enable it again or remove it. Sextant does not calibrate in its place while it is
-only disabled.
+only disabled. Corrections already stored stay in use either way: only
+measuring new ones stops.
 
 To remove it:
 
 1. Under Settings > Devices & services, delete the **Sextant Calibration**
-   entry. That gives the sensor back to Sextant, with its history.
+   entry. That gives the sensor back to Sextant, with its history. Sextant
+   then calibrates by itself again, as before the add-on, with the readings
+   collected so far, and goes on in auto if auto was on. A later Sextant
+   release will take its own calibration out; from then on, removing this
+   add-on ends calibration.
 2. Only then remove the download in the Marketplace, and restart Home Assistant.
 
 If the files are gone already, download it again and restart Home Assistant
