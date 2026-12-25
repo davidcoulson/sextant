@@ -10,6 +10,7 @@ import pytest
 import sextant  # noqa: F401
 from sextant import sensor as sn
 from sextant import storage as st
+from sextant import world
 from sextant.const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, GLOBAL_ENTITY_IDS, HOLIDAY_ENTITY_ID, UNTRACKED_ENTITY_ID
 
 from conftest import make_hass
@@ -314,6 +315,23 @@ def test_setup_brings_back_a_battery_sensor_made_before_and_drops_an_untracked_o
     assert "sensor.cat_sextant_battery" in {e.entity_id for e in added}
     assert reg.async_get("sensor.gone_sextant_battery") is None
     assert "sensor.dog_sextant_battery" not in hass.data["sextant_sensors"]
+
+
+@pytest.mark.parametrize("live, replayed", [(True, False), (False, True)])
+def test_a_robot_has_sensors_while_home_assistant_has_the_vacuum_and_a_replay_does_as_recorded(tmp_path, monkeypatch, live, replayed):
+    def setup():
+        hass = _hass(tmp_path, tracked={"cat"})
+        _patch_bermuda(monkeypatch, hass)
+        run(st.save_layout(hass, {"robots": {"vacuum.robo": {"floor": "G", "fit": {"transform": {"scale": 1}}}}}))
+        if live:
+            er.async_get(hass).add("vacuum.robo", platform="roborock")
+        run(sn.async_setup_entry(hass, None, _added()[1]))
+        return "sensor.vacuum_robo_sextant_room" in hass.data["sextant_sensors"]
+    assert setup() is live
+    monkeypatch.setattr(world, "mode", "replay")
+    monkeypatch.setattr(world, "_source", types.SimpleNamespace(
+        answer=lambda i, name, args, default: replayed if (name, args) == ("registry.has", ("vacuum.robo",)) else default))
+    assert setup() is replayed
 
 
 def test_a_list_layout_and_a_deleted_vacuum_do_not_break_robot_sensors(tmp_path, monkeypatch):

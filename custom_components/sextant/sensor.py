@@ -784,7 +784,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     migrate_renamed_sensor_kinds(hass)
 
     from . import robot_vacuums  # noqa: PLC0415 - sensor.py imports this package
-    entities = sorted(set(get_filtered_entities(hass)) | {t for t, vac in robot_vacuums(get_layout(hass)) if er.async_get(hass).async_get(vac)})
+    entities = sorted(set(get_filtered_entities(hass)) | {t for t, vac in robot_vacuums(get_layout(hass)) if world.in_registry(er.async_get(hass), vac)})
     _LOGGER.info(f"Creating sensors for entities: {entities}")
     normalize_sextant_registry_entity_ids(hass, entities)
 

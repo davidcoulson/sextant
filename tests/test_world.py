@@ -28,7 +28,7 @@ EXPECTED_READERS = {
     "bermuda.async_get_scanner_directory", "bermuda.async_get_readings_by_address", "bermuda.dump",
     "adverts.worn_now", "adverts.in_use_now", "tags.levels_now", "tags.beacons_now",
     "registry.radars", "registry.robot_map", "registry.wifi", "registry.access_points", "registry.entities", "registry.phones",
-    "registry.device_name",
+    "registry.device_name", "registry.has",
     "entries.unifi", "entries.mobile_app", "entries.roborock", "entries.options", "entries.addon", "config.has_recorder",
     "service.roborock.get_vacuum_current_position", "service.ecovacs.raw_get_positions",
     "history.last_charge",
@@ -997,3 +997,22 @@ def test_the_names_read_before_the_registry_fails_count_and_no_later_ones(monkey
     if recording:
         world.record(Sink())
     assert ws._thing_names(None, ["a", "b", "c"]) == {"a": "A"}
+
+
+def test_whether_an_id_is_taken_is_read_through_the_door(monkeypatch):
+    def follows(entities):
+        room = types.SimpleNamespace(entity_id="binary_sensor.hall", _attr_unique_id="u_hall", _attr_name="Hall")
+        _registries(monkeypatch, {e: _entry(e, "sextant") for e in entities})
+        binary_sensor._follow_ids(sextant.er.async_get(None), room, {"entity_id": "binary_sensor.hall_ground", "unique_id": "u_hall", "name": "Hall (Ground)"})
+        return room.entity_id
+    taken, free = ["binary_sensor.hall_ground"], []
+    assert (follows(taken), follows(free)) == ("binary_sensor.hall", "binary_sensor.hall_ground")
+    sink = Sink()
+    world.record(sink)
+    assert (follows(taken), follows(free)) == ("binary_sensor.hall", "binary_sensor.hall_ground")
+    asked = ("registry.has", ("binary_sensor.hall_ground",))
+    assert [call[2:] for call in sink.calls] == [(*asked, True), (*asked, False)]
+    world.replay(Source({"registry.has": True}))
+    assert follows(free) == "binary_sensor.hall"
+    world.replay(Source({}))
+    assert follows(taken) == "binary_sensor.hall_ground"
