@@ -345,6 +345,30 @@ def test_a_list_layout_and_a_deleted_vacuum_do_not_break_robot_sensors(tmp_path,
     sn.ensure_sensors_for_entity(hass, "dog", {}, [])        # must not raise
 
 
+def test_the_battery_sensors_made_before_come_back_in_the_registrys_order_and_in_a_replay_as_recorded(tmp_path, monkeypatch):
+    def setup(*things):
+        hass = _hass(tmp_path, tracked={"ann", "cat", "dog"})
+        _patch_bermuda(monkeypatch, hass)
+        for thing in things:
+            er.async_get(hass).add(f"sensor.{thing}_sextant_battery", unique_id=f"sextant_battery_{thing}")
+        added, add = _added()
+        run(sn.async_setup_entry(hass, None, add))
+        return [e.entity_id for e in added if e.entity_id.endswith("_sextant_battery")]
+    made = ["sensor.dog_sextant_battery", "sensor.ann_sextant_battery"]
+    assert setup("dog", "ann") == made
+    asked = []
+    world.record(types.SimpleNamespace(tick=lambda *a: None, read=lambda i, name, args, answer: asked.append((name, args, answer))))
+    try:
+        assert setup("dog", "ann") == made
+        assert [a for a in asked if a[0] == "registry.battery"] == [
+            ("registry.battery", (thing,), entity_id) for thing, entity_id in (("ann", made[1]), ("cat", None), ("dog", made[0]))]
+        world.replay(types.SimpleNamespace(
+            answer=lambda i, name, args, default: "sensor.cat_sextant_battery" if (name, args) == ("registry.battery", ("cat",)) else default))
+        assert setup() == ["sensor.cat_sextant_battery"]
+    finally:
+        world.off()
+
+
 TOYBOX_IDS = {CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID}
 
 

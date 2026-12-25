@@ -28,7 +28,7 @@ EXPECTED_READERS = {
     "bermuda.async_get_scanner_directory", "bermuda.async_get_readings_by_address", "bermuda.dump",
     "adverts.worn_now", "adverts.in_use_now", "tags.levels_now", "tags.beacons_now",
     "registry.radars", "registry.robot_map", "registry.wifi", "registry.access_points", "registry.entities", "registry.phones",
-    "registry.device_name", "registry.has",
+    "registry.device_name", "registry.has", "registry.battery",
     "entries.unifi", "entries.mobile_app", "entries.roborock", "entries.options", "entries.addon", "config.has_recorder",
     "service.roborock.get_vacuum_current_position", "service.ecovacs.raw_get_positions",
     "history.last_charge",
