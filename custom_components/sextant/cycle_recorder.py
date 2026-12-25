@@ -114,7 +114,7 @@ class Recorder:
         self._scrubber.add(cycle_log._layout_ids(layout))
         started = time.time()
         header = {
-            "format": 1, "contract": world.CONTRACT, "sextant": version, "python": platform.python_version(),
+            "contract": world.CONTRACT, "sextant": version, "python": platform.python_version(),
             "numpy": np.__version__, "shapely": shapely.__version__, "homeassistant": getattr(ha_const, "__version__", None),
             "tz": hass.config.time_zone, "lat": hass.config.latitude, "lon": hass.config.longitude,
             "started": started, "until": self.until, "max_mb": self._max_mb,
@@ -156,6 +156,10 @@ class Recorder:
     def skip(self, i, name, args) -> bool:
         return bool(self.recording.closed) or self.recording.skip(i, name, args)
 
+    @property
+    def learned(self) -> int:
+        return self._scrubber.learned
+
     def failed(self) -> None:
         """world.py has met an error and turned the recording off."""
         self.recording.close("error")
@@ -173,8 +177,8 @@ class Recorder:
         self._layout(i)
 
     @_guarded
-    def read(self, i, name, args, value) -> None:
-        self.recording.read(i, name, args, value)
+    def read(self, i, name, args, value, late=None) -> None:
+        self.recording.read(i, name, args, value, late)
         if name == TEACHES and value is not None:   # None: Bermuda is not ready, or too old to say
             self._learn_layout()
             self._flush()
@@ -219,6 +223,14 @@ class Recorder:
         api = bermuda_source._bermuda_api()
         if api is not None and "tracked_devices" in bermuda_source._features(api):
             self._scrubber.add(cycle_log._tracked_ids(api.async_get_tracked_devices(self.hass)))
+
+    def _learn_last(self) -> None:
+        """Before the last flush. Without the ids its lines are not written: it then only ends the file."""
+        try:
+            self._learn()
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("The last lines of the cycle recording were not written")
+            self.recording.close("error")
 
     # --- the listeners --- #
 
@@ -270,10 +282,10 @@ class Recorder:
         try:
             self._detach()
             self.recording.close()
-            self._learn()
+            self._learn_last()
             writing = asyncio.ensure_future(self.hass.async_add_executor_job(self.recording.flush))
             if not (await asyncio.wait({writing}, timeout=LAST_SECS))[0]:   # it goes on in its thread
-                _LOGGER.warning("The disk is slow: the last lines of the cycle recording may be missing")
+                _LOGGER.warning("The disk is slow: the last file of the cycle recording may still be being finished")
             else:
                 writing.result()
         except Exception:  # noqa: BLE001 - an unload and a stop go on
@@ -297,10 +309,12 @@ class Recorder:
     async def _finish(self, reason: str) -> None:
         hass = self.hass
         try:
-            await _window(hass).async_save({})
-            if reason == "time":   # the lines from before the end; after the other reasons nothing more is written
-                self._learn()
-                await hass.async_add_executor_job(self.recording.flush)
+            try:
+                await _window(hass).async_save({})
+            finally:
+                if reason == "time":   # the lines from before the end; after the other reasons no more are written
+                    self._learn_last()
+                await hass.async_add_executor_job(self.recording.flush)   # waits for one under way, and ends the file
             size = await hass.async_add_executor_job(cycle_log.folder_mb, self.folder)
             _LOGGER.info("The cycle recording has ended, %s: %s (%.1f MB)", _WHY[reason], self.folder, size)
             _notify(hass, f"The recording has ended: {_WHY[reason]}. It is in {self.folder} ({size:.1f} MB). "
@@ -369,7 +383,7 @@ async def _start(hass, data: dict, reload) -> None:
         raise HomeAssistantError("sextant.record_cycles: Sextant cannot reload now; try again in a minute, or restart Home Assistant",
                                  translation_domain=DOMAIN, translation_key="recording_needs_reload")
     await hass.async_add_executor_job(_refuse_full, hass.config.path(FOLDER))
-    await _window(hass).async_save({"until": time.time() + data.get("hours", 24) * 3600, "max_mb": data.get("max_mb", 2048)})
+    await _window(hass).async_save({"until": time.time() + data.get("hours", 24) * 3600, "max_mb": data.get("max_mb", 4096)})
     hass.data[STARTING] = True
     hass.async_create_task(_reload(hass, reload))
 

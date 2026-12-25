@@ -23,6 +23,7 @@ SENSOR_KINDS = [
     ("sextant_room", "Sextant Room"),
     ("sextant_floor", "Sextant Floor"),
     ("sextant_nearest_room", "Sextant Nearest Room"),
+    ("sextant_nearest_proxy", "Sextant Nearest Proxy"),
     ("sextant_spot", "Sextant Spot"),
     # The one an automation should usually read: the spot when the thing is in
     # one, the room when it is not. Without it every automation that wants "so

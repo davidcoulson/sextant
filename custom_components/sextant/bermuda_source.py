@@ -450,7 +450,33 @@ def _index_snapshot(snapshot):
     return devices
 
 
-@world.reads("bermuda.async_get_readings")
+# Between the two parts of a readings key in a recording. The first part is a slug Bermuda made (a-z, 0-9 and _), so the
+# first one is where they meet; and JSON escapes it, so the scrubber takes no id to reach from one part into the other.
+_KEY_BREAK = "\n"
+
+
+def _plain_readings(readings):
+    """For a recording: megabytes, so only the keys are touched here and the rest is written off the loop. That needs
+    readings nobody changes once they are returned; the cache hands them out again, so nobody may."""
+    if readings is None:
+        return None
+    return world.Ready({f"{prefix}{_KEY_BREAK}{scanner}": reading for (prefix, scanner), reading in readings.items()}, readings)
+
+
+def _live_readings(_args, recorded):
+    """What _plain_readings was given. A format 1 recording kept the keys and the tuples as they were."""
+    if recorded is None:
+        return None
+    out = {}
+    for key, reading in recorded.items():
+        for column in ("hist_rssi", "hist_stamp"):   # tuples in Bermuda's answer; its older "history" is lists
+            if column in reading:
+                reading[column] = tuple(reading[column])
+        out[tuple(key.split(_KEY_BREAK, 1)) if isinstance(key, str) else key] = reading
+    return out
+
+
+@world.reads("bermuda.async_get_readings", plain=_plain_readings, back=_live_readings)
 def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dict] | None:
     """
     Current distances keyed by ``(device_prefix, scanner_slug)``.
@@ -766,7 +792,7 @@ def async_get_scanner_directory(hass) -> dict[str, dict] | None:
     return out
 
 
-@world.reads("bermuda.async_get_readings_by_address")
+@world.reads("bermuda.async_get_readings_by_address", plain=_plain_readings, back=_live_readings)
 def async_get_readings_by_address(hass, include_history=False) -> dict[tuple[str, str], dict] | None:
     """
     Current distances keyed by ``(device_prefix, scanner_address)``.
