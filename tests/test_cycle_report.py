@@ -108,11 +108,32 @@ def test_a_change_one_side_never_makes_is_counted(pair):
 
 
 def test_misses_come_first_by_reader_and_tick(pair):
+    # The output of a run from before the runner wrote the number of asks.
     out = _json(*pair)
-    assert out["misses"] == {"state": {"lines": 2, "questions": 1, "ticks": {"radar": 2}}, "zones": {"lines": 1, "questions": 1, "ticks": {"cycle": 1}}}
+    assert out["misses"] == {"state": {"lines": 2, "asks": None, "questions": 1, "ticks": {"radar": 2}},
+                             "zones": {"lines": 1, "asks": None, "questions": 1, "ticks": {"cycle": 1}}}
     text = _report(*pair).stdout
     assert text.startswith("MISSES: at least 3")
-    assert "state: 2 " in text and "radar 2" in text
+    assert "state: at least 2 asks" in text and "radar 2" in text and "BORROWED: none" in text
+
+
+def test_the_asks_are_counted_and_the_borrowed_stand_beside_the_misses(tmp_path):
+    def asked(kind, i, name, who, n):
+        return {"k": kind, "i": i, "n": name, "a": [who], "asks": n}
+    pair = _pair(tmp_path, {}, [asked("miss", 1, "zones", "a", 1), asked("miss", 2, "state", "person.robin", 40), asked("miss", 2, "state", "person.tom", 2),
+                                asked("borrowed", 2, "state", "person.robin", 5), asked("miss", 3, "state", "person.robin", 1),
+                                asked("borrowed", 4, "state", "person.robin", 6), END])
+    out = _json(*pair)
+    assert out["misses"] == {"state": {"lines": 3, "asks": 43, "questions": 2, "ticks": {"radar": 1, "cycle": 1}},
+                             "zones": {"lines": 1, "asks": 1, "questions": 1, "ticks": {"cycle": 1}}}
+    assert out["borrowed"] == {"state": {"lines": 2, "asks": 11, "questions": 1, "ticks": {"radar": 2}}}
+    text = _report(*pair).stdout
+    assert text.startswith("MISSES: 44 asks") and "at least" not in text and "robin" not in text
+    assert "\nBORROWED: 11 asks" in text
+    assert "  state: 43 asks, 2 different questions, in ticks: radar 1, cycle 1\n" in text
+    assert "  state: 11 asks, 1 different questions, in ticks: radar 2\n" in text
+    named = _report(*pair, "--ids").stdout
+    assert "person.robin" in named[named.index("BORROWED"):named.index("Errors of the engine")]
 
 
 def test_versions_reads_and_untapped(pair):
@@ -186,6 +207,7 @@ def test_a_miss_of_the_runner_is_named(recorded, tmp_path):  # noqa: F811
     run_recording(recording, tmp_path / "out.jsonl")
     misses = _json(recording, tmp_path / "out.jsonl")["misses"]
     assert set(misses) == {"state"} and misses["state"]["questions"] == 1 and misses["state"]["ticks"]["cycle"] > 0
+    assert misses["state"]["asks"] >= misses["state"]["lines"]
 
 
 def test_a_run_killed_in_the_middle_of_a_line_is_reported_as_incomplete(pair):

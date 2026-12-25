@@ -6,15 +6,16 @@ The house's side is the recording's `pub` lines: every state Sextant's entities 
 sides are held against each other at the end of every cycle, by state (attributes are not compared), for the entities
 both sides have. A run that stopped early is compared as far as it went.
 
-The run writes one `miss` line for each question the recording could not answer in a tick, however often it was asked
-there, so the misses here are the least there were: the runner's own screen has the number of asks.
+The run writes one `miss` line for each question the recording could not answer in a tick, and one `borrowed` line for each
+it answered with what another tick read later, with how often it was asked there. The output of an older runner does not
+say how often: then the lines are counted, and the number is "at least".
 A run that was killed is reported as far as its output goes, marked INCOMPLETE.
 
 --kept is the folder `cycle_run.py --keep` left the engine's own files in: its election log, if the recorded house has
 one switched on, says which rules placed the things.
 
 Both files hold where real people were. This prints counts, shares, times and the names of readers and ticks. Entity
-ids and the questions that missed, which name people, are printed only with --ids; a state, never.
+ids and the questions that missed or were borrowed, which name people, are printed only with --ids; a state, never.
 
 Exit 0: reported, whatever it says. 2: refused. 1: it failed, for one on a damaged run output. Run it as the tests are run: Python 3.14, with requirements_test.txt.
 """
@@ -41,6 +42,8 @@ KINDS = ("room", "floor", "spot")
 _THING = re.compile(rf"sensor\.(.+)_sextant_({'|'.join(KINDS)})")
 # Seconds within which a change to the same state on the other side is the same change.
 PAIRED = 120.0
+# The kinds of line for a question the recording did not answer for that tick, and what the report calls them.
+UNANSWERED = {"miss": "misses", "borrowed": "borrowed"}
 # What Home Assistant shows for an entity that has nothing to say.
 BLANK = (None, "unknown", "unavailable")
 
@@ -150,7 +153,9 @@ def _compare(reader, run: str, last: int, complete) -> dict:
     lags = {kind: Lag() for kind in (*KINDS, "all")}
     cycles, compared, ticks, stopped = 0, 0, 0, False
     now = (None, None, 0.0)   # the number, name and time of the tick last begun
-    reads, score, misses, asked = Counter(), defaultdict(lambda: [0, 0, 0, 0]), defaultdict(Counter), defaultdict(set)
+    reads, score = Counter(), defaultdict(lambda: [0, 0, 0, 0])
+    # Kind of line -> reader -> [how often each of its lines says it was asked], the questions, the names of the ticks by number.
+    unanswered = {kind: defaultdict(lambda: ([], set(), {})) for kind in UNANSWERED}
     # Coordinates -> the state Home Assistant gave one of the house's trackers for them; themselves when it gave two (the
     # engine can say "not_home" against the zones).
     placed, unplaced = {}, Counter()
@@ -180,9 +185,11 @@ def _compare(reader, run: str, last: int, complete) -> dict:
                 ours.says(held["e"], state)
             elif held["k"] == "entity" and held["op"] == "remove":
                 ours.says(held["e"], None)
-            elif held["k"] == "miss":
-                misses[held["n"]][now[1]] += 1
-                asked[held["n"]].add(json.dumps(held["a"]))
+            elif held["k"] in unanswered:
+                asks, questions, in_ticks = unanswered[held["k"]][held["n"]]
+                asks.append(held.get("asks"))
+                questions.add(json.dumps(held["a"]))
+                in_ticks[held["i"]] = now[1]
             held = next(lines, None)
 
     def compare() -> None:
@@ -238,9 +245,12 @@ def _compare(reader, run: str, last: int, complete) -> dict:
     both = {entity: counts for entity, counts in score.items() if entity in ours.states}
     return {"cycles": compared, "ticks": ticks, "recorded_ticks": recorded,
             "reads": dict(reads.most_common()),
-            "misses": {name: {"lines": count.total(), "questions": len(asked[name]), "ticks": dict(count.most_common())}
-                       for name, count in sorted(misses.items(), key=lambda item: -item[1].total())},
-            "asked": {name: sorted(questions) for name, questions in asked.items()}, "unplaced": unplaced, "score": both, "only_house": sorted(house.states.keys() - ours.states.keys()),
+            **{UNANSWERED[kind]: {name: {"lines": len(asks), "asks": None if None in asks else sum(asks), "questions": len(questions),
+                                         "ticks": dict(Counter(in_ticks.values()).most_common())}
+                                  for name, (asks, questions, in_ticks) in sorted(readers.items(), key=lambda item: -sum(n or 1 for n in item[1][0]))}
+               for kind, readers in unanswered.items()},
+            "asked": {UNANSWERED[kind]: {name: sorted(questions) for name, (_asks, questions, _ticks) in readers.items()}
+                      for kind, readers in unanswered.items()}, "unplaced": unplaced, "score": both, "only_house": sorted(house.states.keys() - ours.states.keys()),
             "only_run": sorted(ours.states.keys() - house.states.keys()),
             "lag": {kind: lag.result() for kind, lag in lags.items()}}
 
@@ -344,6 +354,12 @@ def _counts(counts: dict, none: str = "none") -> str:
     return ", ".join(f"{name} {count:,}" for name, count in counts.items()) or none
 
 
+def _asks(readers) -> str:
+    """How many asks, or the least there were when the run did not write it."""
+    counted = all(of["asks"] is not None for of in readers)
+    return f"{'' if counted else 'at least '}{sum(of['lines'] if of['asks'] is None else of['asks'] for of in readers):,} asks"
+
+
 def _text(out: dict, ids: bool):
     """The report, line by line. The misses come first: with many of them the rest means little."""
     none = "none" if out["complete"] else "none, as far as the output goes"
@@ -353,16 +369,13 @@ def _text(out: dict, ids: bool):
         yield "The run's output does not say whether the run finished."
     if not out["cycles"]:
         yield "NOTHING COMPARED: the output does not reach the end of a cycle."
-    if out["misses"]:
-        total = sum(miss["lines"] for miss in out["misses"].values())
-        yield f"MISSES: at least {total:,}. The run asked what the recording cannot answer, and went on with a default."
-        yield "  One per question and tick; the runner's screen has the number of asks, which can be many times more."
-        for name, miss in out["misses"].items():
-            yield f"  {name}: {miss['lines']:,} ({miss['questions']:,} different questions), in ticks: {_counts(miss['ticks'])}"
-            for question in out["ids"]["asked"][name] if ids else ():
+    for kind, what in (("misses", "The run asked what the recording cannot answer, and went on with a default."),
+                       ("borrowed", "The run asked what the recording has only from another tick still at work, read later, and got that.")):
+        yield f"{kind.upper()}: " + (f"{_asks(out[kind].values())}. {what}" if out[kind] else none)
+        for name, of in out[kind].items():
+            yield f"  {name}: {_asks([of])}, {of['questions']:,} different questions, in ticks: {_counts(of['ticks'])}"
+            for question in out["ids"]["asked"][kind][name] if ids else ():
                 yield f"    {question}"
-    else:
-        yield f"MISSES: {none}"
     yield f"Errors of the engine in the run: {_counts(out['errors'], none)}"
     yield ""
     yield f"Compared at the end of {out['cycles']:,} cycles, over {out['ticks']:,} of {out['recorded_ticks']:,} ticks and pushes"
