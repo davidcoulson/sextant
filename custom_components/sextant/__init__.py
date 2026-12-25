@@ -5114,9 +5114,41 @@ def update_sextant_sensor_state(hass, entity_id, state, attributes=None, now=Non
     sensor._written = (state, steady, now)
     sensor.async_write_ha_state()
 
+# Another proxy takes "nearest" only when this much closer, so two level ones don't swap every cycle.
+NEAREST_PROXY_SHARE = 0.8
+_nearest_proxy = {}   # thing -> (address, proxy name) last published
+
+
+def _publish_nearest_proxy(hass, eids):
+    """The thing's nearest placed proxy, by the name Bermuda's Nearest Scanner gives it."""
+    thing = eids["entity"]
+    heard = {r.get("address") or r["entity_id"]: r for f in eids["data"]["floor"]
+             for r in f["receivers"] if "distance" in r}
+    name = "unknown"
+    if heard:
+        best = min(heard, key=lambda k: heard[k]["distance"])
+        last, last_name = _nearest_proxy.get(thing, (None, None))
+        if last in heard and heard[best]["distance"] > heard[last]["distance"] * NEAREST_PROXY_SHARE:
+            best = last
+        if best == last:
+            name = last_name
+        else:
+            # Asked only on a change: the directory lists every proxy, too much for every thing every cycle.
+            directory = bermuda_source.async_get_scanner_directory(hass) or {}
+            name = (directory.get(str(best).lower()) or {}).get("name")
+            if name:
+                _nearest_proxy[thing] = (best, name)
+            else:
+                name = heard[best]["entity_id"]   # not remembered: ask again next cycle
+    else:
+        _nearest_proxy.pop(thing, None)
+    update_sextant_sensor_state(hass, f"sensor.{thing}_sextant_nearest_proxy", name)
+
+
 async def process_single_entity(hass, new_global_data, eids):
     """Process a single entity: first receivers, then trilateration"""
     await update_receiver_radii(hass, eids)  # Wait for the receivers to update
+    _publish_nearest_proxy(hass, eids)
     await update_trilateration_and_zone(hass, new_global_data, eids["entity"])  # When it is complete → perform trilateration
 
 def _thing_layout(layout):
@@ -11987,7 +12019,8 @@ async def async_unload_entry(hass: HomeAssistant, entry):
         entity_id
         for entity_id in world.entity_ids(hass, "sensor", "_sextant_")
         if entity_id.endswith(
-            ("_sextant_room", "_sextant_floor", "_sextant_nearest_room", "_sextant_spot", "_sextant_location")
+            ("_sextant_room", "_sextant_floor", "_sextant_nearest_room", "_sextant_nearest_proxy", "_sextant_spot",
+             "_sextant_location")
         )
     ]
     for entity_id in sextant_state_ids:
