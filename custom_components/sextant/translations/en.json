@@ -27,6 +27,18 @@
     }
   },
   "issues": {
+    "needs_missing": {
+      "title": "{name} is not set up",
+      "description": "Sextant needs {name}. Install it from [the Marketplace]({url}), then add it under Settings > Devices & services."
+    },
+    "needs_too_old": {
+      "title": "{name} is older than Sextant needs",
+      "description": "{name} {installed} is installed. Update to {minimum} or later from [the Marketplace]({url})."
+    },
+    "needs_not_loaded": {
+      "title": "{name} needs a restart",
+      "description": "{name} {installed} is downloaded but not running yet. Restart Home Assistant to load it."
+    },
     "dead_receiver": {
       "title": "Proxy {name} is offline",
       "description": "{name} ({where}) has been offline for {age}: it is not relaying Bluetooth to Home Assistant, so things near it are placed by the other proxies or not at all.\n\nCheck its power and Wi-Fi. This repair clears itself when it is heard again; ignore the proxy or take it off the plan in Sextant if it is gone for good."
@@ -249,7 +261,13 @@
     },
     "reload_code": {
       "name": "Reload the code",
-      "description": "For development. Unloads Sextant, imports its Python files from disk again and sets it up, so a code change takes effect in seconds without restarting Home Assistant. Reload open Sextant pages afterwards. The /api/sextant HTTP endpoints, the config flow and manifest changes (version, requirements) still need a restart."
+      "description": "For development. Unloads Sextant, imports its Python files from disk again and sets it up, so a code change takes effect in seconds without restarting Home Assistant. Reload open Sextant pages afterwards. The /api/sextant HTTP endpoints, the config flow and manifest changes (version, requirements) still need a restart.",
+      "fields": {
+        "integration": {
+          "name": "Integration",
+          "description": "Which one to reload. Leave it out for Sextant itself; an add-on reloads without touching Sextant."
+        }
+      }
     },
     "record_cycles": {
       "name": "Record cycles",
@@ -281,6 +299,21 @@
     }
   },
   "exceptions": {
+    "unknown_integration": {
+      "message": "{integration} is not a Sextant integration"
+    },
+    "addon_not_installed": {
+      "message": "{integration} is not installed"
+    },
+    "addon_no_entry": {
+      "message": "{integration} has no enabled config entry, so there is nothing to reload"
+    },
+    "addon_busy": {
+      "message": "{integration} is being set up or unloaded; try again in a moment"
+    },
+    "addon_needs_restart": {
+      "message": "{integration} was not reloaded: {entries} failed to migrate or to unload earlier. Restart Home Assistant"
+    },
     "unknown_tuning_key": {
       "message": "unknown tuning key {key}; known: {known}"
     },

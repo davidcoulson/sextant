@@ -28,7 +28,7 @@ EXPECTED_READERS = {
     "bermuda.async_get_scanner_directory", "bermuda.async_get_readings_by_address", "bermuda.dump",
     "adverts.worn_now", "adverts.in_use_now", "tags.levels_now", "tags.beacons_now",
     "registry.radars", "registry.robot_map", "registry.wifi", "registry.access_points", "registry.entities", "registry.phones",
-    "entries.unifi", "entries.mobile_app", "entries.roborock", "entries.options", "config.has_recorder",
+    "entries.unifi", "entries.mobile_app", "entries.roborock", "entries.options", "entries.addon", "config.has_recorder",
     "service.roborock.get_vacuum_current_position", "service.ecovacs.raw_get_positions",
     "history.last_charge",
     "store.layout", "store.truth", "store.fp_gains", "store.fp_refs", "store.wifi_heat", "store.habits", "store.runtime",
@@ -455,7 +455,7 @@ def test_the_loop_waits_only_after_a_pass_that_did_not(monkeypatch, already_wait
     assert len(waited) == waits
 
 
-ENGINE = ["__init__.py", "sensor.py", "binary_sensor.py", "device_tracker.py", "switch.py",
+ENGINE = ["__init__.py", "api.py", "sensor.py", "binary_sensor.py", "device_tracker.py", "switch.py",
           "persons.py", "radars.py", "robots.py", "rooms.py", "wifi.py"]
 
 

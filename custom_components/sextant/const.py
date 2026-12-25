@@ -10,6 +10,17 @@ OPTION_UPDATE_INTERVAL = "update_interval"
 # fast enough for presence automations while cutting recompute volume ~15x.
 DEFAULT_UPDATE_INTERVAL = 15
 
+# The features of the Bermuda fork's API that Sextant reads: a loaded fork without one of them is too old.
+BERMUDA_FEATURES = frozenset({
+    "device_management", "rssi_history", "rssi_history_columns", "rssi_offsets", "scanner_ranging", "scanners",
+    "tile_identity", "tracked_devices", "tracked_only",
+})
+# The first release with all of them, which the notice says to update to: the oldest tag of the fork whose api.py
+# lists every one in SNAPSHOT_FEATURES. Work it out again when the list above changes, or a fork that is new
+# enough by this but lacks the added feature is told to restart, which would not help.
+MIN_BERMUDA_FORK = "2026.12.16.1"
+BERMUDA_URL = "https://github.com/davidcoulson/bermuda"
+
 # Global diagnostic sensor: receiver self-localization accuracy (CEP95, m).
 # Shared by sensor.py (the entity) and __init__.py (the periodic publisher).
 ACCURACY_ENTITY_ID = "sensor.sextant_position_accuracy"
@@ -25,6 +36,10 @@ HABIT_PAUSES_ENTITY_ID = "sensor.sextant_habit_pauses"
 CAT_ACTIVITY_ENTITY_ID = "sensor.sextant_cat_activity"
 # Global sensor: new_year, christmas or none by the house's day, for the cards' holiday pictures.
 HOLIDAY_ENTITY_ID = "sensor.sextant_holiday"
+# The add-on that takes over those two, by its integration domain (api.addon_owns).
+ADDON_TOYBOX = "sextant_pets_toybox"
+# Sextant itself first, then its add-ons: all that sextant.reload_code will reload.
+FAMILY = ("sextant", ADDON_TOYBOX)
 GLOBAL_ENTITY_IDS = frozenset({ACCURACY_ENTITY_ID, UNTRACKED_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID})
 # The iBeacon UUID every calibration probe advertises (README, "make each probe advertise"), lower-case
 # hex without dashes. Bermuda names such a beacon <uuid>_<major>_<minor>; it is never a device to track.
