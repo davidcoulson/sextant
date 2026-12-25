@@ -10708,7 +10708,10 @@ def _register_calibration_services(hass) -> None:
     async def _cancel(call: ServiceCall) -> None:
         if await _yielded(call, "cancel_calibration"):
             return
-        await async_cancel_calibration(hass)
+        try:
+            await async_cancel_calibration(hass)
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
 
     async def _apply(call: ServiceCall) -> None:
         if await _yielded(call, "apply_corrections"):
@@ -10735,7 +10738,10 @@ def _register_calibration_services(hass) -> None:
     async def _auto(call: ServiceCall) -> None:
         if await _yielded(call, "set_auto_calibration"):
             return
-        await set_auto_calibration(hass, bool(call.data["enabled"]))
+        try:
+            await set_auto_calibration(hass, bool(call.data["enabled"]))
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
 
     async def _heights(call: ServiceCall) -> None:
         """Write receiver mount heights through the layout store.

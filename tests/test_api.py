@@ -868,6 +868,18 @@ def test_a_state_the_core_dropped_is_never_saved_over_the_window(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("service, core", [("set_auto_calibration", "set_auto_calibration"), ("cancel_calibration", "async_cancel_calibration")])
+def test_a_late_action_s_refusal_reaches_the_user_as_a_message(tmp_path, monkeypatch, service, core):
+    hass, services = _with_calibration(tmp_path)
+
+    async def late(*_args):
+        raise ValueError("Calibration changed hands while this waited. Nothing was done.")
+
+    monkeypatch.setattr(sextant, core, late)
+    with pytest.raises(sextant.HomeAssistantError, match="changed hands"):
+        asyncio.run(services[service](_Call(**CALLS[service])))
+
+
 def test_the_calibrating_sensor_is_released_only_to_an_add_on_with_an_entry(tmp_path):
     hass, _services = _with_calibration(tmp_path)   # no entry
     removed = []

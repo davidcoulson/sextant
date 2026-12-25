@@ -166,7 +166,8 @@ def test_apply_stores_the_factors_it_checked_not_what_they_became_while_it_waite
     *({"stats": {**STATS, "pairs_used": bad}} for bad in (-1, 2.0, "20", True, None, [20])),
     *({"stats": {**STATS, key: bad}} for key in ("error_factor_before", "error_factor_after")
       for bad in (float("nan"), float("inf"), "1.0", None, True, 10 ** 400, {})),
-    {"factors": {"r2": cal_mod.CORRECTION_MAX + 0.01}}, {"factors": {"r2": 10 ** 400}}], ids=repr)
+    {"factors": {"r2": cal_mod.CORRECTION_MAX + 0.01}}, {"factors": {"r2": 10 ** 400}},
+    {"factors": {"r2": cal_mod.CORRECTION_MIN - 0.01}}, {"factors": {"r2": 1e-300}}], ids=repr)
 def test_apply_refuses_what_it_would_store_unchecked(tmp_path, over):
     hass, a = _api(tmp_path)
     before, version = st.get_layout_for_edit(hass), st.get_layout_version(hass)
@@ -187,6 +188,18 @@ def test_the_stamp_is_made_of_the_checked_values(tmp_path):
     stamp = st.get_layout(hass)["floor"][0]["calibration"]
     assert [(type(stamp[k]), stamp[k]) for k in STATS] == [(int, 20), (float, 2.0), (float, 1.05)]
     assert stamp["auto"] is True and _stored(hass)["r2"] == cal_mod.CORRECTION_MAX
+
+
+def test_a_factor_is_stored_as_a_float_of_the_core_s_own_within_the_solve_s_range(tmp_path):
+    hass, a = _api(tmp_path)
+
+    class Factor(float):
+        """As a number type of the add-on's own."""
+
+    run(a.apply_corrections("F", {"r0": Factor(cal_mod.CORRECTION_MIN), "r1": 1, "r2": cal_mod.CORRECTION_MAX}, auto=True, stats=STATS))
+    stored = _stored(hass)
+    assert [(type(stored[s]), stored[s]) for s in ("r0", "r1", "r2")] == [
+        (float, cal_mod.CORRECTION_MIN), (float, 1.0), (float, cal_mod.CORRECTION_MAX)]
 
 
 def _auto_corrected(hass, a):

@@ -155,14 +155,16 @@ class SextantApi:
         ``stats`` is {"pairs_used", "error_factor_before", "error_factor_after"}. Answers {"updated": int,
         "restart": [slug, ...], "stale": bool}. ``restart`` names the proxies whose offsets in Bermuda changed:
         drop the ranges they heard before. Stale: the layout is no longer ``if_version``, and nothing was written.
-        A factor that is not a number above zero and at most calibration.CORRECTION_MAX, the most a solve of the
-        core's gives, is a ValueError, and so is an ``auto`` or a ``stats`` of another shape: nothing is written."""
+        A factor that is not a number from calibration.CORRECTION_MIN to calibration.CORRECTION_MAX, the range a
+        solve of the core's is kept to, is a ValueError, and so is an ``auto`` or a ``stats`` of another shape:
+        nothing is written. The factors are stored as floats."""
         factors = dict(factors)   # ours from here: the caller's may change while this waits for the lock
+        low, high = calibration.CORRECTION_MIN, calibration.CORRECTION_MAX
         for slug, factor in factors.items():
             # Written so that a NaN fails it, and an int too large for a float is never converted.
-            if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not 0 < factor <= calibration.CORRECTION_MAX:
-                raise ValueError(f"The correction for proxy {slug} is not a number above zero and at most "
-                                 f"{calibration.CORRECTION_MAX}: {factor!r}")
+            if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not low <= factor <= high:
+                raise ValueError(f"The correction for proxy {slug} is not a number from {low} to {high}: {factor!r}")
+            factors[slug] = float(factor)   # a float of our own, not the caller's object
         if not isinstance(auto, bool):
             raise ValueError(f"auto is not true or false: {auto!r}")
         if not isinstance(stats, Mapping) or set(stats) != set(_STATS):
