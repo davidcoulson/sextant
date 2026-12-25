@@ -5,6 +5,8 @@ appear later through the state bus or Bermuda's coordinator."""
 import asyncio
 import types
 
+import pytest
+
 import sextant  # noqa: F401
 from sextant import sensor as sn
 from sextant import storage as st
@@ -355,3 +357,33 @@ def test_a_disabled_toybox_entry_still_keeps_the_core_from_making_copies(tmp_pat
 
 def test_without_a_toybox_entry_the_core_creates_both_sensors(tmp_path, monkeypatch):
     assert _set_up_with_toybox(tmp_path, monkeypatch) == GLOBAL_ENTITY_IDS
+
+
+@pytest.mark.parametrize("tracked", [set(), {"cat"}])
+def test_a_global_sensor_the_user_renamed_gets_its_id_back_and_keeps_its_registry_entry(tmp_path, monkeypatch, tracked):
+    """Swept instead, the user's name, icon and area for it were gone, and its history with them."""
+    hass = _hass(tmp_path, tracked=tracked)
+    _patch_bermuda(monkeypatch, hass)
+    reg = er.async_get(hass)
+    renamed = {}
+    for fixed in GLOBAL_ENTITY_IDS:
+        entry = reg.add(fixed.replace("sensor.sextant_", "sensor.my_"), unique_id=fixed.removeprefix("sensor."))
+        entry.name, entry.icon, entry.area_id = "Mine", "mdi:cat", "den"
+        renamed[fixed] = entry
+    legacy = reg.add("sensor.gone_sextant_room", unique_id="sextant_room_gone")
+    alike = reg.add("binary_sensor.old", unique_id="sextant_holiday")   # only a sensor is one of the seven
+    added, add = _added()
+    run(sn.async_setup_entry(hass, None, add))
+    for fixed, entry in renamed.items():
+        assert reg.async_get(fixed) is entry and (entry.name, entry.icon, entry.area_id) == ("Mine", "mdi:cat", "den")
+    if tracked:   # with nothing tracked the clean-up does not run
+        assert legacy not in reg.entities.values() and alike not in reg.entities.values()
+
+
+def test_every_global_sensors_unique_id_is_its_fixed_id(tmp_path, monkeypatch):
+    """The clean-up knows them by that."""
+    hass = _hass(tmp_path, tracked=set())
+    _patch_bermuda(monkeypatch, hass)
+    added, add = _added()
+    run(sn.async_setup_entry(hass, None, add))
+    assert {f"sensor.{e.unique_id}" for e in added} == GLOBAL_ENTITY_IDS

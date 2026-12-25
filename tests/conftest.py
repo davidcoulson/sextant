@@ -347,7 +347,8 @@ def _install_homeassistant_stubs():
     _module("homeassistant.helpers.translation", async_invalidate_translations=lambda hass, integrations: None)
     # Enough of the sensor platform for sensor.py to import (sensor tests
     # exercise the cache/creation logic, never HA's entity machinery).
-    _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {}),  # a class, so RestoreEntity can follow it in an MRO
+    _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {
+                "unique_id": property(lambda self: getattr(self, "_attr_unique_id", None))}),  # a class, so RestoreEntity can follow it in an MRO
             SensorStateClass=types.SimpleNamespace(MEASUREMENT="measurement"),
             SensorDeviceClass=types.SimpleNamespace(BATTERY="battery"))
     _module("homeassistant.components.binary_sensor", BinarySensorEntity=type("BinarySensorEntity", (), {}),

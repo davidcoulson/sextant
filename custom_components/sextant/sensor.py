@@ -811,6 +811,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
             for entry in entity_registry.entities.values()
             if entry.platform == "sextant" and entry.entity_id not in expected_entity_ids
             and entry.entity_id not in GLOBAL_ENTITY_IDS  # keep the global sensors
+            # One the user renamed: it gets its fixed id back below, with everything set on its registry entry.
+            and not (entry.entity_id.startswith("sensor.") and f"sensor.{entry.unique_id}" in GLOBAL_ENTITY_IDS)
             and not (isinstance(entry.unique_id, str) and (
                 entry.unique_id.startswith(person_prefixes)
                 or (entry.unique_id.startswith(room_prefixes) and entry.entity_id.startswith("binary_sensor."))
