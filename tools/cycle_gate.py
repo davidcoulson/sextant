@@ -2,10 +2,15 @@
 this checkout (cycle_run.py, once each, at the same time) and compare the two outputs line by line.
 
     cycle_gate.py --base <git ref> <recording>... [--allow <pattern>]... [--ticks N] [--show-values] [--out <folder>]
+                  [--restart-at N]
     cycle_gate.py --self <recording>...
 
 This checkout is played as it stands on the disk, uncommitted changes too, and both sides by this checkout's runner.
 --self plays it twice instead, and fails on any difference: a run that is not repeatable can prove nothing.
+
+--restart-at N compares what the two make of a restart instead: the base plays the recording up to the one before tick N, and then both
+sides start again at tick N from what the base had saved by then (cycle_run.py says how, and what of a real restart is
+missing). N counts the recording's ticks and pushes from 1, and so does --ticks. Nothing before tick N is compared.
 
 What is published are the lines of every kind but `unknown` and `miss`, `borrowed` and `untapped`, the questions a run asked
 and got no answer to, or only one that another tick read later (`borrowed`). Published lines have to be the same, in the
@@ -55,7 +60,7 @@ import traceback
 from collections import Counter
 from pathlib import Path
 
-from cycle_run import HERE, Refused, untapped_kind
+from cycle_run import HERE, STORES, Refused, untapped_kind
 
 SIDES = ("base", "head")   # the head is this checkout
 QUESTIONS = ("miss", "borrowed", "untapped")
@@ -252,29 +257,27 @@ def _base_code(ref: str, to: str) -> str:
     return os.path.join(to, "custom_components")
 
 
-def _run_both(recording: str, codes, options, folder: str, work: str) -> list:
-    """Play the recording on both sides at once, and give back the two outputs. As soon as one has failed the other is
-    stopped: a real recording takes an hour."""
-    name = Path(recording).resolve().name
-    outputs = [os.path.join(folder, f"{name}-{side}.jsonl") for side in SIDES]
-    screens = [f"{out}.screen" for out in outputs]
-    runs = []
+def _run(runs, work: str) -> list:
+    """Play `runs` at once, each (its name on the screen, its code, its output, the runner's other arguments), and give back how
+    many ticks each played. As soon as one has failed the others are stopped: a real recording takes an hour."""
+    screens = [f"{out}.screen" for _side, _code, out, _args in runs]
+    started = []
     try:
-        for code, out, screen in zip(codes, outputs, screens):
+        for (_side, code, out, args), screen in zip(runs, screens):
             with open(screen, "w") as f:
                 # TMPDIR: a runner that is killed leaves the engine's own files, and they go when `work` does.
-                runs.append(subprocess.Popen(
-                    [sys.executable, str(HERE / "cycle_run.py"), recording, "--out", out, *(["--code", code] if code else []), *options],
+                started.append(subprocess.Popen(
+                    [sys.executable, str(HERE / "cycle_run.py"), *args, "--out", out, *(["--code", code] if code else [])],
                     stdin=subprocess.DEVNULL, stdout=f, stderr=f, env={**os.environ, "TMPDIR": work}))
-        while None in (ended := [run.poll() for run in runs]) and not set(ended) - {None, 0, 3}:
+        while None in (ended := [run.poll() for run in started]) and not set(ended) - {None, 0, 3}:
             time.sleep(0.1)
     finally:
-        for run in runs:
+        for run in started:
             if run.poll() is None:
                 run.kill()
             run.wait()
     played = []
-    for side, screen, code in zip(SIDES, screens, ended):
+    for (side, *_), screen, code in zip(runs, screens, ended):
         with open(screen) as f:
             said = [line.rstrip("\n") for line in f.readlines()[-2:]]
         for line in said:
@@ -286,10 +289,30 @@ def _run_both(recording: str, codes, options, folder: str, work: str) -> list:
         # Its exit code alone is no proof: whatever ends the process from inside a tick may say 0.
         if code is not None:
             played += [ended_at[1] for line in said if (ended_at := FINISHED.fullmatch(line))] or [None]
-    for side, ticks in zip(SIDES, played):
+    for (side, *_), ticks in zip(runs, played):
         if ticks is None:
             raise Refused(f"the {side} run did not reach the end of the recording")
-    if len(set(played)) > 1:
+    return played
+
+
+def _saved_by(recording: str, code, restart: int, work: str) -> str:
+    """The folder of what the base has saved before tick `restart`. In `work`, wherever the outputs go: nobody asked to keep it."""
+    folder = tempfile.mkdtemp(prefix="restart_", dir=work)
+    stores = os.path.join(folder, "stores")
+    (played,) = _run([("base up to the restart", code, os.path.join(folder, "before.jsonl"),
+                       [recording, "--ticks", str(restart - 1), "--dump-stores", stores])], work)
+    if int(played) < restart - 1:
+        raise Refused(f"--restart-at {restart}: the recording ends before that")
+    if not os.path.exists(os.path.join(stores, f"{STORES['store.runtime']}.json")):
+        raise Refused(f"--restart-at {restart}: the base had saved no state by then, so there is nothing to restore")
+    return stores
+
+
+def _run_both(recording: str, codes, options, folder: str, work: str) -> list:
+    """Play the recording on both sides, and give back the two outputs."""
+    name = Path(recording).resolve().name
+    outputs = [os.path.join(folder, f"{name}-{side}.jsonl") for side in SIDES]
+    if len(set(_run([(side, code, out, [recording, *options]) for side, code, out in zip(SIDES, codes, outputs)], work))) > 1:
         raise Refused("the two runs played different numbers of ticks")
     return outputs
 
@@ -304,7 +327,10 @@ def gate(args, work: str) -> int:
     results, excused, left_out, beside = set(), Counter(), 0, []
     for recording in args.recordings:
         print(f"== {recording}", flush=True)
-        found = Comparison(_run_both(recording, codes, options, folder, work), args.allow, strict=args.self)
+        restart = []
+        if args.restart_at is not None:
+            restart = ["--stores", _saved_by(recording, codes[0], args.restart_at, work), "--from", str(args.restart_at)]
+        found = Comparison(_run_both(recording, codes, [*options, *restart], folder, work), args.allow, strict=args.self)
         if not (found.kinds.keys() | found.left_out.keys()) - {*QUESTIONS, "unknown"}:
             raise Refused("neither run published anything: nothing was compared")
         print("\n".join(found.text(args.show_values)), flush=True)
@@ -315,6 +341,8 @@ def gate(args, work: str) -> int:
     unused = [name for name, _regex in args.allow if not excused[name]]
     for name in unused:
         print(f"UNUSED: --allow {name!r} excused nothing")
+    if args.restart_at is not None:
+        print(f"RESTARTED at tick {args.restart_at}: only the start and what follows it were compared.")
     code = next((code for code in (1, 2) if code in results), 1 if unused else 0)
     print("".join(f"{said}\n" for said in beside), end="")
     print(("FAILED" if code == 1 else "Nothing published differs" + (f" apart from {left_out} excused lines" if left_out else "")) + f": exit {code}")
@@ -330,11 +358,16 @@ def main() -> int:
     parser.add_argument("recordings", nargs="+", metavar="recording", help="a recording's folder")
     parser.add_argument("--allow", action="append", default=[], type=_pattern, metavar="pattern", help="leave out the lines whose key matches (above)")
     parser.add_argument("--ticks", type=int, help="stop both runs after this many ticks and pushes")
+    parser.add_argument("--restart-at", type=int, metavar="N", help="compare what both sides make of a restart at this tick, from what the base had saved")
     parser.add_argument("--show-values", action="store_true", help="print the differing lines whole: they say where people were")
     parser.add_argument("--out", metavar="folder", help="keep the outputs here, as <recording>-base.jsonl and -head.jsonl, with what each run said (.screen)")
     args = parser.parse_args()
     if args.self and args.allow:
         parser.error("--self excuses nothing: leave out --allow")
+    if args.restart_at is not None and args.restart_at < 1:
+        parser.error("--restart-at counts from 1")
+    if None not in (args.restart_at, args.ticks) and args.ticks < args.restart_at:
+        parser.error("--ticks ends the runs before --restart-at begins them")
     for ends in (signal.SIGTERM, signal.SIGHUP):
         if signal.getsignal(ends) is not signal.SIG_IGN:   # nohup
             signal.signal(ends, lambda number, _frame: sys.exit(128 + number))   # so that the runs are stopped and the outputs deleted

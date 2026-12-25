@@ -526,3 +526,38 @@ def test_against_itself_a_question_has_to_be_the_same_too(tmp_path):
 def test_ticks_out_of_order_are_not_compared(tmp_path):
     with pytest.raises(ValueError):
         _compare(tmp_path, [_state(2, "sensor.a"), _state(1, "sensor.a")], [])
+
+
+def test_the_gate_fails_when_the_head_restores_less_than_the_base(versions, recorded):  # noqa: F811
+    def without_the_rooms(text):
+        assert text.count('in back["zone"].items():') == 1
+        return text.replace('in back["zone"].items():', "in ():")
+    gate = versions(head=without_the_rooms)
+    whole = gate(recorded[0])
+    assert whole.returncode == 0, "the start of the recording restores nothing: " + whole.stdout + whole.stderr
+    done = gate(recorded[0], "--restart-at", 40)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "state sensor" in done.stdout and "RESTARTED at tick 40" in done.stdout
+
+
+@pytest.mark.parametrize("against", [("--base", "HEAD"), ("--self",)])
+def test_a_restart_of_the_same_code_passes_and_its_stores_are_not_kept(versions, recorded, tmp_path, against):  # noqa: F811
+    done = versions()(recorded[0], "--restart-at", 40, "--ticks", 50, "--out", tmp_path / "kept", against=against)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert sorted(path.name.removeprefix(recorded[0].name) for path in (tmp_path / "kept").iterdir()) == [
+        "-base.jsonl", "-base.jsonl.screen", "-head.jsonl", "-head.jsonl.screen"]
+
+
+@pytest.mark.parametrize("base, args, why", [
+    ("", (100000,), "ends before"),
+    ("", (3,), "nothing to restore"),
+    ("\nCONTRACT = 99\n", (40,), "was refused"),
+])
+def test_a_restart_that_was_not_played_gives_no_verdict(versions, recorded, base, args, why):  # noqa: F811
+    done = versions(base, module="world")(recorded[0], "--restart-at", *args)   # the fixture sees that no store is left
+    assert done.returncode == 4 and "NO VERDICT" in done.stderr and why in done.stdout + done.stderr, done.stdout + done.stderr
+
+
+def test_a_restart_after_the_last_tick_played_is_a_wrong_command(versions, recorded):  # noqa: F811
+    done = versions()(recorded[0], "--restart-at", 40, "--ticks", 39)
+    assert done.returncode == 4 and "--ticks" in done.stderr

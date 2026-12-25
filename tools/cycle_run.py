@@ -1,6 +1,7 @@
 """Play a cycle recording through the whole engine, on a stand-in Home Assistant, and write down all it publishes.
 
     cycle_run.py <recording> --out <file> [--code <custom_components dir>] [--ticks N] [--set module.NAME=json] [--keep]
+                 [--dump-stores <new folder>] [--stores <folder> --from N]
 
 Every tick and push of the recording is run again, by its name and in its order, with the clock standing at the
 moment it was recorded. What the engine reads through world.py's door is answered from the recording, but for the
@@ -11,6 +12,20 @@ Only the ticks and pushes are played. What Home Assistant's setup of Sextant doe
 nothing listens for config entries changing, Bermuda and the add-ons are not checked (so no Repairs of theirs), there
 is no add-on interface object (no after-cycle callback runs), the robot timer sends no push of its own, and the
 cycle interval is the default, not the configured one.
+
+A restart in the middle is two runs. The first, with --ticks N-1 --dump-stores, writes down what the engine had last saved
+under each store key, a file each. The second, with --stores and --from N, starts from those files: it plays what the
+recording holds before its first `cycle` (the engine's start, and what arrived meanwhile), all of it at tick N's moment,
+and goes on with tick N. N counts the ticks and pushes of the recording from 1, as --ticks does then too. The lines
+before N are read all the same, so from tick N on a question gets the answer it gets in a full run, and one of the start
+gets what the house had by then. But a store there is a file for is the run's own from the start on, whenever it is read:
+what was saved, by the first run or since, and never what the recording says. Any other store is as the recording has it.
+A real restart does more than this one:
+- Home Assistant's clean stop saves the state once more. Here the last save is up to a minute old, as after a crash.
+- It is down for a while. Here tick N comes at its own time.
+- What an entity restores itself (world.last_state), and a state of the engine's own that it reads before it has written
+  it again, are what the recording has of them, not what the first run last wrote.
+- A store changed from outside (a truth mark set on the pages) is not in the files. Only the layout is.
 
 The output is a JSON object a line, `i` the number of its tick and `k` its kind. What the engine published: `state`,
 `entity` (made, changed or removed, with what Home Assistant keeps of it beside its state: its unique id, unit, device
@@ -37,9 +52,9 @@ And what people do on the pages during a recording is not recorded: a Force Occu
 changed, the Wi-Fi heat map cleared. They change the engine's memory outside every tick, and a replay goes on without
 them. Only a change of the layout is there, in the recording's layout lines.
 
-The output holds rooms, positions and GPS fixes of real people. It goes only to --out, which only its owner can
-read; the screen gets counts. So does the folder the engine writes its own files to, which is deleted at the end
-unless --keep.
+The output holds rooms, positions and GPS fixes of real people, and so do the dumped stores. They go only to --out and to
+the folder of --dump-stores, which only their owner can read; the screen gets counts. The folder the engine writes its
+own files to is as private, and is deleted at the end unless --keep.
 
 Exit 0: the run finished. 3: it finished, and the engine logged an error (`error` lines). 2: refused, nothing played.
 Run it as the tests are run: Python 3.14, with requirements_test.txt.
@@ -63,12 +78,20 @@ import time
 import traceback
 from collections import Counter
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 HERE = Path(__file__).resolve().parent
 # What the live engine has around world.py's door that nobody asks for in words, so no ask can show it: every run says it.
 NOT_PLAYED = {
     "position history": "not restored in a replay, which begins with none: since when a thing is where it is, and when it was last seen",
     "entity enabled": "what the class says by default stands in for what the user switched on or off, as for the self-test's sensor",
+}
+
+# The door's readers that answer with a whole store, and its key.
+STORES = {
+    "store.layout": "sextant", "store.truth": "sextant_truth", "store.fp_gains": "sextant_fingerprint_gains",
+    "store.fp_refs": "sextant_fingerprint_refs", "store.wifi_heat": "sextant_wifi_heat", "store.habits": "sextant_habits",
+    "store.runtime": "sextant_runtime",
 }
 
 
@@ -99,13 +122,30 @@ class Refused(Exception):
     """Its text goes to the screen: it never quotes the recording."""
 
 
+def dump_stores(folder, stores) -> None:
+    """A file for each store, `folder` and all in it for their owner only."""
+    os.makedirs(folder, exist_ok=True)
+    os.chmod(folder, 0o700)
+    for key, data in stores.items():
+        # Quoted, a key is one file's name whatever is in it, and can be read back from it.
+        fd = os.open(os.path.join(folder, f"{quote(key, safe='')}.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+
+def saved_stores(folder) -> dict:
+    """What dump_stores wrote: store key -> its data."""
+    return {unquote(path.name.removesuffix(".json")): json.loads(path.read_text(encoding="utf-8")) for path in sorted(Path(folder).glob("*.json"))}
+
+
 def _plain(st) -> dict:
     """A state as contract 2 records it (world._plain_state)."""
     return {"s": st.state, "a": st.attributes, "lc": st.last_changed.timestamp(), "lu": st.last_updated.timestamp()}
 
 
 class Source:
-    """The recording as world.py asks it, but for three things.
+    """The recording as world.py asks it, but for three things, and a fourth after a restart: a store the run was seeded
+    with is answered with what is in it now.
 
     The state of what is no text (None, where a thing has no such entity) is what Home Assistant makes of it, mostly
     an error, which the engine catches: a recording holds no line of it, and it is not a miss.
@@ -131,8 +171,10 @@ class Source:
             entry[0], st.state, {key: st.attributes[key] for key in entry[2] if key in st.attributes})),
     }
 
-    def __init__(self, reader, log, states):
-        """`log` is the cycle_log module `reader` is of; `states` the stand-in's state machine."""
+    def __init__(self, reader, log, states, stores=None):
+        """`log` is the cycle_log module `reader` is of; `states` the stand-in's state machine; `stores` its Store files,
+        when they were seeded for a restart: the ones there now are the run's own from here on."""
+        self._stores, self._seeded = stores, frozenset(stores or ())
         self._reader, self._log, self._own = reader, log, states.own
         self._tick, self._held = None, {}
 
@@ -141,6 +183,8 @@ class Source:
         return self._log.decode(json.loads(json.dumps(self._log._encode_answer(name, plain))))
 
     def answer(self, i, name, args, default):
+        if STORES.get(name) in self._seeded:
+            return copy.deepcopy(self._stores[STORES[name]])
         if name == "state" and not isinstance(args[0], str):
             # What Home Assistant's states.get does, with no such entity there: most of what is no entity id fails, for
             # it has no lower() or cannot be looked up, and the engine catches that. So the house had no answer to
@@ -204,23 +248,45 @@ def _set(settings) -> None:
             raise Refused(f"--set {path}: its value is not JSON") from None
 
 
-async def _play(reader, source, hass, lines, step, limit) -> dict:
+def _schedule(reader, limit, restart):
+    """Each line to play, and the line at whose moment that is: itself, but for the start that a restart plays again."""
+    opening, opened, n = [], False, 0
+    for n, line in enumerate(reader.ticks(), 1):
+        if n - 1 == limit:
+            return
+        opened = opened or line["n"] == "cycle"
+        if n == restart:
+            if not opened:
+                raise Refused(f"--from {restart} is before the recording's first cycle")
+            if not any(before["n"] == "start" for before in opening):
+                raise Refused("this recording does not hold the engine's start: there is nothing to restart with")
+            for before in opening:
+                yield before, line
+        if restart is None or n >= restart:
+            yield line, line
+        elif not opened:
+            opening.append(line)
+    if restart is not None and n < restart:
+        raise Refused(f"--from {restart}: the recording ends before that")
+
+
+async def _play(reader, source, hass, lines, step, limit, restart=None) -> dict:
     """Every tick and push in the recording's order. Returns, by name, how many were played and the seconds they took."""
     world, storage = sys.modules["sextant.world"], sys.modules["sextant.storage"]
     world.replay(source)
     recorded_layout, unknown, done, started, took = None, set(), 0, time.monotonic(), {}
     asked = {"miss": Counter(), "borrowed": Counter()}   # as the reader's counters stood at the end of the last tick
-    for line in reader.ticks():
-        if done == limit:
-            break
+    for line, at in _schedule(reader, limit, restart):
         began = time.perf_counter()
         lines.i = line["i"]
-        world.current.set(line["i"])
-        hass.clock.t, hass.clock.m = line["t"], line["m"]
+        world.current.set(at["i"])
+        hass.clock.t, hass.clock.m = at["t"], at["m"]
         # A layout line is the layout as the live engine had it when this tick began. The engine here has made the
         # same one by itself, unless it was saved from outside: from the panel, or by code that has changed since.
-        if (layout := reader.layout_at(line["i"])) is not None and layout != recorded_layout:
+        # The start of a restart has the one in its store: like any start, it begins with none.
+        if line is at and (layout := reader.layout_at(line["i"])) is not None and layout != recorded_layout:
             recorded_layout = layout
+            hass._store_backing[STORES["store.layout"]] = copy.deepcopy(layout)   # on the disk too, for a restart later on
             if layout != storage.get_layout(hass):
                 storage._bucket(hass)["layout"] = copy.deepcopy(layout)   # what storage.save_layout does, without the disk
                 storage._bump_layout_version(hass)
@@ -255,6 +321,15 @@ def _run(args) -> tuple:
     """The whole run: (seconds by tick name, (misses, borrowed answers), lines by kind). One that is refused leaves no output."""
     if not os.path.isfile(os.path.join(args.recording, "header.json")):
         raise Refused(f"{args.recording} is not a recording: it has no header.json")
+    if args.dump_stores and os.path.exists(args.dump_stores) and (not os.path.isdir(args.dump_stores) or os.listdir(args.dump_stores)):
+        raise Refused("--dump-stores: there is something there already")
+    if (args.stores is None) != (args.restart is None):
+        raise Refused("--stores and --from go together")
+    if None not in (args.restart, args.ticks) and args.ticks < args.restart:
+        raise Refused("--ticks ends the run before --from begins it")
+    stores = saved_stores(args.stores) if args.stores else {}
+    if args.stores and not stores:
+        raise Refused("--stores: no saved store there")
     log = _own_cycle_log()
     reader = log.Reader(args.recording)
     import cycle_standin  # noqa: PLC0415 - it puts conftest's stubbed Home Assistant in place: not before the seed is right
@@ -270,7 +345,11 @@ def _run(args) -> tuple:
             raise Refused(f"The recording is of contract {reader.header.get('contract')} and this code reads contract {contract}: "
                           "they do not shape their answers alike")
         _set(args.set)
-        took = asyncio.run(_play(reader, Source(reader, log, hass.states), hass, lines, cycle_standin.step, args.ticks))
+        hass._store_backing.update(stores)
+        source = Source(reader, log, hass.states, hass._store_backing if stores else None)
+        took = asyncio.run(_play(reader, source, hass, lines, cycle_standin.step, args.ticks, args.restart))
+        if args.dump_stores:
+            dump_stores(args.dump_stores, hass._store_backing)
     except Refused:
         os.unlink(args.out)
         raise
@@ -290,9 +369,12 @@ def main() -> int:
     parser.add_argument("recording", help="a recording's folder")
     parser.add_argument("--out", required=True, help="where the lines go; private to its owner")
     parser.add_argument("--code", help="the custom_components folder holding the sextant to run (default: this checkout's)")
-    parser.add_argument("--ticks", type=int, help="stop after this many ticks and pushes")
+    parser.add_argument("--ticks", type=int, help="stop after this many ticks and pushes of the recording")
     parser.add_argument("--set", action="append", default=[], metavar="module.NAME=json", help="change a constant of the engine before the run")
     parser.add_argument("--keep", action="store_true", help="keep the folder the engine wrote its own files to")
+    parser.add_argument("--dump-stores", metavar="folder", help="write what the engine had last saved under each store key here, at the end; private to its owner")
+    parser.add_argument("--stores", metavar="folder", help="restart from these saved stores (with --from)")
+    parser.add_argument("--from", type=int, dest="restart", metavar="N", help="where in the recording to restart (with --stores)")
     args = parser.parse_args()
 
     started = time.monotonic()

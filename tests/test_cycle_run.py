@@ -578,3 +578,112 @@ def test_a_list_keeps_the_recorded_membership_and_carries_this_run_s_newer_state
     assert world.entity_ids(hass, "sensor", "_sextant_") == [a, b]
     # A tracker's entry is what the Wi-Fi view reads of it: of this run's own, its state, and none of a router's attributes.
     assert world.device_trackers(hass) == [(wifi, "home", router), (tracker, "not_home", {})]
+
+
+# --- a restart from what was saved ------------------------------------------ #
+
+
+def _rooms_of_first_cycle(recording, out):
+    """The phone's room as the first cycle of the output published it, and that cycle's number."""
+    cycle = next(line["i"] for path in sorted(recording.glob("*.jsonl.*")) for line in map(json.loads, unpacked(path).splitlines())
+                 if line["k"] == "tick" and line["n"] == "cycle" and line["i"] >= RESTART)
+    return [line["state"] for line in out if line["k"] == "state" and line["e"] == "sensor.phone_sextant_room" and line["i"] == cycle]
+
+
+RESTART = 40
+
+
+@pytest.fixture(scope="module")
+def dumped(recorded, tmp_path_factory):
+    """The stores as they stood before tick RESTART: their folder."""
+    home = tmp_path_factory.mktemp("dump")
+    done, _out = run_recording(recorded[0], home / "out.jsonl", "--ticks", RESTART - 1, "--dump-stores", home / "stores")
+    assert done.returncode == 0, done.stderr
+    return home / "stores"
+
+
+def test_a_run_seeded_with_stores_restores_at_the_named_tick(recorded, dumped, tmp_path):
+    done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--stores", dumped, "--from", RESTART)
+    assert done.returncode == 0, done.stderr
+    room = json.loads((dumped / "sextant_runtime.json").read_text())["things"]["phone"]["zone"]["zone"]   # up to a minute old: it walks
+    assert room == "Kitchen" and _rooms_of_first_cycle(recorded[0], out) == [room]
+    assert not [line for line in out if line["k"] in ("miss", "borrowed", "error")]
+    opening = next(line["i"] for path in sorted(recorded[0].glob("*.jsonl.*")) for line in map(json.loads, unpacked(path).splitlines())
+                   if line["k"] == "tick" and line["n"] == "cycle")
+    assert not [line for line in out if line["i"] is not None and opening <= line["i"] < RESTART], "the start, then tick 40"
+
+    cold = shutil.copytree(dumped, tmp_path / "cold")
+    (cold / "sextant_runtime.json").unlink()   # without it the recording answers, and that house had nothing saved
+    done, out = run_recording(recorded[0], tmp_path / "cold.jsonl", "--stores", cold, "--from", RESTART)
+    assert done.returncode == 0, done.stderr
+    assert _rooms_of_first_cycle(recorded[0], out) == ["Dining"], "nothing to restore: a new election, for where it has walked to"
+
+
+def test_the_stores_are_dumped_as_last_saved_and_private(recorded, dumped, tmp_path):
+    assert stat.S_IMODE(dumped.stat().st_mode) == 0o700
+    files = {path.name: path for path in dumped.iterdir()}
+    assert {"sextant.json", "sextant_runtime.json"} <= files.keys()
+    assert {stat.S_IMODE(path.stat().st_mode) for path in files.values()} == {0o600}
+    assert json.loads(files["sextant.json"].read_text())["tuning"]["zone_switch_secs"] == 40.0, "the plan saved from the panel is in its store too"
+    # One that holds something is somebody's: nothing is written among it.
+    done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--ticks", "1", "--dump-stores", dumped)
+    assert done.returncode == 2 and out is None and {path.name for path in dumped.iterdir()} == files.keys()
+
+
+def test_a_store_key_that_is_no_file_name_stays_in_the_folder(tmp_path):
+    stores = {"../up/and out": {"a": 1}, "..": [2], "a%2Fb": None, "a/b": "plain"}
+    cycle_run.dump_stores(tmp_path / "stores", stores)
+    assert [path.name for path in tmp_path.iterdir()] == ["stores"] and all(path.is_file() for path in (tmp_path / "stores").iterdir())
+    assert cycle_run.saved_stores(tmp_path / "stores") == stores
+
+
+def test_every_reader_of_a_store_is_known_to_the_runner():
+    from sextant import storage
+    keys = {value for name, value in vars(storage).items() if name.startswith("STORAGE_KEY_")}
+    assert cycle_run.STORES.keys() == {name for name in world.READERS if name.startswith("store.")} and {*cycle_run.STORES.values()} <= keys
+
+
+def test_a_store_that_was_seeded_wins_over_the_recording_and_no_other_does():
+    recorded = types.SimpleNamespace(misses=Counter(), borrowed=Counter(), answer=lambda i, name, args, default: "recorded")
+    backing = {"sextant_truth": {"marks": []}}
+    source = cycle_run.Source(recorded, cycle_log, types.SimpleNamespace(own={}), backing)
+    source.answer(1, "store.truth", (), None)["marks"].append("the reader's own copy")
+    assert source.answer(1, "store.truth", (), None) == {"marks": []}
+    backing["sextant_truth"], backing["sextant_habits"] = {"marks": [1]}, {}   # both saved since
+    assert source.answer(2, "store.truth", (), None) == {"marks": [1]}
+    assert source.answer(2, "store.habits", (), None) == "recorded"
+
+
+@pytest.mark.parametrize("args, why", [
+    (("--from", "3"), "before the recording's first cycle"),
+    (("--from", "100000"), "ends before"),
+    (("--from", "40", "--ticks", "39"), "--ticks"),
+    ((), "--from"),
+])
+def test_a_restart_that_cannot_be_played_is_refused(recorded, dumped, tmp_path, args, why):
+    done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--stores", dumped, *args)
+    assert done.returncode == 2 and why in done.stderr and out is None, done.stderr
+
+
+def test_a_recording_without_the_engine_s_start_has_no_restart(recorded, dumped, tmp_path):
+    late = _rewritten(recorded[0], tmp_path / "rec", lambda line: None if line["k"] == "tick" and line["n"] == "start" else line)
+    done, out = run_recording(late, tmp_path / "out.jsonl", "--stores", dumped, "--from", RESTART)
+    assert done.returncode == 2 and "does not hold the engine's start" in done.stderr and out is None
+
+
+def test_the_start_of_a_restart_sees_the_house_as_of_its_tick(recorded, dumped, tmp_path):
+    code = _engine_copy(tmp_path)
+    with open(code / "sextant" / "__init__.py", "a") as f:
+        f.write(f"""
+_start = world.TICKS["start"]
+async def _more(hass, *args):
+    await _start(hass, *args)
+    hass.bus.async_fire("sextant_test", {{"t": time.time(), "door": getattr(world.state(hass, {DOOR!r}), "state", None)}})
+world.TICKS["start"] = _more
+""")
+    done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--code", code, "--stores", dumped, "--from", 60)
+    assert done.returncode == 0, done.stderr
+    (moment,) = [json.loads(text)["t"] for path in recorded[0].glob("*.jsonl.*") for text in unpacked(path).splitlines()
+                 if json.loads(text)["k"] == "tick" and json.loads(text)["i"] == 60]
+    (said,) = [line["d"] for line in out if line["k"] == "event"]
+    assert said == {"t": moment, "door": "off"}, "shut since: it was open when the recording began"
