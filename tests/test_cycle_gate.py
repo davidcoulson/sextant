@@ -1,0 +1,296 @@
+"""The gate (tools/cycle_gate.py): the scripted house's recording played through two versions of the engine.
+
+Each test makes a small repository of its own: the base is its commit, the head what is then changed in its files."""
+import argparse
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+import pytest
+
+from test_cycle_run import ROOT, _engine_copy, _python, recorded  # noqa: F401 - the last is a fixture
+import cycle_gate  # isort: skip - tools/ is on the path from test_cycle_run on
+
+# After each cycle, one more thing.
+AFTER = """
+_cycle = world.TICKS["cycle"]
+async def _more(hass, *args):
+    await _cycle(hass, *args)
+    {}
+world.TICKS["cycle"] = _more
+"""
+
+
+@pytest.fixture
+def versions(tmp_path):
+    """versions(base, head) -> gate(*arguments): code added to the engine on either side, or a function of its text."""
+    repo, work = tmp_path / "repo", tmp_path / "work"
+    work.mkdir()
+    _engine_copy(repo)
+    for name in ("tools/cycle_run.py", "tools/cycle_standin.py", "tools/cycle_gate.py", "tests/conftest.py"):
+        (repo / name).parent.mkdir(exist_ok=True)
+        shutil.copy(ROOT / name, repo / name)
+
+    def git(*args):
+        subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
+                       check=True, capture_output=True)
+
+    def of(base="", head="", module="__init__"):
+        engine = repo / "custom_components" / "sextant" / f"{module}.py"
+        plain = engine.read_text()
+
+        def write(change):
+            engine.write_text(change(plain) if callable(change) else plain + change)
+        write(base)
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-q", "-m", "base")
+        write(head)
+
+        def gate(*args, against=("--base", "HEAD")):
+            done = _python(repo / "tools" / "cycle_gate.py", *against, *args, TMPDIR=str(work))
+            assert not list(work.iterdir()), "nothing of the house is left"
+            return done
+        gate.repo, gate.work = repo, work
+        return gate
+    return of
+
+
+def _each_cycle(code):
+    return AFTER.format(code)
+
+
+def test_two_runs_of_the_same_code_pass(versions, recorded):  # noqa: F811
+    done = versions()(recorded[0], against=("--self",))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Nothing published differs" in done.stdout
+    assert "says nothing about: event, issue, call" in done.stdout, "what a pass does not cover is said"
+
+
+@pytest.mark.parametrize("does, shown", [("hass.bus.async_fire('sextant_test')", "event sextant_test"),
+                                         ("hass.states.get('sensor.x')", "untapped states.get")])
+def test_code_that_is_not_repeatable_fails_against_itself(versions, recorded, tmp_path, does, shown):  # noqa: F811
+    first = f"""with __import__('contextlib').suppress(OSError):
+        __import__('os').mkdir({str(tmp_path / "taken")!r})   # one of the two runs gets to, once
+        {does}"""
+    done = versions(head=_each_cycle(first))(recorded[0], against=("--self",))
+    assert done.returncode == 1 and shown in done.stdout and "ENGINE ERRORS" not in done.stdout, done.stdout + done.stderr
+
+
+def test_a_changed_rule_fails_the_gate(versions, recorded):  # noqa: F811
+    rule = '"zone_agree_secs": (4.0,'
+
+    def slower(engine):
+        assert engine.count(rule) == 1
+        return engine.replace(rule, '"zone_agree_secs": (12.0,')   # the phone's room changes later
+    gate = versions(head=slower)
+    done = gate(recorded[0])
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "- tick 34: state sensor\n" in done.stdout and " x + state sensor\n" in done.stdout, done.stdout
+    # Who and where only when asked.
+    assert not [name for name in ("phone", "robin", "Dining", "Kitchen") if name in done.stdout + done.stderr]
+    shown = gate(recorded[0], "--show-values")
+    assert shown.returncode == 1 and '"e":"sensor.phone_sextant_room"' in shown.stdout and "Dining" in shown.stdout
+
+
+@pytest.mark.parametrize("ask, key", [
+    ("api_mod.addon_owns(hass, 'sextant_new')", "miss entries.addon sextant_new"),
+    ("hass.states.get('sensor.around_the_door')", "untapped states.get sensor.around_the_door"),
+])
+def test_a_new_unanswered_read_is_exit_2_unless_it_is_excused(versions, recorded, ask, key):  # noqa: F811
+    gate = versions(head=_each_cycle(ask))
+    done = gate(recorded[0])
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "NEW unanswered questions" in done.stdout and " ".join(key.split()[:2]) in done.stdout
+    assert "sextant_new" not in done.stdout and "around_the_door" not in done.stdout
+    done = gate(recorded[0], "--allow", key)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"Excused by '{key}': 0 on the base, " in done.stdout and ", 0 on this checkout" not in done.stdout
+
+
+def test_a_question_no_longer_asked_is_said_and_fails_nothing(versions, recorded):  # noqa: F811
+    done = versions(base=_each_cycle("api_mod.addon_owns(hass, 'sextant_old')"))(recorded[0])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "no longer asks (not a failure): 60" in done.stdout and "60 x - miss entries.addon" in done.stdout
+
+
+def test_a_removed_sensor_can_be_excused_and_a_stale_excuse_fails(versions, recorded):  # noqa: F811
+    without = """
+_sensors = world.TICKS["platform.sensor"]
+async def _fewer(hass, entry, add):
+    await _sensors(hass, entry, lambda new, **k: add([e for e in new if e.entity_id != "sensor.sextant_holiday"], **k))
+world.TICKS["platform.sensor"] = _fewer
+"""
+    gate = versions(head=without, module="sensor")
+    assert gate(recorded[0]).returncode == 1
+    excuses = ("--allow", "state sensor.sextant_holiday", "--allow", "entity sensor.sextant_holiday")
+    done = gate(recorded[0], *excuses)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Excused by 'entity sensor.sextant_holiday': 1 on the base, 0 on this checkout" in done.stdout
+    stale = gate(recorded[0], *excuses, "--allow", "state sensor.long_gone")
+    assert stale.returncode == 1 and "UNUSED: --allow 'state sensor.long_gone'" in stale.stdout
+
+
+FAILS = _each_cycle("raise ValueError('Robin is in the Kitchen')")
+
+
+@pytest.mark.parametrize("sides, said", [({"base": FAILS}, "base: cycle: 60"), ({"head": FAILS}, "head: cycle: 60"),
+                                         ({"base": FAILS, "head": FAILS}, "head: cycle: 60")])
+def test_an_engine_error_on_either_side_is_exit_1(versions, recorded, sides, said):  # noqa: F811
+    done = versions(**sides)(recorded[0])
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert f"ENGINE ERRORS, {said}" in done.stdout and "Robin" not in done.stdout + done.stderr
+
+
+PUBLISH = """hass.bus.async_fire("sextant_test", {{"v": "{event}"}})
+    await hass.services.async_call("light", "turn_on", {{"v": "{call}"}})
+    ir.async_create_issue(hass, DOMAIN, "test_{issue}")"""
+SAME = {"event": "one", "call": "one", "issue": "one"}
+
+
+@pytest.mark.parametrize("kind, shown", [("event", "event sextant_test"), ("call", "call light"), ("issue", "issue")])
+def test_a_changed_event_call_or_repair_fails_the_gate(versions, recorded, kind, shown):  # noqa: F811
+    # The scripted house publishes none of the three by itself, nor did the first real recording.
+    gate = versions(_each_cycle(PUBLISH.format(**SAME)), _each_cycle(PUBLISH.format(**{**SAME, kind: "two"})))
+    done = gate(recorded[0], "--show-values")
+    assert done.returncode == 1, done.stdout + done.stderr
+    # Every one of them was written on both sides (a repair only when it is new), and only the changed kind differs.
+    assert "120 event, 2 issue" in done.stdout and "120 call" in done.stdout, done.stdout
+    differing = [line for line in done.stdout.splitlines() if " x " in line]
+    count = 1 if kind == "issue" else 60
+    assert sorted(differing) == [f"  {count} x + {shown}", f"  {count} x - {shown}"]
+    assert "two" in done.stdout
+
+
+@pytest.mark.parametrize("base, args, why", [
+    ("\n__import__('os').kill(__import__('os').getpid(), 9)\n", (), "the base run was killed by signal 9"),
+    ("\nraise SystemExit(7)\n", (), "the base run failed (exit 7)"),
+    ("\nworld.CONTRACT = 99\n", (), "the base run was refused"),
+    ("", ("--ticks", "0"), "nothing was compared"),
+])
+def test_a_run_that_did_not_finish_gives_no_verdict(versions, recorded, base, args, why):  # noqa: F811
+    done = versions(base=base)(recorded[0], *args)
+    assert done.returncode == 4 and why in done.stderr and "Nothing published differs" not in done.stdout, done.stdout + done.stderr
+
+
+def test_both_runs_go_at_once_and_one_that_fails_stops_the_other(versions, recorded):  # noqa: F811
+    began = time.monotonic()
+    done = versions(base="\n__import__('time').sleep(100)\n", head="\nraise SystemExit(7)\n")(recorded[0])
+    assert done.returncode == 4 and "the head run failed (exit 7)" in done.stderr, done.stdout + done.stderr
+    assert time.monotonic() - began < 60
+
+
+def test_a_gate_that_is_stopped_takes_its_runs_and_their_files_with_it(versions, recorded):  # noqa: F811
+    gate = versions(base="\n__import__('time').sleep(100)\n")
+    running = subprocess.Popen([sys.executable, gate.repo / "tools" / "cycle_gate.py", "--base", "HEAD", recorded[0]],
+                               env={**os.environ, "TMPDIR": str(gate.work)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ended = time.monotonic() + 60
+    while not list(gate.work.glob("*/*-head.jsonl")) and time.monotonic() < ended:
+        time.sleep(0.05)
+    running.terminate()
+    assert running.wait(30) == 143 and not list(gate.work.iterdir())
+
+
+def test_two_recordings_in_one_command(versions, recorded, tmp_path):  # noqa: F811
+    other = shutil.copytree(recorded[0], tmp_path / "other")
+    done = versions(head=_each_cycle("hass.states.get('sensor.x')"))(recorded[0], other)
+    assert done.returncode == 2 and done.stdout.count("NEW unanswered") == 2, done.stdout + done.stderr
+
+
+def test_ticks_and_out(versions, recorded, tmp_path):  # noqa: F811
+    done = versions()(recorded[0], "--ticks", "12", "--out", tmp_path / "kept")
+    assert done.returncode == 0 and done.stdout.count(": 12 ticks, ") == 2, done.stdout + done.stderr
+    assert stat.S_IMODE((tmp_path / "kept").stat().st_mode) == 0o700
+    base, head = (tmp_path / "kept" / f"{recorded[0].name}-{side}.jsonl" for side in ("base", "head"))
+    assert base.read_bytes() == head.read_bytes() != b"" and stat.S_IMODE(base.stat().st_mode) == 0o600
+
+
+def test_a_wrong_command_is_not_exit_2(versions, recorded):  # noqa: F811
+    gate = versions()
+    for args, against in (((), ()), (("--allow", "sensor.phone"), ("--base", "HEAD")), (("--allow", "state x"), ("--self",)),
+                          ((), ("--base", "no-such-branch"))):
+        done = gate(recorded[0], *args, against=against)
+        assert done.returncode == 4 and done.stderr.startswith("cycle_gate: "), done.stderr
+
+
+# --- the comparison alone, on outputs made up here --- #
+
+
+def _compare(folder, base, head, *allow):
+    for name, lines in (("base", base), ("head", head)):
+        (folder / name).write_text("".join(json.dumps(line) + "\n" for line in lines))
+    return cycle_gate.Comparison([folder / "base", folder / "head"], [cycle_gate._pattern(text) for text in allow])
+
+
+def _state(i, entity, value="on"):
+    return {"i": i, "k": "state", "e": entity, "state": value}
+
+
+def test_the_ticks_are_lined_up_whatever_either_side_leaves_out(tmp_path):
+    same = [_state(1, "sensor.a"), _state(9, "sensor.a")]
+    found = _compare(tmp_path, [same[0], _state(3, "sensor.b"), same[1]], [same[0], _state(5, "sensor.c"), same[1]])
+    assert [(sign, line["i"]) for sign, line, _text in found.differ.first] == [("-", 3), ("+", 5)] and found.code() == 1
+
+
+def test_the_same_lines_in_another_order_or_number_differ(tmp_path):
+    a, b = _state(1, "sensor.a"), _state(1, "sensor.b")
+    assert [sign for sign, *_rest in _compare(tmp_path, [a, b], [b, a]).differ.first] == ["~"]
+    assert _compare(tmp_path, [a, b], [a, a, b]).differ.sorts == {"+ state sensor": 1}
+
+
+def test_the_help_says_what_the_key_of_every_kind_is():
+    said = _python(ROOT / "tools" / "cycle_gate.py", "--help").stdout
+    assert not [kind for kind in cycle_gate.SUBJECT if kind != "error" and f" {kind} <" not in said]
+
+
+def test_the_key_of_every_kind_and_what_the_screen_gets_of_it():
+    keys = {
+        "state sensor.robin_room": ({"k": "state", "e": "sensor.robin_room"}, "state sensor"),
+        "entity sensor.robin_room": ({"k": "entity", "op": "add", "e": "sensor.robin_room"}, "entity sensor"),
+        "event sextant_moved": ({"k": "event", "ev": "sextant_moved", "d": {}}, "event sextant_moved"),
+        "call notify.robins_phone": ({"k": "call", "domain": "notify", "service": "robins_phone", "d": {}}, "call notify"),
+        "issue dead_robin": ({"k": "issue", "op": "create", "id": "dead_robin"}, "issue"),
+        "signal sextant_update": ({"k": "signal", "n": "sextant_update", "sha": ""}, "signal sextant_update"),
+        "save sextant": ({"k": "save", "key": "sextant", "sha": ""}, "save sextant"),
+        "miss state person.robin": ({"k": "miss", "n": "state", "a": ["person.robin"]}, "miss state"),
+        'miss history person.robin 24.0 ["a","b"]': ({"k": "miss", "n": "history", "a": ["person.robin", 24.0, ["a", "b"]]}, "miss history"),
+        "miss history ('robin', [1])": ({"k": "miss", "n": "history", "a": "('robin', [1])"}, "miss history"),
+        "untapped states.get person.robin": ({"k": "untapped", "what": "states.get person.robin"}, "untapped states.get"),
+        "error cycle": ({"k": "error", "where": "cycle", "what": "robin"}, "error cycle"),
+    }
+    assert {line["k"] for line, _shown in keys.values()} == set(cycle_gate.SUBJECT)
+    for key, (line, shown) in keys.items():
+        assert (cycle_gate._key(line), cycle_gate._nameless(line)) == (key, shown)
+
+
+def test_a_pattern_is_the_whole_key_with_only_a_star_special(tmp_path):
+    base = [_state(1, "sensor.a"), _state(1, "sensor.ab"), {"i": 1, "k": "miss", "n": "history", "a": [["a"]]}]
+    excused = lambda *allow: _compare(tmp_path, base, [], *allow).excused  # noqa: E731
+    assert excused("state sensor.a", "state sensor.a*", "state sensorxa", 'miss history ["a"]') == {
+        "state sensor.a": [1, 0], "state sensor.a*": [2, 0], "state sensorxa": [0, 0], 'miss history ["a"]': [1, 0]}
+    for wrong in ("*", "stat* sensor.a", "error cycle", "state", "state "):
+        with pytest.raises(argparse.ArgumentTypeError):
+            cycle_gate._pattern(wrong)
+
+
+def test_asking_more_often_is_new_and_less_often_is_not(tmp_path):
+    def asked(n):
+        return [{"i": 1, "k": "untapped", "what": "states.get x"}, {"i": None, "k": "untapped", "what": "states.get x", "n": n}]
+    assert _compare(tmp_path, asked(3), asked(5)).code() == 2
+    fewer = _compare(tmp_path, asked(5), asked(3))
+    assert fewer.code() == 0 and len(fewer.gone) == 2
+
+
+def test_against_itself_a_question_has_to_be_the_same_too(tmp_path):
+    found = _compare(tmp_path, [{"i": 1, "k": "miss", "n": "state", "a": ["x"]}], [])
+    assert found.code() == 0
+    assert cycle_gate.Comparison([tmp_path / "base", tmp_path / "head"], strict=True).code() == 1
+
+
+def test_ticks_out_of_order_are_not_compared(tmp_path):
+    with pytest.raises(ValueError):
+        _compare(tmp_path, [_state(2, "sensor.a"), _state(1, "sensor.a")], [])
