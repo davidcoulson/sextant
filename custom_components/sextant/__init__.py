@@ -1329,6 +1329,7 @@ TUNING_SPEC = {
     # nothing about positioning changes, and position_timeout still decides
     # when the thing leaves the map altogether.
     "stale_after_secs": (120.0, float, 15.0, 3600.0),
+    "nearest_proxy_secs": (120.0, float, 0.0, 3600.0),   # the nearest-proxy sensor's hold (_publish_nearest_proxy); 0 = off
     # How long a restart may take and still be resumed rather than started
     # cold (see runtime.py). Past it only each thing's last sighting is kept.
     "restore_state_secs": (runtime_mod.DEFAULT_MAX_AGE_SECS, float, 0.0, 86400.0),
@@ -4642,7 +4643,7 @@ def _forget_thing_state(ent, keep_sighting=False):
     purpose (ws_thing_forget) that memory is the point, and its radar pin,
     robot and error bookkeeping go too."""
     tables = [_kf_position_state, _zone_state, _cross_state, _shut_in, _let_out, _door_out, _held_out, _worn_read, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state, _anchor_heard, _floor_probability,
-              _floor_probability_at, _floor_challenge, _floor_dark_cycles, _floor_since, _floor_arrived, _arrivals, _nearest_proxy]
+              _floor_probability_at, _floor_challenge, _floor_dark_cycles, _floor_since, _floor_arrived, _arrivals, _nearest_proxy, _nearest_proxy_challenge]
     if not keep_sighting:
         tables += [_last_seen, _presence_published, _radar_still, _radar_last_pin, _robot_state, _thing_error_counts]
     for table in tables:
@@ -5122,6 +5123,7 @@ def update_sextant_sensor_state(hass, entity_id, state, attributes=None, now=Non
 # Another proxy takes "nearest" only when this much closer, so two level ones don't swap every cycle.
 NEAREST_PROXY_SHARE = 0.8
 _nearest_proxy = {}   # thing -> the proxy last picked: its address, or the slug when it has none
+_nearest_proxy_challenge = {}   # thing -> (the proxy picked over the held one, since when)
 _proxy_names = {}     # address -> Bermuda's name for it, refreshed with the identities
 
 def _publish_nearest_proxy(hass, eids):
@@ -5139,10 +5141,22 @@ def _publish_nearest_proxy(hass, eids):
         last = _nearest_proxy.get(thing)
         if last in heard and heard[best]["distance"] > heard[last]["distance"] * NEAREST_PROXY_SHARE:
             best = last
+        challenge = None
+        secs = _tuning(eids["data"], "nearest_proxy_secs")
+        if secs > 0 and last in heard and best != last:
+            now, challenge = time.time(), _nearest_proxy_challenge.get(thing)
+            if not challenge or challenge[0] != best:
+                challenge = (best, now)
+            if now - challenge[1] >= secs:
+                challenge = None
+            else:
+                best = last
+        _nearest_proxy_challenge[thing] = challenge
         _nearest_proxy[thing] = best
         name = _proxy_names.get(best.lower()) or heard[best]["entity_id"]
     else:
         _nearest_proxy.pop(thing, None)
+        _nearest_proxy_challenge.pop(thing, None)
     update_sextant_sensor_state(hass, f"sensor.{thing}_sextant_nearest_proxy", name)
 
 
