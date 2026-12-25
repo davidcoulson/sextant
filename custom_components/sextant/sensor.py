@@ -679,7 +679,8 @@ def cleanup_legacy_sextant_states(hass):
     legacy_state_ids = [
         entity_id
         for entity_id in world.entity_ids(hass, "sensor", "_sextant_")
-        if is_legacy_sextant_entity_id(entity_id)
+        # One still in the registry is an entry the clean-up above keeps: its state is not ours to remove.
+        if is_legacy_sextant_entity_id(entity_id) and er.async_get(hass).async_get(entity_id) is None
     ]
     for entity_id in legacy_state_ids:
         _LOGGER.info("Removing legacy Sextant state: %s", entity_id)

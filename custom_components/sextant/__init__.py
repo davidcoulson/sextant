@@ -12371,14 +12371,18 @@ def _names_toybox(config) -> bool:
 
 
 async def _used_toybox(hass) -> bool:
-    """Whether this house used what moved: a cat has activity points (the panel showed its place on the board), a
+    """Whether this house used what moved: the panel showed a cat's place on the board, a
     dashboard resource names the core's old cat board file, or a storage-mode dashboard one of _TOYBOX_SIGNS.
 
     Not the two sensors' registry entries: every house had those, used or not. Not seen: a YAML-mode dashboard, and
     an automation, script or template that reads one of the two sensors."""
     layout = get_layout(hass)
-    classes = (layout.get("thing_classes") or {}) if isinstance(layout, dict) else {}
-    if any(cls == "cat" and _cat_activity.get(slug) for slug, cls in classes.items()):
+    layout = layout if isinstance(layout, dict) else {}
+    owners, week_ago = layout.get("thing_owners") or {}, time.time() - activity_mod.KEEP_S
+    # The panel's pop-up looked the pet's person slug up among the board's things: only a cat whose thing has its
+    # person's slug had its points shown there. And points within the board's week, not "0 pts" or old buckets.
+    if any(cls == "cat" and owners.get(slug) == f"person.{slug}" and any(float(hour) > week_ago for hour in _cat_activity.get(slug) or ())
+           for slug, cls in (layout.get("thing_classes") or {}).items()):
         return True
     lovelace = hass.data.get("lovelace")
     try:

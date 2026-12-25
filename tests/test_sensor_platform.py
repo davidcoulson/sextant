@@ -364,9 +364,13 @@ def test_the_legacy_clean_up_takes_only_the_core_s_own_old_entries(tmp_path, mon
     ours = reg.add("sensor.den_den_sextant_room", unique_id="sextant_holiday")
     theirs = reg.add("sensor.cats_cats_sextant_floor", platform=ADDON_TOYBOX, unique_id="sextant_cat_activity")
     other = reg.add("sensor.a_a_sextant_zone", platform="template", unique_id="x")
+    hass.states.states.update(dict.fromkeys(["sensor.cat_cat_sextant_room", "sensor.gone_gone_sextant_room",
+                                             "sensor.cats_cats_sextant_floor", "sensor.a_a_sextant_zone"], "x"))
     added, add = _added()
     run(sn.async_setup_entry(hass, None, add))
     assert legacy not in reg.entities.values()
+    # The states go with the entries removed, and where there is no entry at all; never the state of one that is kept.
+    assert {e for e in hass.states.states if e.endswith(("_room", "_floor", "_zone"))} == {"sensor.cats_cats_sextant_floor", "sensor.a_a_sextant_zone"}
     assert reg.async_get("sensor.sextant_holiday") is ours, "kept, and given its fixed id back"
     assert reg.async_get("sensor.cats_cats_sextant_floor") is theirs and reg.async_get("sensor.a_a_sextant_zone") is other
 

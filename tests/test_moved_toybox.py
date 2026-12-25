@@ -118,14 +118,18 @@ def test_resources_that_cannot_be_listed_do_not_hide_a_dashboard_s_sign(home):
     assert _start(home) is not None
 
 
-@pytest.mark.parametrize("classes, points, told", [
-    ({"leela_tag": "cat"}, {"leela_tag": {"3600": 2.5}}, True),    # the panel's history showed her place on the board
-    ({"leela_tag": "cat"}, {"leela_tag": {}}, False),              # a collar that sends no motion: nothing was shown
-    ({"rex_tag": "dog"}, {"rex_tag": {"3600": 2.5}}, False),       # the board was the cats'
+@pytest.mark.parametrize("thing, owner, points, told", [
+    # The panel's pop-up for a pet looked its person's slug up among the board's things: shown only where the two are one.
+    ("leela", "person.leela", {"3600": 2.5}, True),
+    ("leela_tag", "person.leela", {"3600": 2.5}, False),   # a tag of another name: the panel never showed her points
+    ("leela", None, {"3600": 2.5}, False),                 # nobody's: no pop-up
+    ("leela", "person.leela", {}, False),                  # a collar that sends no motion: only ever "0 pts"
+    ("leela", "person.leela", {"-999999": 2.5}, False),    # points older than the board's week, never pruned since
 ])
-def test_a_cat_with_activity_points_is_a_sign_without_any_dashboard(home, monkeypatch, classes, points, told):
-    run(st.save_layout(home.hass, {"thing_classes": classes}))
-    monkeypatch.setattr(sextant, "_cat_activity", points)
+def test_a_cat_whose_points_the_panel_showed_is_a_sign_without_any_dashboard(home, monkeypatch, thing, owner, points, told):
+    run(st.save_layout(home.hass, {"thing_classes": {thing: "cat", "rex": "dog"}, "thing_owners": {thing: owner, "rex": "person.rex"}}))
+    monkeypatch.setattr(sextant, "_cat_activity", {thing: points, "rex": {"3600": 9.0}})
+    monkeypatch.setattr(sextant.time, "time", lambda: 7200.0)
     assert (_start(home) is not None) is told
 
 
