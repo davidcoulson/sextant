@@ -43,40 +43,48 @@ def test_nearest_proxy_name_and_hold(monkeypatch):
 
 
 def _held(monkeypatch, secs=None):
-    """cycle(t, proxy=metres, ...) -> what the sensor says at second t."""
+    """cycle(t, proxy=metres, ...) -> what the sensor says at second t; until= repeats it every 4 s up to then."""
     said = []
     monkeypatch.setattr(core, "update_sextant_sensor_state", lambda hass, entity, state: said.append(state))
     for table in ("_nearest_proxy", "_nearest_proxy_challenge", "_proxy_names"):
         monkeypatch.setattr(core, table, {})
     tuning = {} if secs is None else {"nearest_proxy_secs": secs}
 
-    def cycle(t, **metres):
-        monkeypatch.setattr(core.time, "time", lambda: 1000.0 + t)
+    def cycle(t, until=None, **metres):
         receivers = [{"entity_id": s, "distance": d} for s, d in metres.items()]
-        core._publish_nearest_proxy(None, {"entity": "cat", "data": {"floor": [{"receivers": receivers}], "tuning": tuning}})
+        for at in [t] if until is None else [*range(t, until, 4), until]:
+            monkeypatch.setattr(core.time, "monotonic", lambda: 1000.0 + at)
+            core._publish_nearest_proxy(None, {"entity": "cat", "data": {"floor": [{"receivers": receivers}], "tuning": tuning}})
         return said[-1]
 
     return cycle
 
 
-def test_another_proxy_takes_over_only_after_the_hold(monkeypatch):
-    cycle = _held(monkeypatch)
+@pytest.mark.parametrize(("setting", "secs"), [(None, 120), (30, 30)])
+def test_another_proxy_takes_over_only_after_the_hold(monkeypatch, setting, secs):
+    cycle = _held(monkeypatch, setting)
     assert cycle(0, hall=2.0, porch=3.0) == "hall"      # a first pick is immediate
-    assert cycle(10, hall=2.0, porch=1.4) == "hall"
-    assert cycle(129, hall=2.0, porch=1.4) == "hall"    # 119 s
-    assert cycle(130, hall=2.0, porch=1.4) == "porch"   # 120 s
-    assert cycle(131, hall=1.4, porch=2.0) == "porch"   # the way back waits too
+    assert cycle(10, until=9 + secs, hall=2.0, porch=1.4) == "hall"
+    assert cycle(10 + secs, hall=2.0, porch=1.4) == "porch"
+    assert cycle(11 + secs, hall=1.4, porch=2.0) == "porch"   # the way back waits too
 
 
 @pytest.mark.parametrize("lapse", [{"hall": 2.0, "porch": 1.9}, {"hall": 2.0}, {"hall": 2.0, "porch": 1.4, "shed": 1.0}])
 def test_a_challenger_that_drops_out_starts_over(monkeypatch, lapse):
     cycle = _held(monkeypatch)
     cycle(0, hall=2.0)
-    cycle(10, hall=2.0, porch=1.4)
+    cycle(10, until=69, hall=2.0, porch=1.4)
     assert cycle(70, **lapse) == "hall"
-    assert cycle(71, hall=2.0, porch=1.4) == "hall"
-    assert cycle(190, hall=2.0, porch=1.4) == "hall"    # 119 s since it came back
+    assert cycle(71, until=190, hall=2.0, porch=1.4) == "hall"    # 119 s since it came back
     assert cycle(191, hall=2.0, porch=1.4) == "porch"
+
+
+def test_cycles_that_never_reach_the_sensor_start_the_challenger_over(monkeypatch):
+    cycle = _held(monkeypatch)
+    cycle(-1, hall=2.0)
+    cycle(0, hall=2.0, porch=1.4)
+    assert cycle(130, until=249, hall=2.0, porch=1.4) == "hall"
+    assert cycle(250, hall=2.0, porch=1.4) == "porch"
 
 
 def test_the_held_proxy_unheard_switches_at_once(monkeypatch):
@@ -92,8 +100,8 @@ def test_the_pick_after_a_silence_is_a_first_pick(monkeypatch):
     cycle(0, hall=2.0)
     cycle(10, hall=2.0, porch=1.4)
     assert cycle(20) == "unknown"
-    assert cycle(21, hall=2.0, porch=3.0) == "hall"
-    assert cycle(130, hall=2.0, porch=1.4) == "hall"    # the time before the silence does not count
+    assert "cat" not in core._nearest_proxy and "cat" not in core._nearest_proxy_challenge
+    assert cycle(21, hall=2.0, porch=1.4) == "porch"
 
 
 def test_no_hold_at_zero(monkeypatch):
@@ -109,7 +117,7 @@ def test_a_thing_gone_quiet_reads_unknown(monkeypatch):
     monkeypatch.setattr(core, "get_layout", lambda h: {"floor": []})
     monkeypatch.setattr(core, "apitricords", [{"ent": "cat", "updated": time.time() - 10_000}])
     monkeypatch.setattr(core, "_nearest_proxy", {"cat": "aa"})
-    monkeypatch.setattr(core, "_nearest_proxy_challenge", {"cat": ("bb", 0.0)})
+    monkeypatch.setattr(core, "_nearest_proxy_challenge", {"cat": ("bb", 0.0, 0.0)})
     asyncio.run(core.prune_stale_positions(make_hass()))
     assert said["sensor.cat_sextant_nearest_proxy"] == "unknown" and "cat" not in core._nearest_proxy
     assert "cat" not in core._nearest_proxy_challenge

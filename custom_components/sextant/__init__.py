@@ -5122,8 +5122,10 @@ def update_sextant_sensor_state(hass, entity_id, state, attributes=None, now=Non
 
 # Another proxy takes "nearest" only when this much closer, so two level ones don't swap every cycle.
 NEAREST_PROXY_SHARE = 0.8
+# A cycle with too few readings never reaches the sensor: a longer gap than this (cycles are 4 to 10 s apart) breaks a challenge.
+NEAREST_PROXY_GAP_S = 30.0
 _nearest_proxy = {}   # thing -> the proxy last picked: its address, or the slug when it has none
-_nearest_proxy_challenge = {}   # thing -> (the proxy picked over the held one, since when)
+_nearest_proxy_challenge = {}   # thing -> (the proxy picked over the held one, since when, last the pick)
 _proxy_names = {}     # address -> Bermuda's name for it, refreshed with the identities
 
 def _publish_nearest_proxy(hass, eids):
@@ -5144,9 +5146,9 @@ def _publish_nearest_proxy(hass, eids):
         challenge = None
         secs = _tuning(eids["data"], "nearest_proxy_secs")
         if secs > 0 and last in heard and best != last:
-            now, challenge = time.time(), _nearest_proxy_challenge.get(thing)
-            if not challenge or challenge[0] != best:
-                challenge = (best, now)
+            now, challenge = time.monotonic(), _nearest_proxy_challenge.get(thing)
+            unbroken = challenge and challenge[0] == best and now - challenge[2] <= NEAREST_PROXY_GAP_S
+            challenge = (best, challenge[1] if unbroken else now, now)
             if now - challenge[1] >= secs:
                 challenge = None
             else:
