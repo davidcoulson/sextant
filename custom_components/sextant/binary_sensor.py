@@ -22,8 +22,10 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import world
+from .api import calibration_yielded
 from .assist import expose
 from .calibration import get_calibration_state
+from .const import CALIBRATING_ENTITY_ID
 from .rooms import (CLASS_PREFIX, CLASS_SENSORS, HOUSE_ID, class_ids, floor_ids, ids_for, people_aggregate_ids, people_ids,
                     room_keys, spot_ids, spot_keys)
 from .storage import get_layout
@@ -35,7 +37,6 @@ PEOPLE_PREFIX = "sextant_room_people_"
 SPOT_PREFIXES = ("sextant_spot_occupancy_", "sextant_spot_people_")
 RESTORE_GRACE_S = 600.0
 CALIBRATING_CHECK = timedelta(seconds=5)
-CALIBRATING_ENTITY_ID = "binary_sensor.sextant_calibrating"
 
 
 class SextantCalibrating(BinarySensorEntity):
@@ -440,5 +441,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     prune_room_sensors(hass, layout)
     ensure_room_sensors(hass, layout)
     ensure_aggregate_sensors(hass, layout)
-    async_add_entities([SextantCalibrating(hass)])
+    # By entity id, for api.release_entities.
+    sensors = hass.data["sextant_binary_sensors"] = {} if calibration_yielded(hass) else {CALIBRATING_ENTITY_ID: SextantCalibrating(hass)}
+    async_add_entities(list(sensors.values()))
     return True

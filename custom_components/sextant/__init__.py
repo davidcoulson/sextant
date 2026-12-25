@@ -63,6 +63,7 @@ from .calibration import (
     _scanner_token,
     apply_corrections,
     async_cancel_calibration,
+    async_hand_over_calibration,
     async_restore_calibration_state,
     async_shutdown_calibration,
     async_start_auto_if_enabled,
@@ -99,7 +100,7 @@ from .storage import (
     save_layout,
 )
 from .const import BERMUDA_FEATURES, BERMUDA_URL, MIN_BERMUDA_FORK
-from .const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
+from .const import ACCURACY_ENTITY_ID, ADDON_CALIBRATION, ADDON_TOYBOX, CALIBRATING_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
 from . import history as history_mod
 from . import habits as habits_mod
 from . import bermuda_source
@@ -2710,7 +2711,7 @@ async def _cycle_once(hass):
     ):
         update_tracked_entities.last_selftest = now_ts
         try:
-            samples = {k: list(v) for k, v in get_calibration_state(hass).get("samples", {}).items()}
+            samples = _range_samples(hass)
             result = await hass.async_add_executor_job(run_selftest, hass, samples)
             state, attrs = _selftest_summary(result)
             update_sextant_sensor_state(hass, ACCURACY_ENTITY_ID, state, attrs)
@@ -10685,7 +10686,18 @@ def _register_calibration_services(hass) -> None:
     failure instead of a traceback in the log.
     """
 
+    async def _yielded(call: ServiceCall, name: str) -> bool:
+        """Whether this call was Sextant Calibration's to answer, and has been."""
+        if not api_mod.calibration_yielded(hass):
+            return False
+        if (handler := api_mod.service(hass, name)) is None:
+            raise HomeAssistantError("Sextant Calibration is not running. See Repairs.", translation_domain=DOMAIN, translation_key="calibration_not_running")
+        await handler(call)
+        return True
+
     async def _start(call: ServiceCall) -> None:
+        if await _yielded(call, "start_calibration"):
+            return
         try:
             await start_calibration(
                 hass, call.data["floor"], int(call.data.get("duration", 600))
@@ -10694,28 +10706,42 @@ def _register_calibration_services(hass) -> None:
             raise HomeAssistantError(str(err)) from err
 
     async def _cancel(call: ServiceCall) -> None:
-        await async_cancel_calibration(hass)
+        if await _yielded(call, "cancel_calibration"):
+            return
+        try:
+            await async_cancel_calibration(hass)
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
 
     async def _apply(call: ServiceCall) -> None:
+        if await _yielded(call, "apply_corrections"):
+            return
         cal = get_calibration_state(hass)
         floor = call.data.get("floor") or cal.get("floor")
         try:
             await apply_corrections(hass, cal, floor)
         except ValueError as err:
             raise HomeAssistantError(str(err)) from err
-        await save_calibration_state(hass)
+        await save_calibration_state(hass, cal)
 
     async def _reset(call: ServiceCall) -> None:
+        if await _yielded(call, "reset_corrections"):
+            return
         cal = get_calibration_state(hass)
         floor = call.data.get("floor") or cal.get("floor")
         try:
             await reset_corrections(hass, cal, floor)
         except ValueError as err:
             raise HomeAssistantError(str(err)) from err
-        await save_calibration_state(hass)
+        await save_calibration_state(hass, cal)
 
     async def _auto(call: ServiceCall) -> None:
-        await set_auto_calibration(hass, bool(call.data["enabled"]))
+        if await _yielded(call, "set_auto_calibration"):
+            return
+        try:
+            await set_auto_calibration(hass, bool(call.data["enabled"]))
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
 
     async def _heights(call: ServiceCall) -> None:
         """Write receiver mount heights through the layout store.
@@ -11345,7 +11371,7 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
     also drops the loaded modules and returns them. An add-on stays loaded,
     so what it keeps under its own domain is left to it.
     """
-    from .storage import LAYOUT_LOCK  # noqa: PLC0415
+    from .storage import LAYOUT_LOCK, LAYOUT_VERSION  # noqa: PLC0415
     await cycle_recorder.async_close(hass)   # a setup that failed was never unloaded, and its recording is still open
     # Under the layout lock, and with no await inside: a layout save still
     # in flight finishes first, instead of landing on the new code's state.
@@ -11353,7 +11379,8 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
         for key in [k for k in hass.data if str(k).startswith("sextant_")
                     and k not in ("sextant_views_registered", "sextant_stop_listeners", "sextant_reloading",
                                   "sextant_reload_blocked", cycle_recorder.LOCK, cycle_recorder.STOPS,
-                                  api_mod.AFTER_CYCLE,  # the add-ons stay loaded and register once
+                                  api_mod.AFTER_CYCLE, api_mod.REGISTERED,  # the add-ons stay loaded and register once
+                                  LAYOUT_VERSION,  # and may hold a version from before
                                   "sextant_started_requirements")  # installed only at a restart
                     and not any(k == addon or str(k).startswith(f"{addon}_") for addon in FAMILY[1:])]:
             hass.data.pop(key, None)
@@ -11946,8 +11973,13 @@ async def async_setup(hass, config):
         if first_setup:
             hass.bus.async_listen_once("homeassistant_stop", handle_homeassistant_stop)
 
-        await async_restore_calibration_state(hass)
-        await async_start_auto_if_enabled(hass)
+        if not api_mod.calibration_yielded(hass):
+            await async_restore_calibration_state(hass)
+        if not api_mod.calibration_yielded(hass):
+            await async_start_auto_if_enabled(hass)
+        else:
+            # The entry can have come during the restore: what was read is in the store, and is the add-on's.
+            hass.data.get(DOMAIN, {}).pop("calibration", None)
 
         _LOGGER.info("The Sextant integration is fully initialized")
 
@@ -12069,7 +12101,7 @@ async def async_unload_entry(hass: HomeAssistant, entry):
     hass.data.pop("sextant_initialized", None)
     hass.data.pop("sextant_sensors", None)
     hass.data.pop("sextant_add_entities", None)
-    for key in ("sextant_spot_sensors", "sextant_spot_keys", "sextant_class_sensors", "sextant_room_sensors", "sextant_room_people", "sextant_aggregate_sensors", "sextant_room_switches", "sextant_switch_add", "sextant_buttons", "sextant_button_add", "sextant_room_add", "sextant_room_keys", "sextant_room_unlinked",
+    for key in ("sextant_spot_sensors", "sextant_spot_keys", "sextant_class_sensors", "sextant_binary_sensors", "sextant_room_sensors", "sextant_room_people", "sextant_aggregate_sensors", "sextant_room_switches", "sextant_switch_add", "sextant_buttons", "sextant_button_add", "sextant_room_add", "sextant_room_keys", "sextant_room_unlinked",
                 # Kept, the person trackers were never added again after an options reload (2026-11-29).
                 "sextant_trackers", "sextant_tracker_add"):
         hass.data.pop(key, None)
@@ -12157,9 +12189,20 @@ async def async_setup_entry(hass, entry):
     def _check_addon_soon(addon: str, started: bool = False) -> None:
         entry.async_create_background_task(hass, _check_addon(hass, addon, started), f"sextant check {addon}")
 
+    async def _hand_over_calibration() -> None:
+        try:
+            await async_hand_over_calibration(hass)
+            # Its sensor too, as the add-on's release would take it: left loaded, its timer makes the core a state again.
+            await api_mod.SextantApi(hass).release_entities([CALIBRATING_ENTITY_ID])
+        except Exception as e:  # noqa: BLE001 - the run has ended; the add-on's release tries the save again
+            _LOGGER.warning("Sextant Calibration was added: %s", e)
+
     @callback
     def _on_entry_change(change, changed) -> None:
         """Any integration's config entry was added, removed or changed state."""
+        if change is ConfigEntryChange.ADDED and changed.domain == ADDON_CALIBRATION:
+            # Not left to its setup, which may fail before it releases the sensor: from now on nothing here stops the run.
+            entry.async_create_background_task(hass, _hand_over_calibration(), "sextant hand over calibration")
         if changed.domain in FAMILY[1:]:
             if changed.state is ConfigEntryState.LOADED:
                 waited.discard(changed.entry_id)
@@ -12184,6 +12227,8 @@ async def async_setup_entry(hass, entry):
 
     # Before the platforms: the sensor platform asks what the add-ons own, and must hear of one removed after that.
     entry.async_on_unload(async_dispatcher_connect(hass, config_entries.SIGNAL_CONFIG_ENTRY_CHANGED, _on_entry_change))
+    if api_mod.calibration_yielded(hass):   # added before this listened: the first set-up may have started a run
+        await _hand_over_calibration()
     # (the sensor platform removes legacy duplicated-name entities as it sets up)
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_update_options))
@@ -12920,6 +12965,14 @@ def _range_misfit_m(pts, x, y, scale):
     return float(np.median([abs(math.hypot(px - x, py - y) - pr) for px, py, pr, _slant in pts])) / scale
 
 
+def _range_samples(hass) -> dict[str, list[float]]:
+    """{"tx|rx": [metres, ...]}, the measured ranges between the proxies, as copies: Sextant Calibration's when it
+    has an entry (none while it is not running), else the core's own. Call it on the event loop."""
+    if api_mod.calibration_yielded(hass):
+        return api_mod.range_window(hass) or {}
+    return {k: list(v) for k, v in get_calibration_state(hass).get("samples", {}).items()}
+
+
 def run_selftest(hass, samples=None, corrections=None, floors=None):
     """Leave-one-out receiver self-localization accuracy against known positions.
 
@@ -12949,7 +13002,7 @@ def run_selftest(hass, samples=None, corrections=None, floors=None):
         wanted = {str(f) for f in floors}
         receivers = {slug: r for slug, r in receivers.items() if str(r["floor"]) in wanted}
     if samples is None:
-        samples = get_calibration_state(hass).get("samples", {})
+        samples = _range_samples(hass)
 
     def _measured_m(target, rx):
         # The live thing sees the beacon (target) transmit and a receiver hear
@@ -13132,7 +13185,7 @@ async def async_run_selftest(hass):
     """run_selftest on the current calibration samples, off the event loop.
     The sample deques are snapshotted HERE (on the loop) before handing to
     the executor, so iterating them off-thread can't race calibration's ingest."""
-    samples = {k: list(v) for k, v in get_calibration_state(hass).get("samples", {}).items()}
+    samples = _range_samples(hass)
     return await hass.async_add_executor_job(run_selftest, hass, samples)
 
 

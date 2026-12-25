@@ -27,7 +27,7 @@ from importlib import import_module
 import voluptuous as vol
 from homeassistant.components import websocket_api
 
-from . import bermuda_source, kpi, layout_check
+from . import api, bermuda_source, kpi, layout_check
 from . import history as history_mod
 from .const import PROBE_BEACON_UUID
 from . import fingerprint as fingerprint_mod
@@ -1046,10 +1046,28 @@ async def ws_history_clear(hass, connection, msg):
 # --- calibration, self-test, receivers ------------------------------------------
 
 
+async def _calibration_yielded(hass, connection, msg) -> bool:
+    """Whether this command was Sextant Calibration's to answer, and has been."""
+    if not api.calibration_yielded(hass):
+        return False
+    if (handler := api.command(hass, msg["type"])) is None:
+        _error(connection, msg, "Sextant Calibration is not running. See Repairs.")
+        return True
+    try:
+        payload = await handler(hass, msg)
+    except ValueError as e:   # a refusal, as from the core's own
+        _error(connection, msg, e)
+    else:
+        connection.send_result(msg["id"], payload)
+    return True
+
+
 @websocket_api.websocket_command({vol.Required("type"): "sextant/calibration/status"})
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_calibration_status(hass, connection, msg):
+    if await _calibration_yielded(hass, connection, msg):
+        return
     from .calibration import _status_payload, get_calibration_state  # noqa: PLC0415
 
     connection.send_result(msg["id"], _status_payload(get_calibration_state(hass)))
@@ -1065,6 +1083,8 @@ async def ws_calibration_status(hass, connection, msg):
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_calibration_action(hass, connection, msg):
+    if await _calibration_yielded(hass, connection, msg):
+        return
     from .calibration import async_calibration_action  # noqa: PLC0415
 
     try:
@@ -1858,14 +1878,14 @@ async def ws_advice(hass, connection, msg):
     and per floor the predicted-error map with its measured bad squares (sextant.error_map)."""
     from . import error_map, person_log  # noqa: PLC0415
     from .advice import advise, room_usage  # noqa: PLC0415
-    from .calibration import _build_receiver_map, _true_distance_m, get_calibration_state, solve_snapshot  # noqa: PLC0415
+    from .calibration import _build_receiver_map, _true_distance_m  # noqa: PLC0415
 
     core = _core()
     layout = get_layout(hass)
     if not isinstance(layout, dict) or not layout.get("floor"):
         return _error(connection, msg, "No floor plan yet: add a floor and place proxies first")
-    snap = solve_snapshot(get_calibration_state(hass))
-    selftest = await hass.async_add_executor_job(core.run_selftest, hass, snap["samples"])
+    samples = core._range_samples(hass)
+    selftest = await hass.async_add_executor_job(core.run_selftest, hass, samples)
     unplaced = _unplaced_scanners(hass, layout)
     # shortcut: every request reads the person log's whole window, in the executor with the rest: about 30,000 lines
     # (12 MB) a person for 48 hours at a six-second cycle, some 3 s for twelve; keep a sum per hour file if that gets slow.
@@ -1892,7 +1912,7 @@ async def ws_advice(hass, connection, msg):
         # empty after a restart with Auto off, and one floor after a manual run.
         fade, truth = core._close_fade_params(layout), {"receivers": _build_receiver_map(layout)}
         pairs = []
-        for key, vals in snap["samples"].items():
+        for key, vals in samples.items():
             tx, _, rx = key.partition("|")
             true_m = _true_distance_m(truth, tx, rx)
             if true_m:

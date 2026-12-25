@@ -435,6 +435,7 @@ reload_code:
           options:
             - sextant
             - sextant_pets_toybox
+            - sextant_calibration
 
 record_cycles:
   name: Record cycles
