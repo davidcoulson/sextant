@@ -1,5 +1,6 @@
 """What setup registers with the core, and what an unload takes back."""
 import asyncio
+import time
 import types
 
 import pytest
@@ -9,7 +10,6 @@ import sextant_calibration as addon
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from house import layout
 from sextant import api
-from sextant import calibration as core_cal
 from sextant import storage as st
 from sextant_calibration import calibration
 from sextant_calibration.const import DOMAIN, MIN_SEXTANT, STORE_KEY
@@ -100,7 +100,8 @@ def test_setup_answers_both_commands_all_five_services_and_the_window(tmp_path):
 
 def test_the_window_the_core_saved_is_the_one_the_add_on_starts_with(tmp_path):
     house = _placed(tmp_path, make=_with_sensor)
-    core_cal.get_calibration_state(house.hass)["samples"] = dict(SAMPLES)
+    # As the core saved its window when it handed calibration over (Sextant before 2026.12.26).
+    house.hass._store_backing[STORE_KEY] = {"saved_at": time.time(), "results": {}, "applied": {}, "samples": dict(SAMPLES)}
     run(_set_up(house))
     assert calibration.window(house.hass) == SAMPLES
     assert len(SAMPLES) == 20 and {len(values) for values in SAMPLES.values()} == {12}

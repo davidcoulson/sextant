@@ -416,28 +416,3 @@ test("without a floor picked it is the run's floor, else the layout's first", as
   await p.el._poll();
   assert.equal(p.el._calFloor, "Second");
 });
-
-// The core still has its own page: the two must agree until it drops it (then this test goes with it).
-test("the page is the core's own, in every state", async () => {
-  await import(new URL("sextant-health.js", CORE));
-  const theirs = defined.get("sextant-health");
-  defined.delete("sextant-calibration-tab");
-  const mine = defined.get(await tab.load({ lit, ui }));
-  const now = Date.now() / 1000;
-  mock.timers.enable({ apis: ["Date"], now: now * 1000 });
-  try {
-    const drawn = (Page, cal, floor, busy) => drawnText(Object.assign(Object.create(Page.prototype, Object.fromEntries(
-      ["hass", "data", "floor", "section", "_cal", "_busy", "_calDuration"].map((k) => [k, { writable: true }]))),
-    { hass: {}, data: DATA, floor, section: "calibration", _cal: cal, _busy: busy, _calDuration: 600 }).render());
-    const decided = (action) => ({ auto_decisions: { Ground: { action, reason: "why" } } });
-    const states = [null, IDLE, { ...IDLE, error: "it broke" }, { ...IDLE, state: "sampling", seconds_left: 90 },
-      { ...IDLE, mode: "auto", state: "sampling", started_at: now - 60, first_solve_after: 600 },
-      { ...IDLE, mode: "auto", started_at: now - 9000, last_solved_at: now - 60, results: { Ground: BAD, Second: RESULT }, ...decided("apply") },
-      { ...IDLE, results: { Ground: RESULT }, ...decided("revert") }, { ...IDLE, results: { Ground: BAD }, ...decided("hold") }];
-    for (const cal of states) for (const floor of ["Ground", "Second", null]) for (const busy of [null, "solve"]) {
-      // The add-on's own: it offers Apply only for the results its status lists. The core's page offers it for any.
-      assert.equal(drawn(mine, cal && { ...cal, appliable: Object.keys(cal.results) }, floor, busy), drawn(theirs, cal, floor, busy));
-    }
-    assert.match(drawn(mine, states[5], "Ground", null), /would not help/);
-  } finally { mock.timers.reset(); }
-});
