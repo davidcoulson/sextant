@@ -18,16 +18,17 @@ A line's key is its kind, a space, and what it is about:
     signal <signal>          save <store key>
     miss <reader> <its arguments, a space between; one that is not text as JSON>
     untapped <what was asked> <its arguments that are text>
-A pattern is a whole key, where * stands for any text; its kind is written out. No pattern excuses an `error` line.
+    absent <tick or push>    (one of the recording that this side's code does not have)
+A pattern is a whole key, where * stands for any text; its kind is written out. No pattern excuses an engine error.
     --allow "state sensor.robin_old"    --allow "miss entries.addon sextant_new"
 A pattern that excused nothing in any of the recordings fails: take it out of the command.
 
 The outputs hold where real people were. The screen gets each differing line's tick, kind and entity domain or reader;
 the lines themselves only with --show-values. The outputs are deleted at the end unless --out names a folder for them.
 
-Exit 0: nothing differs. 1: something published differs, the engine logged an error on either side, or (when nothing
+Exit 0: nothing differs. 1: something published differs, an engine error or an absent tick on either side, or (when nothing
 else is wrong) a pattern is unused. 2: this checkout has questions the base does not, and all else is well. 4: no
-verdict, because a run was refused, failed or was killed, nothing was published, or the command is wrong.
+verdict, because a run was refused, failed, was killed or stopped before the recording's end, nothing was published, or the command is wrong.
 Run it as the tests are run: Python 3.14, with requirements_test.txt.
 """
 from __future__ import annotations
@@ -54,15 +55,24 @@ SIDES = ("base", "head")   # the head is this checkout
 QUESTIONS = ("miss", "untapped")
 # Kind -> where a line of it says what it is about. A `call` and a `miss` say it in two fields (_key).
 SUBJECT = {"state": "e", "entity": "e", "event": "ev", "issue": "id", "signal": "n", "save": "key",
-           "untapped": "what", "error": "where", "call": None, "miss": None}
+           "untapped": "what", "error": "where", "absent": "where", "call": None, "miss": None}
 SHOWN = 20
+# The runner's words for a tick or push the code does not have (cycle_run._play). It writes them as an `error` line.
+ABSENT = ("this code has no tick of that name", "this code has no push of that name")
+# What the runner itself writes last on its screen; the first only once it has played to the end.
+FINISHED = re.compile(r"(\d+) ticks, \d+ s, \d+ misses\. Lines: .+")
+RUNNER_SAYS = re.compile(rf"{FINISHED.pattern}|Seconds: .+ Most memory: \d+ MB|cycle_run: .+|cycle_run failed: \w+ at \S+:\d+")
 
 
 # --- a line --------------------------------------------------------------- #
 
 
+def _kind(line: dict) -> str:
+    return "absent" if line["k"] == "error" and line["what"] in ABSENT else line["k"]
+
+
 def _key(line: dict) -> str:
-    kind = line["k"]
+    kind = _kind(line)
     if kind == "call":
         about = f"{line['domain']}.{line['service']}"
     elif kind == "miss":   # its arguments are one text when they could not be told apart (cycle_log.Reader._miss)
@@ -132,7 +142,7 @@ class Comparison:
     with `strict` a question has to be the same as anything else."""
 
     def __init__(self, outputs, patterns=(), strict: bool = False):
-        self.kinds, self.errors = Counter(), Counter()
+        self.kinds, self.left_out, self.errors = Counter(), Counter(), Counter()
         self.differ, self.new, self.gone = Found(), Found(), Found()
         self.excused = {text: [0, 0] for text, _regex in patterns}
         both = heapq.merge(*(_by_tick(path, side) for side, path in enumerate(outputs)), key=lambda part: part[:2])
@@ -140,19 +150,20 @@ class Comparison:
             said, asked, lines_of = ([], []), (Counter(), Counter()), {}
             for _tick_, side, lines in parts:
                 for line, text in lines:
-                    key = _key(line)
+                    key, kind = _key(line), _kind(line)
                     if excuses := [name for name, regex in patterns if regex.fullmatch(key)]:
+                        self.left_out[kind] += 1
                         for name in excuses:
                             self.excused[name][side] += 1
-                    elif line["k"] in QUESTIONS and not strict:
+                    elif kind in QUESTIONS and not strict:
                         lines_of.setdefault(key, (line, text))
-                        asked[side][key] += line.get("n", 1) if line["k"] == "untapped" else 1
+                        asked[side][key] += line.get("n", 1) if kind == "untapped" else 1
                     else:
                         lines_of[text] = line, text
                         said[side].append(text)
-                        self.kinds[line["k"]] += 1
+                        self.kinds[kind] += 1
                         if line["k"] == "error":
-                            self.errors[f"{SIDES[side]}: {line['where']}"] += 1
+                            self.errors[f"{'ENGINE ERRORS' if kind == 'error' else 'NOT IN THE CODE'}, {SIDES[side]}: {line['where']}"] += 1
             for found, more, less in ((self.new, 1, 0), (self.gone, 0, 1)):
                 for key, n in (asked[more] - asked[less]).items():
                     found.add("+" if more else "-", *lines_of[key], n)
@@ -169,12 +180,12 @@ class Comparison:
 
     def text(self, values: bool):
         yield "Compared, both sides together: " + ", ".join(f"{self.kinds[kind]} {kind}" for kind in SUBJECT if self.kinds[kind])
-        if never := [kind for kind in SUBJECT if not self.kinds[kind] and kind not in (*QUESTIONS, "error")]:
+        if never := [kind for kind in SUBJECT if not self.kinds[kind] + self.left_out[kind] and kind not in (*QUESTIONS, "error", "absent")]:
             yield f"This recording says nothing about: {', '.join(never)}"
         for name, (base, head) in self.excused.items():
             yield f"Excused by {name!r}: {base} on the base, {head} on this checkout"
         for where, n in sorted(self.errors.items()):
-            yield f"ENGINE ERRORS, {where}: {n}"
+            yield f"{where}: {n}"
         for title, found in (("DIFFERENT lines (- base only, + this checkout only, ~ in another order)", self.differ),
                              ("NEW unanswered questions of this checkout", self.new),
                              ("Unanswered questions this checkout no longer asks (not a failure)", self.gone)):
@@ -197,6 +208,7 @@ def _base_code(ref: str, to: str) -> str:
     commit = subprocess.run([*git, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"], capture_output=True, text=True)
     if commit.returncode:
         raise Refused(f"--base {ref}: no such commit here")
+    print(f"base: {ref} is {commit.stdout[:12]}")
     packed = os.path.join(to, "base.tar")
     # From the root of the repository, wherever this is run.
     if (subprocess.run([*git, "archive", "-o", packed, commit.stdout.strip(), "custom_components"]).returncode
@@ -226,35 +238,49 @@ def _run_both(recording: str, codes, options, folder: str, work: str) -> list:
             if run.poll() is None:
                 run.kill()
             run.wait()
+    played = []
     for side, screen, code in zip(SIDES, screens, ended):
         with open(screen) as f:
-            for line in f.readlines()[-2:]:   # the runner's own count and times, or why it was refused: nothing of the house
-                print(f"{side}: {line.rstrip()}")
+            said = [line.rstrip("\n") for line in f.readlines()[-2:]]
+        for line in said:
+            if RUNNER_SAYS.fullmatch(line):   # its count and times, or why it was refused. Anything else may name the house
+                print(f"{side}: {line}")
         if code not in (None, 0, 3):
             raise Refused(f"the {side} run was killed by signal {-code}" if code < 0 else
                           f"the {side} run was refused" if code == 2 else f"the {side} run failed (exit {code})")
+        # Its exit code alone is no proof: whatever ends the process from inside a tick may say 0.
+        if code is not None:
+            played += [ended_at[1] for line in said if (ended_at := FINISHED.fullmatch(line))] or [None]
+    for side, ticks in zip(SIDES, played):
+        if ticks is None:
+            raise Refused(f"the {side} run did not reach the end of the recording")
+    if len(set(played)) > 1:
+        raise Refused("the two runs played different numbers of ticks")
     return outputs
 
 
 def gate(args, work: str) -> int:
+    if args.out and len({Path(recording).resolve().name for recording in args.recordings}) < len(args.recordings):
+        raise Refused("--out: two recordings have the same name, and so would their outputs")
     folder = args.out or work
     os.makedirs(folder, mode=0o700, exist_ok=True)
     codes = [None if args.self else _base_code(args.base, work), None]
     options = [] if args.ticks is None else ["--ticks", str(args.ticks)]
-    results, excused = set(), Counter()
+    results, excused, left_out = set(), Counter(), 0
     for recording in args.recordings:
         print(f"== {recording}", flush=True)
         found = Comparison(_run_both(recording, codes, options, folder, work), args.allow, strict=args.self)
-        if not found.kinds and not any(map(any, found.excused.values())):
+        if not found.kinds and not found.left_out:
             raise Refused("neither run published anything: nothing was compared")
         print("\n".join(found.text(args.show_values)), flush=True)
         excused.update({name: sum(counts) for name, counts in found.excused.items()})
+        left_out += found.left_out.total()
         results.add(found.code())
     unused = [name for name, _regex in args.allow if not excused[name]]
     for name in unused:
         print(f"UNUSED: --allow {name!r} excused nothing")
     code = next((code for code in (1, 2) if code in results), 1 if unused else 0)
-    print(("Nothing published differs" if not results - {0, 2} else "FAILED") + f": exit {code}")
+    print(("FAILED" if code == 1 else "Nothing published differs" + (f" apart from {left_out} excused lines" if left_out else "")) + f": exit {code}")
     return code
 
 
@@ -268,11 +294,13 @@ def main() -> int:
     parser.add_argument("--allow", action="append", default=[], type=_pattern, metavar="pattern", help="leave out the lines whose key matches (above)")
     parser.add_argument("--ticks", type=int, help="stop both runs after this many ticks and pushes")
     parser.add_argument("--show-values", action="store_true", help="print the differing lines whole: they say where people were")
-    parser.add_argument("--out", metavar="folder", help="keep the outputs here, as <recording>-base.jsonl and -head.jsonl")
+    parser.add_argument("--out", metavar="folder", help="keep the outputs here, as <recording>-base.jsonl and -head.jsonl, with what each run said (.screen)")
     args = parser.parse_args()
     if args.self and args.allow:
         parser.error("--self excuses nothing: leave out --allow")
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # so that the runs are stopped and the outputs deleted
+    for ends in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(ends) is not signal.SIG_IGN:   # nohup
+            signal.signal(ends, lambda number, _frame: sys.exit(128 + number))   # so that the runs are stopped and the outputs deleted
     try:
         with tempfile.TemporaryDirectory(prefix="cycle_gate_") as work:
             return gate(args, work)

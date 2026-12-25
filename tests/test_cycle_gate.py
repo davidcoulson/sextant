@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import time
 
 import pytest
 
-from test_cycle_run import ROOT, _engine_copy, _python, recorded  # noqa: F401 - the last is a fixture
+from test_cycle_run import ROOT, _engine_copy, _python, _rewritten, recorded  # noqa: F401 - the last is a fixture
 import cycle_gate  # isort: skip - tools/ is on the path from test_cycle_run on
 
 # After each cycle, one more thing.
@@ -62,6 +63,12 @@ def versions(tmp_path):
 
 def _each_cycle(code):
     return AFTER.format(code)
+
+
+def test_the_commit_compared_with_is_said(versions, recorded):  # noqa: F811
+    gate = versions()
+    commit = subprocess.run(["git", "-C", gate.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+    assert f"base: HEAD is {commit[:12]}\n" in gate(recorded[0], "--ticks", "12").stdout
 
 
 def test_two_runs_of_the_same_code_pass(versions, recorded):  # noqa: F811
@@ -177,6 +184,42 @@ def test_a_run_that_did_not_finish_gives_no_verdict(versions, recorded, base, ar
     assert done.returncode == 4 and why in done.stderr and "Nothing published differs" not in done.stdout, done.stdout + done.stderr
 
 
+@pytest.mark.parametrize("both", [True, False])
+def test_a_run_that_stops_early_and_says_all_is_well_gives_no_verdict(versions, recorded, both):  # noqa: F811
+    stops = _each_cycle("""_more.n = getattr(_more, 'n', 0) + 1
+    if _more.n == 5: raise SystemExit(0)""")
+    done = versions(base=stops if both else "", head=stops)(recorded[0])
+    assert done.returncode == 4 and "did not reach the end of the recording" in done.stderr, done.stdout + done.stderr
+
+
+def test_what_a_failed_run_says_of_the_house_stays_off_the_screen(versions, recorded):  # noqa: F811
+    done = versions(head="\nraise SystemExit('Robin is in the Kitchen')\n")(recorded[0])
+    assert done.returncode == 4 and "the head run failed (exit 1)" in done.stderr and "Robin" not in done.stdout + done.stderr
+
+
+WITHOUT_PUSH = "\nworld.PUSHES.pop('bermuda_updated')\n"
+
+
+def test_a_removed_tick_or_push_can_be_excused_and_an_engine_error_of_its_name_cannot(versions, recorded):  # noqa: F811
+    gate = versions(head=WITHOUT_PUSH, module="sensor")
+    done = gate(recorded[0])
+    assert done.returncode == 1 and "NOT IN THE CODE, head: bermuda_updated: 1" in done.stdout and "ENGINE ERRORS" not in done.stdout, done.stdout
+    done = gate(recorded[0], "--allow", "absent bermuda_updated")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Excused by 'absent bermuda_updated': 0 on the base, 1 on this checkout" in done.stdout
+
+
+def test_only_the_runner_s_own_line_is_an_absent_tick(tmp_path):
+    def error(what):
+        return {"i": 1, "k": "error", "where": "robot", "what": what}
+    absent = [error("this code has no tick of that name")]
+    assert _compare(tmp_path, absent, absent).code() == 1, "a tick neither side has was not played"
+    assert _compare(tmp_path, absent, absent, "absent robot").code() == 0
+    for what in ("ValueError: this code has no tick of that name", "this code has no tick of that name, or so", "KeyError: 'robot'"):
+        found = _compare(tmp_path, [error(what)], [error(what)], "absent *")
+        assert found.code() == 1 and found.excused == {"absent *": [0, 0]} and found.errors
+
+
 def test_both_runs_go_at_once_and_one_that_fails_stops_the_other(versions, recorded):  # noqa: F811
     began = time.monotonic()
     done = versions(base="\n__import__('time').sleep(100)\n", head="\nraise SystemExit(7)\n")(recorded[0])
@@ -184,21 +227,50 @@ def test_both_runs_go_at_once_and_one_that_fails_stops_the_other(versions, recor
     assert time.monotonic() - began < 60
 
 
-def test_a_gate_that_is_stopped_takes_its_runs_and_their_files_with_it(versions, recorded):  # noqa: F811
+@pytest.mark.parametrize("how", [signal.SIGTERM, signal.SIGHUP])
+def test_a_gate_that_is_stopped_takes_its_runs_and_their_files_with_it(versions, recorded, how):  # noqa: F811
     gate = versions(base="\n__import__('time').sleep(100)\n")
     running = subprocess.Popen([sys.executable, gate.repo / "tools" / "cycle_gate.py", "--base", "HEAD", recorded[0]],
                                env={**os.environ, "TMPDIR": str(gate.work)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ended = time.monotonic() + 60
     while not list(gate.work.glob("*/*-head.jsonl")) and time.monotonic() < ended:
         time.sleep(0.05)
-    running.terminate()
-    assert running.wait(30) == 143 and not list(gate.work.iterdir())
+    running.send_signal(how)
+    assert running.wait(30) == 128 + how and not list(gate.work.iterdir())
 
 
 def test_two_recordings_in_one_command(versions, recorded, tmp_path):  # noqa: F811
     other = shutil.copytree(recorded[0], tmp_path / "other")
     done = versions(head=_each_cycle("hass.states.get('sensor.x')"))(recorded[0], other)
     assert done.returncode == 2 and done.stdout.count("NEW unanswered") == 2, done.stdout + done.stderr
+
+
+def test_the_worst_of_two_recordings_counts_and_a_pattern_used_in_either_is_used(versions, recorded, tmp_path):  # noqa: F811
+    # The second recording ends before the head's late event, so the two disagree.
+    short = _rewritten(recorded[0], tmp_path / "short", lambda line: None if (line.get("i") or 0) > 30 else line)
+    gate = versions(head=_each_cycle("""hass.states.get('sensor.x')
+    if hass.clock.t > 1_800_000_200: hass.bus.async_fire('sextant_late')"""))
+    assert gate(short).returncode == 2
+    for order in ((recorded[0], short), (short, recorded[0])):
+        done = gate(*order)
+        assert done.returncode == 1, done.stdout + done.stderr
+        done = gate(*order, "--allow", "event sextant_late", "--allow", "untapped states.get sensor.x")
+        assert done.returncode == 0 and "UNUSED" not in done.stdout, done.stdout + done.stderr
+
+
+def test_a_pass_says_how_much_was_excused(versions, recorded):  # noqa: F811
+    allow = [word for kind in ("state", "entity", "signal", "save") for word in ("--allow", f"{kind} *")]
+    done = versions()(recorded[0], *allow)
+    assert done.returncode == 0, done.stdout + done.stderr
+    excused = sum(line["k"] in ("state", "entity", "signal", "save") for line in recorded[1]) * 2
+    assert f"Nothing published differs apart from {excused} excused lines: exit 0" in done.stdout, done.stdout
+    assert "says nothing about: event, issue, call\n" in done.stdout
+
+
+def test_the_kept_outputs_of_two_recordings_need_two_names(versions, recorded, tmp_path):  # noqa: F811
+    other = shutil.copytree(recorded[0], tmp_path / "other" / recorded[0].name)
+    done = versions()(recorded[0], other, "--out", tmp_path / "kept")
+    assert done.returncode == 4 and "same name" in done.stderr
 
 
 def test_ticks_and_out(versions, recorded, tmp_path):  # noqa: F811
@@ -239,6 +311,8 @@ def test_the_ticks_are_lined_up_whatever_either_side_leaves_out(tmp_path):
 def test_the_same_lines_in_another_order_or_number_differ(tmp_path):
     a, b = _state(1, "sensor.a"), _state(1, "sensor.b")
     assert [sign for sign, *_rest in _compare(tmp_path, [a, b], [b, a]).differ.first] == ["~"]
+    many = list(_compare(tmp_path, [], [_state(n, "sensor.a") for n in range(25)]).text(False))
+    assert many[-21] == "  the first 20:" and many[-22] == "  25 x + state sensor"
     assert _compare(tmp_path, [a, b], [a, a, b]).differ.sorts == {"+ state sensor": 1}
 
 
@@ -260,9 +334,10 @@ def test_the_key_of_every_kind_and_what_the_screen_gets_of_it():
         'miss history person.robin 24.0 ["a","b"]': ({"k": "miss", "n": "history", "a": ["person.robin", 24.0, ["a", "b"]]}, "miss history"),
         "miss history ('robin', [1])": ({"k": "miss", "n": "history", "a": "('robin', [1])"}, "miss history"),
         "untapped states.get person.robin": ({"k": "untapped", "what": "states.get person.robin"}, "untapped states.get"),
+        "absent robot": ({"k": "error", "where": "robot", "what": "this code has no push of that name"}, "absent robot"),
         "error cycle": ({"k": "error", "where": "cycle", "what": "robin"}, "error cycle"),
     }
-    assert {line["k"] for line, _shown in keys.values()} == set(cycle_gate.SUBJECT)
+    assert {cycle_gate._kind(line) for line, _shown in keys.values()} == set(cycle_gate.SUBJECT)
     for key, (line, shown) in keys.items():
         assert (cycle_gate._key(line), cycle_gate._nameless(line)) == (key, shown)
 
