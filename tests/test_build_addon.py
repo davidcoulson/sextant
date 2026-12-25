@@ -14,9 +14,16 @@ import pytest
 REPO = Path(__file__).resolve().parent.parent
 ADDON = "sextant_pets_toybox"
 SOURCE = REPO / "addons" / ADDON
-MIN_SEXTANT = re.search(r'^MIN_SEXTANT = "(.+)"$', (SOURCE / "custom_components" / ADDON / "const.py").read_text(), re.M)[1]
-# Never below the add-on's own minimum, which the build refuses.
-VERSION = max("2026.12.27.1", MIN_SEXTANT, key=lambda v: [int(n) for n in v.split(".")])
+ADDONS = (ADDON, "sextant_calibration")
+
+
+def min_sextant(addon):
+    return re.search(r'^MIN_SEXTANT = "(.+)"$', (REPO / "addons" / addon / "custom_components" / addon / "const.py").read_text(), re.M)[1]
+
+
+MIN_SEXTANT = min_sextant(ADDON)
+# Never below an add-on's own minimum, which the build refuses.
+VERSION = max("2026.12.27.1", *map(min_sextant, ADDONS), key=lambda v: [int(n) for n in v.split(".")])
 RELEASE = REPO / ".github/workflows/release.yaml"
 PUBLISH, VALIDATE = (SOURCE / ".github/workflows" / name for name in ("publish.yaml", "validate.yaml"))   # the install repository's
 
@@ -25,26 +32,28 @@ def build(domain, version, out):
     return subprocess.run(["tools/build_addon.sh", domain, version, str(out)], cwd=REPO, capture_output=True, text=True)
 
 
-def test_the_built_tree_is_what_the_marketplace_needs(tmp_path):
-    done = build(ADDON, VERSION, tmp_path / "tree")
+@pytest.mark.parametrize(("addon", "name"), [(ADDON, "Sextant Pets Toybox"), ("sextant_calibration", "Sextant Calibration")])
+def test_the_built_tree_is_what_the_marketplace_needs(tmp_path, addon, name):
+    minimum = min_sextant(addon)
+    done = build(addon, VERSION, tmp_path / "tree")
     assert done.returncode == 0, done.stderr
     tree = tmp_path / "tree"
-    manifest = json.loads((tree / "custom_components" / ADDON / "manifest.json").read_text())
+    manifest = json.loads((tree / "custom_components" / addon / "manifest.json").read_text())
     # Stamped: browsers keep the add-on's module for a month under a path that changes only with this version.
     assert manifest["version"] == VERSION
     assert {p.name for p in tree.iterdir()} == {"custom_components", "hacs.json", "README.md", "LICENSE"}   # no tests, no .github
-    assert [p.name for p in (tree / "custom_components").iterdir()] == [ADDON]
+    assert [p.name for p in (tree / "custom_components").iterdir()] == [addon]
     assert not list(tree.rglob("__pycache__"))
-    with zipfile.ZipFile(tmp_path / f"{ADDON}.zip") as made:
+    with zipfile.ZipFile(tmp_path / f"{addon}.zip") as made:
         names = [n for n in made.namelist() if not n.endswith("/")]
         assert json.loads(made.read("manifest.json"))["version"] == VERSION
-    package = tree / "custom_components" / ADDON
+    package = tree / "custom_components" / addon
     assert sorted(names) == sorted(str(p.relative_to(package)) for p in package.rglob("*") if p.is_file())
     assert "brand/icon.png" in names   # the Marketplace's check wants it
     assert json.loads((tree / "hacs.json").read_text()) == {
-        "name": "Sextant Pets Toybox", "zip_release": True, "filename": f"{ADDON}.zip", "homeassistant": "2026.10.0"}
+        "name": name, "zip_release": True, "filename": f"{addon}.zip", "homeassistant": "2026.10.0"}
     readme = (tree / "README.md").read_text()
-    assert f"Sextant {MIN_SEXTANT} or later" in readme and "@MIN_SEXTANT@" not in readme
+    assert f"Sextant {minimum} or later" in readme and "@MIN_SEXTANT@" not in readme
 
 
 @pytest.mark.parametrize(("domain", "version"), [
@@ -141,9 +150,10 @@ def test_every_addon_publishes_itself():
         assert re.findall(r"tools/publish_addon\.sh (\w+)", text) == [addon.name] * 2
 
 
-def test_the_brand_images_are_the_cores():
+@pytest.mark.parametrize("addon", ADDONS)
+def test_the_brand_images_are_the_cores(addon):
     mine, cores = ({p.name: p.read_bytes() for p in (package / "brand").glob("*")}
-                   for package in (SOURCE / "custom_components" / ADDON, REPO / "custom_components/sextant"))
+                   for package in (REPO / "addons" / addon / "custom_components" / addon, REPO / "custom_components/sextant"))
     assert "icon.png" in mine and mine == cores
 
 
