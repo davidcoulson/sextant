@@ -19,7 +19,8 @@ not answer for that tick: `miss` (it went on with a default) and `borrowed` (it 
 cycle_log.Reader.answer), one line for each question in a tick, with `asks`, how often it was asked there. They stand
 at the end of the tick, sorted, the misses first. `unknown` is a reader newer than the recording, which was answered with its
 default: a line for each at the end of the run, with its `asks`. `untapped` is what it asked of Home Assistant around the recording: a
-line the first time, and one with the count `n` at the end of the run.
+line the first time, and one with the count `n` at the end of the run. Two are there in every run, with `n` 0: they are
+what a replay never has (NOT_PLAYED).
 
 The output holds rooms, positions and GPS fixes of real people. It goes only to --out, which only its owner can
 read; the screen gets counts. So does the folder the engine writes its own files to, which is deleted at the end
@@ -49,6 +50,16 @@ from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# What the live engine has around world.py's door that nobody asks for in words, so no ask can show it: every run says it.
+NOT_PLAYED = {
+    "position history": "not restored in a replay, which begins with none: since when a thing is where it is, and when it was last seen",
+    "entity enabled": "what the class says by default stands in for what the user switched on or off, as for the self-test's sensor",
+}
+
+
+def untapped_kind(what: str) -> str:
+    """What was asked, without its arguments: they may name the house."""
+    return what if what in NOT_PLAYED else what.partition(" ")[0]
 
 
 class Lines:
@@ -220,7 +231,7 @@ async def _play(reader, source, hass, lines, step, limit) -> dict:
     lines.i = None
     for name, asks in sorted(reader.unknown.items()):
         lines({"k": "unknown", "n": name, "asks": asks})
-    for what, count in sorted(hass.untapped.items()):
+    for what, count in sorted({**dict.fromkeys(NOT_PLAYED, 0), **hass.untapped}.items()):
         lines({"k": "untapped", "what": what, "n": count})
     return took
 

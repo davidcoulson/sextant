@@ -292,6 +292,11 @@ def test_a_run_that_did_not_finish_gives_no_verdict(versions, recorded, base, ar
     assert done.returncode == 4 and why in done.stderr and "Nothing published differs" not in done.stdout, done.stdout + done.stderr
 
 
+def test_against_itself_too_what_is_asked_around_the_recording_is_nothing_published(versions, recorded):  # noqa: F811
+    done = versions()(recorded[0], "--ticks", "0", against=("--self",))
+    assert done.returncode == 4 and "nothing was compared" in done.stderr, done.stdout + done.stderr
+
+
 @pytest.mark.parametrize("both", [True, False])
 def test_a_run_that_stops_early_and_says_all_is_well_gives_no_verdict(versions, recorded, both):  # noqa: F811
     stops = _each_cycle("""_more.n = getattr(_more, 'n', 0) + 1
@@ -443,6 +448,7 @@ def test_the_key_of_every_kind_and_what_the_screen_gets_of_it():
         "borrowed state person.robin": ({"k": "borrowed", "n": "state", "a": ["person.robin"], "asks": 2}, "borrowed state"),
         "miss history ('robin', [1])": ({"k": "miss", "n": "history", "a": "('robin', [1])"}, "miss history"),
         "untapped states.get person.robin": ({"k": "untapped", "what": "states.get person.robin"}, "untapped states.get"),
+        "untapped position history": ({"k": "untapped", "what": "position history", "n": 0}, "untapped position history"),
         "unknown registry.has": ({"k": "unknown", "n": "registry.has", "asks": 3}, "unknown registry.has"),
         "absent robot": ({"k": "error", "where": "robot", "what": "this code has no push of that name"}, "absent robot"),
         "error cycle": ({"k": "error", "where": "cycle", "what": "robin"}, "error cycle"),

@@ -37,7 +37,7 @@ from bisect import bisect_left, bisect_right, insort
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from cycle_run import HERE, Refused, _own_cycle_log
+from cycle_run import HERE, NOT_PLAYED, Refused, _own_cycle_log, untapped_kind
 
 KINDS = ("room", "floor", "spot")
 _THING = re.compile(rf"sensor\.(.+)_sextant_({'|'.join(KINDS)})")
@@ -330,7 +330,7 @@ def report(recording: str, run: str, kept: str | None = None, ids: bool = False)
     complete = False if _cut(run) or asked - counted.keys() else bool(counted) or None
     untapped = defaultdict(lambda: {"things": 0, "asks": 0})
     for text in sorted(asked):
-        what = untapped[text.partition(" ")[0]]   # the rest of the text may be an id
+        what = untapped[untapped_kind(text)]
         what["things"] += 1
         what["asks"] = None if what["asks"] is None or text not in counted else what["asks"] + counted[text]
         if ids:
@@ -421,7 +421,7 @@ def _text(out: dict, ids: bool):
     things = sum(what["things"] for what in out["untapped"].values())
     yield f"Asked of Home Assistant around the recording (untapped): {f'{things} things' if things else none}"
     for name, what in out["untapped"].items():
-        yield f"  {name}: {what['things']} things, " + ("asks not counted: the run writes that at its end" if what["asks"] is None else f"{what['asks']:,} asks")
+        yield f"  {name}: {NOT_PLAYED[name]}" if name in NOT_PLAYED else f"  {name}: {what['things']} things, " + ("asks not counted: the run writes that at its end" if what["asks"] is None else f"{what['asks']:,} asks")
         for asked in what.get("ids", ()):
             yield f"    {asked}"
     if out["rules"] is None:

@@ -53,7 +53,7 @@ import traceback
 from collections import Counter
 from pathlib import Path
 
-from cycle_run import HERE, Refused
+from cycle_run import HERE, Refused, untapped_kind
 
 SIDES = ("base", "head")   # the head is this checkout
 QUESTIONS = ("miss", "borrowed", "untapped")
@@ -93,6 +93,8 @@ def _nameless(line: dict) -> str:
     kind, _, about = _key(line).partition(" ")
     if kind in ("state", "entity", "call"):
         about = about.partition(".")[0]
+    elif kind == "untapped":
+        about = untapped_kind(about)
     elif kind in QUESTIONS:
         about = about.partition(" ")[0]
     elif kind == "issue":
@@ -291,7 +293,7 @@ def gate(args, work: str) -> int:
     for recording in args.recordings:
         print(f"== {recording}", flush=True)
         found = Comparison(_run_both(recording, codes, options, folder, work), args.allow, strict=args.self)
-        if not found.kinds and not found.left_out:
+        if not (found.kinds.keys() | found.left_out.keys()) - {*QUESTIONS, "unknown"}:
             raise Refused("neither run published anything: nothing was compared")
         print("\n".join(found.text(args.show_values)), flush=True)
         excused.update({name: sum(counts) for name, counts in found.excused.items()})

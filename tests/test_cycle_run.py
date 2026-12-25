@@ -318,8 +318,15 @@ def test_the_run_ends_with_how_often_each_thing_was_asked_around_the_door(played
     counts = {line["what"]: line["n"] for line in out if line["k"] == "untapped" and line["i"] is None}
     # The platforms keep their own entities' registry entries in order, around the door. If they ever stop, find another ask.
     assert "entity_registry.entities" in first
-    assert sorted(first) == sorted(set(first)) == sorted(counts) and counts["entity_registry.entities"] > 1
+    assert sorted(first) == sorted(set(first)) == sorted(counts.keys() - cycle_run.NOT_PLAYED.keys()) and counts["entity_registry.entities"] > 1
     assert [line["k"] for line in out[-len(counts):]] == ["untapped"] * len(counts)
+
+
+def test_what_no_replay_has_is_said_in_every_run(recorded, played, tmp_path):
+    _done, short = run_recording(recorded[0], tmp_path / "out.jsonl", "--ticks", "1")
+    for out in (played[1], short):
+        assert {line["what"]: line["n"] for line in out if line["k"] == "untapped" and line["i"] is None}.items() >= {
+            "position history": 0, "entity enabled": 0}.items()
 
 
 def test_what_is_asked_around_the_door_is_answered_with_nothing_and_named_once(tmp_path):
