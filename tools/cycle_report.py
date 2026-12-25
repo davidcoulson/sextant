@@ -174,11 +174,15 @@ def _compare(reader, run: str, began: int, last: int, complete) -> dict:
     held = next(lines, None)
 
     def take(upto) -> None:
-        """What the run said in the ticks before number `upto`: all of them are of the tick last begun."""
+        """What the run said in the ticks before number `upto`: all of them are of the tick last begun. Before the first
+        come those of a restart's opening, played again under its own numbers: where the run stands then, and no change."""
         nonlocal held
         while held is not None and (held["i"] is None or held["i"] < upto):
-            if held["i"] not in (None, now[0]):
+            opening = now[0] is None and held["i"] in before
+            if held["i"] not in (None, now[0]) and not opening:
                 raise Refused("this is not a run of this recording: it has a tick the recording has not")
+            if opening:
+                ours.states.pop(held.get("e"), None)
             if held["k"] == "state":
                 state = _state(held)
                 state = placed.get(state, state)
@@ -191,7 +195,7 @@ def _compare(reader, run: str, began: int, last: int, complete) -> dict:
                 asks, questions, in_ticks = unanswered[held["k"]][held["n"]]
                 asks.append(held.get("asks"))
                 questions.add(json.dumps(held["a"]))
-                in_ticks[held["i"]] = now[1]
+                in_ticks[held["i"]] = before[held["i"]] if opening else now[1]
             held = next(lines, None)
 
     def compare() -> None:
@@ -209,13 +213,15 @@ def _compare(reader, run: str, began: int, last: int, complete) -> dict:
                     counts[2] += alike
                     counts[3] += 1
 
-    recorded = 0
+    recorded, before = 0, {}   # the ticks and pushes before the one the run began at: number -> name
     # Reader._lines: the only walk that has the ticks and what the house published in the order they came.
     for line in reader._lines():
         if line["k"] == "read":
             reads[line["n"]] += 1
         elif line["k"] in ("tick", "push"):
             recorded += 1
+            if recorded < began:
+                before[line["i"]] = line["n"]
             if stopped or recorded < began:
                 continue
             take(line["i"])

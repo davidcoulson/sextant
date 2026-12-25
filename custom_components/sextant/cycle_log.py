@@ -132,7 +132,9 @@ def _entries(name: str, ready: Ready) -> list:
 _MIN_ID = 8   # shorter than this is a word, not an id
 # What may stand between two characters of an id, as JSON writes it; never what ends a string, nor an escape of another kind.
 _BETWEEN = r'(?:[^0-9a-zA-Z"\\]|\\u[0-9a-fA-F]{4}){0,3}'
-_ESCAPED = re.compile(r"(\\\\)|\\u[0-9a-f]{4}")   # an escaped backslash first: the u after one is a letter like any other
+# An escaped backslash first: the u after one is a letter like any other. What all begin with stands before the choice:
+# Python then looks for that alone, some 30 times faster.
+_ESCAPED = re.compile(r"\\(?:(\\)|u[0-9a-f]{4})")
 _NO_SEPARATORS = {n: None for n in range(0x20, 0x7F) if not chr(n).isalnum() and chr(n) not in '"\\'}
 # Bermuda's own prefix on an address. The id is what follows: an accessory without a name is called by it alone.
 _PREFIX = re.compile(r"^(?:findmy|tile)_")
@@ -141,9 +143,12 @@ _PLACEHOLDER = re.compile(r"bermuda_((?:_?[0-9a-f]){12,})")
 # An iBeacon's UUID or a Private BLE key inside a name, with or without separators, and after a UUID its major and minor.
 _NAMED_AFTER = re.compile(r"(?<![0-9a-f])((?:[0-9a-f][-_: ]?){31}[0-9a-f])(?![0-9a-f])(?:[-_: ]\d{1,5}[-_: ]\d{1,5}(?!\d))?", re.IGNORECASE)
 # The major and minor of a complete iBeacon id, and the UUID that ends where they start. Looked for from the few separators
-# with hex digits before them, and one separator at a time, which Python finds twice as fast: every line goes through here.
+# with hex digits before them, and one separator at a time, which Python finds twice as fast.
 _MAJOR_MINOR = [re.compile(rf"{sep}(?<=[0-9a-fA-F]{{12}}.)\d{{1,5}}[-_: ]\d{{1,5}}(?!\d)") for sep in "-_: "]
 _UUID_BEFORE = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{8}([-_])(?:[0-9a-f]{4}\1){3}[0-9a-f]{12})\Z", re.IGNORECASE)
+# Every line goes through here, and nearly none has a separator after twelve hex digits: a plain search tells.
+_HEX_OR_SEPARATOR = bytes(ord("h") if chr(n) in "0123456789abcdefABCDEF" else ord("-") if chr(n) in "-_: " else 0 for n in range(256))
+_END_OF_UUID = b"h" * 12 + b"-"
 # const.PROBE_BEACON_UUID: every calibration probe sends it, it follows nobody, and the engine knows a probe by it.
 _PROBE_BEACON = "fde3b1502f6443baaee9867f75ee4a6f"
 
@@ -196,6 +201,8 @@ def _beacon_ids(text: str) -> set:
     """The complete beacon ids in a line, and their UUIDs: a thing's old id may stand in an attribute long after every
     answer that would teach it is gone. As many hex digits without major and minor may be Home Assistant's own id."""
     out = set()
+    if _END_OF_UUID not in text.encode("ascii", "replace").translate(_HEX_OR_SEPARATOR):
+        return out
     for found in itertools.chain.from_iterable(after.finditer(text) for after in _MAJOR_MINOR):
         uuid = _UUID_BEFORE.search(text, max(0, found.start() - 36), found.start())
         if uuid and _bare(uuid[0].lower()) != _PROBE_BEACON:
@@ -262,7 +269,9 @@ class Scrubber:
         """The line of JSON with every known id replaced, in keys and values alike."""
         # A plain search per id, some 100 times faster than its pattern; most lines hold no id.
         low = line.lower()
-        squeezed = (_ESCAPED.sub(r"\1", low) if "\\u" in low else low).translate(_NO_SEPARATORS)
+        if "\\" in low:   # one character is found at once, "\\u" is not
+            low = _ESCAPED.sub(lambda found: "\\\\" if found[1] else "", low)
+        squeezed = low.translate(_NO_SEPARATORS)
         found = [(pattern, name) for probe, pattern, name in self._longest_first if probe in squeezed]
 
         def sub(text: str) -> str:
@@ -739,25 +748,36 @@ class Reader:
         # What is known to be lost, once the lines have been walked: file -> the lines read of it before the damage. A
         # file that was never ended, as after a crash, is whole.
         self.damaged: dict[str, int] = {}
+        self.missing: list = []        # what is not there at all, in words: see _gone
+        self._hour = -1                # the number of the file being walked
         self.unreadable: set = set()   # the readers with an answer whose text is damaged
         self._ahead: deque = deque()   # the lines read for the answers of a tick, and not yet come to
 
     def _segments(self) -> list:
         return sorted(n for n in os.listdir(self._folder) if n.endswith((".jsonl.gz", ".jsonl.zst")))
 
-    @property
-    def missing(self) -> list:
-        """The numbers of the hours before the last file that have none: the engine writes every minute of an hour.
+    def _gone(self, jumps: list, started: bool) -> list:
+        """What is not there, from the places where the numbers of the ticks and pushes jump: (the number before, the one
+        after, the files they are in). They are written in order, each one, so a jump is a loss. An hour without a file
+        is none by itself: nothing is written while Bermuda does not answer, and what waited goes in a later file.
         A last file that is gone cannot be seen: nothing in a recording says how many there were."""
-        numbers = {int(name.partition(".")[0]) for name in self._segments()}
-        return sorted(set(range(max(numbers, default=0))) - numbers)
+        files, cut = ({int(name.partition(".")[0]) for name in names} for names in (self._segments(), self.damaged))
+        out = []
+        for before, after, first, last in jumps:
+            if not before and started:   # the numbers go on from an earlier recording, and nothing comes before a start
+                continue
+            if lost := [f"no file {n:04d}" for n in range(first + 1, last) if n not in files]:
+                out += lost
+            elif before and not cut.intersection(range(first, last)):
+                out.append(f"no tick {before + 1} to {after - 1}")
+        return out
 
     def damage(self) -> list:
         """What is known to be lost, from one pass over the recording: `what`, the `lines` read of a file that was cut
         short, and whether it is the `last` file, which is what a crash leaves: all before that is as it was. Damage
         further up may have changed any answer after it, for one that did not change was not written again."""
         self._first_pass()
-        return [*({"what": f"no file {n:04d}", "lines": None, "last": False} for n in self.missing),
+        return [*({"what": what, "lines": None, "last": False} for what in self.missing),
                 *({"what": name, "lines": count, "last": name == self._segments()[-1]} for name, count in sorted(self.damaged.items()))]
 
     def _file(self, name: str):
@@ -790,6 +810,7 @@ class Reader:
         answer it points at."""
         written: dict = {}
         for name in self._segments():
+            self._hour = int(name.partition(".")[0])
             for line in self._file(name):
                 if line["k"] == "read":
                     if line["v"] != _SAME:
@@ -801,13 +822,19 @@ class Reader:
                 yield line
 
     def _first_pass(self) -> None:
-        """What the lines up to a tick's own cannot tell: how far on its answers stand, what it read late, and the
-        layouts. One pass over the whole recording, which parses no answer."""
+        """What the lines up to a tick's own cannot tell: how far on its answers stand, what it read late, the
+        layouts, and what is lost. One pass over the whole recording, which parses no answer."""
         if self._layouts is not None:
             return
         layouts, self._reach, self._late = [], {}, {}
+        number, hour, jumps, started = 0, -1, [], False
         for at, line in enumerate(self._lines()):
-            if line["k"] == "layout":
+            if line["k"] in ("tick", "push"):
+                started = started or line["n"].startswith("start")
+                if line["i"] > number + 1:
+                    jumps.append((number, line["i"], hour, self._hour))
+                number, hour = line["i"], self._hour
+            elif line["k"] == "layout":
                 # shortcut: every layout of the recording in memory, look them up per file if it is edited all day long
                 layouts.append((line["i"], line["v"]))
             elif line["k"] == "read" and "late" in line:
@@ -815,7 +842,7 @@ class Reader:
                 self._late.setdefault((line["late"], line["key"]), set()).add(hash(line["v"]))
             elif line["k"] in ("read", "lost") and line["i"] is not None:   # a lost one too: its miss is the tick's
                 self._reach[line["i"]] = at
-        self._layouts = layouts
+        self._layouts, self.missing = layouts, self._gone(jumps, started)
 
     def ticks(self):
         """The tick and push lines, in the order they were written."""

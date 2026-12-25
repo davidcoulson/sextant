@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from sextant import cycle_log, election_log
-from test_cycle_run import DOOR, _rewritten, played, recorded, run_recording  # noqa: F401 - the first two are fixtures
+from test_cycle_run import DOOR, RESTART, _rewritten, dumped, played, recorded, run_recording  # noqa: F401 - dumped, played and recorded are fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -372,6 +372,27 @@ def test_a_restarted_run_is_compared_from_where_it_began(tmp_path):
     assert "The run began at tick or push 5 of the recording: only what follows was compared." in text and "NOT COMPARED" not in text
 
 
+def test_a_restart_that_the_runner_made_is_compared(recorded, dumped, tmp_path):  # noqa: F811
+    done, out = run_recording(recorded[0], tmp_path / "run.jsonl", "--stores", dumped, "--from", RESTART)
+    opening = {line["i"] for line in out if line["i"] is not None and line["i"] < RESTART}
+    assert done.returncode == 0 and opening, "the start is played again, under its own numbers"
+    found = _json(recorded[0], tmp_path / "run.jsonl")
+    assert (found["began"], found["ticks"]) == (RESTART, found["recorded_ticks"] - RESTART + 1)
+    assert found["cycles"] and found["entities"]["only_run"] and found["misses"] == {}, "the scripted house publishes nothing to hold it against"
+
+
+def test_what_a_restart_says_in_its_opening_is_where_it_stands_and_no_change(tmp_path):
+    lines = [{"k": "from", "i": None, "n": 5}, _said(1, ROOM, state="Hall"), _said(1, ROOM, state="Dining"), _said(1, FLOOR, state="Ground"),
+             {"k": "miss", "i": 2, "n": "state", "a": ["person.robin"], "asks": 1}, _said(7, ROOM, state="Hall"), _said(9, ROOM, state="Hall"), END]
+    recording, run = _pair(tmp_path, {0: {ROOM: "Dining", FLOOR: "Ground"}, 3: {ROOM: "Hall"}}, lines)
+    out = _json(recording, run)
+    assert (out["cycles"], out["ticks"]) == (3, 6) and out["misses"]["state"]["ticks"] == {"radar": 1}
+    assert out["entities"]["all"]["alike"] == out["entities"]["all"]["of"] == 6
+    assert out["lag"]["room"]["cycles"] == {"0": 1} and out["lag"]["room"]["run_alone"] == 0
+    run.write_text("".join(json.dumps(line) + "\n" for line in [lines[0], _said(0, ROOM, state="Hall"), *lines[1:]]))
+    assert _report(recording, run).returncode == 2, "a tick the recording has not"
+
+
 def test_a_damaged_recording_is_said_first(pair):
     recording, run = pair
     (path,) = recording.glob("*.jsonl.*")
@@ -388,6 +409,7 @@ def test_damage_inside_an_answer_and_before_the_end_is_said_too(pair):
     run.write_text("".join(line + "\n" for line in lines))
     (path,) = recording.glob("*.jsonl.*")
     path.rename(path.with_name(path.name.replace("0000", "0001")))
+    recording = _rewritten(recording, recording.with_name("gone"), lambda line: None if line.get("i") in (6, 7) else line)
     out = _json(recording, run)
-    assert [(line["what"], line["last"]) for line in out["damage"]] == [("no file 0000", False), ("an answer of state", False)]
+    assert [(line["what"], line["last"]) for line in out["damage"]] == [("no tick 6 to 7", False), ("an answer of state", False)]
     assert _report(recording, run).stdout.count("All after that may be wrong.") == 2

@@ -882,18 +882,31 @@ def test_a_segment_cut_short_gives_what_came_before_the_cut(tmp_path, format_1):
     r = reader(tmp_path)
     assert [line["i"] for line in r.ticks()] == [1]
     assert r.damaged == {"0000.jsonl.gz": 1} and r.missing == []
+    path.write_bytes(b"")
+    r = reader(tmp_path)
+    assert list(r.ticks()) == [] and r.damaged == {"0000.jsonl.gz": 0}, "gzip takes an empty file for a whole one"
 
 
-def test_the_reader_keeps_which_hours_are_not_there(tmp_path):
+def test_the_reader_keeps_which_hours_are_lost(tmp_path):
     rec = recording(tmp_path)
-    for hour in range(5):
-        rec.tick(hour + 1, "cycle", _START + 3600 * hour, 0.0)
+    for i, hour in enumerate((0, 1, 2, 3, 6), 1):   # nothing was written in two of them: no tick is gone
+        rec.tick(i, "cycle", _START + 3600 * hour, 0.0)
         rec.flush()   # never closed, as after a crash
     r = reader(tmp_path)
     assert len(list(r.ticks())) == 5 and r.damaged == {} and r.missing == []
     for hour in (0, 2, 3):
         (tmp_path / "rec" / f"{hour:04d}.jsonl.{_SUFFIX}").unlink()
-    assert reader(tmp_path).missing == [0, 2, 3]
+    r = reader(tmp_path)
+    assert [(line["what"], line["last"]) for line in r.damage()] == [(f"no file {n:04d}", False) for n in (0, 2, 3, 4, 5)]
+
+
+def test_ticks_that_are_gone_from_among_the_files_are_damage_too(tmp_path):
+    rec = recording(tmp_path)
+    for i in (7, 8, 12):   # the first number is no loss: an earlier recording may have had those before it
+        rec.tick(i, "cycle", _START + i, 0.0)
+    rec.close()
+    rec.flush()
+    assert reader(tmp_path).damage() == [{"what": "no tick 9 to 11", "lines": None, "last": False}]
 
 
 @needs_zstd

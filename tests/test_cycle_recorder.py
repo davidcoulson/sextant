@@ -353,6 +353,32 @@ def test_a_bermuda_tracker_registered_while_recording_is_scrubbed(tmp_path, monk
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("first", [True, False])
+def test_an_hour_in_which_bermuda_does_not_answer_has_no_file_and_nothing_is_lost(tmp_path, monkeypatch, notes, first):
+    clock, now = [0], time.time
+    monkeypatch.setattr(time, "time", lambda: now() + clock[0])
+
+    async def scenario():
+        hass = await _open(tmp_path, hours=6)
+        hours = [False, False, True, True] if first else [True, False, False, True]
+        # The numbers go on from the recording before it in this process: only its start says that nothing came before.
+        world._numbered(lambda hass: None, lambda sink, i, args, t, m: sink.tick(i, "start", t, m))(hass)
+        for hour, answers in enumerate(hours):
+            clock[0] = hour * 3600 + 60
+            _bermuda_answers(monkeypatch) if answers else _bermuda_that_teaches_nothing(monkeypatch, "answers None")
+            for _ in range(3):
+                _cycle(lambda hass: None)(hass)
+                _push(lambda hass: None)(hass)
+                await _settle()
+        await hass.data[cycle_recorder.DATA].async_close()
+
+    asyncio.run(scenario())
+    (folder,) = _folders(tmp_path)
+    assert [path.name[:4] for path in sorted(folder.glob("*.jsonl.*"))] == (["0002", "0003"] if first else ["0000", "0003"])
+    reader = cycle_log.Reader(str(folder))
+    assert len(list(reader.ticks())) == 25 and reader.damage() == []
+
+
 # --- the service ------------------------------------------------------------- #
 
 

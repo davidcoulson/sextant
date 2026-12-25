@@ -38,9 +38,10 @@ default: a line for each at the end of the run, with its `asks`. `untapped` is w
 line the first time, and one with the count `n` at the end of the run. Two are there in every run, with `n` 0: they are
 what a replay never has (NOT_PLAYED). `warned`, at the end too, is a warning the engine logged, `n` times, by the text in the
 code and without its values: often an error it caught.
-Two kinds stand before the first tick. `damage` is what the recording has lost: a file cut short or not there (and later, in
-its tick, an answer that cannot be parsed). It is on the screen too. A last file that is gone cannot be seen: nothing in a
-recording says how many there were. `from` is the number of the tick a restart began at.
+Two kinds stand before the first tick. `damage` is what the recording has lost: a file cut short, or ticks that are not
+there (and later, in its tick, an answer that cannot be parsed). It is on the screen too. An hour without a file is no loss
+by itself. A last file that is gone cannot be seen: nothing in a recording says how many there were. `from` is the number of
+the tick a restart began at.
 
 Some reads of the entity and device registries stay `untapped` on purpose:
 - The device of a room's sensor (binary_sensor._device), asked again and again by link_room_areas: it only leads to an

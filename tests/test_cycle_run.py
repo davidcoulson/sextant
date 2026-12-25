@@ -370,9 +370,33 @@ def test_what_a_damaged_recording_has_lost_is_in_the_output_and_on_the_screen(re
         done, out = run_recording(cut(shutil.copytree(whole, tmp_path / f"cut{n}"), n), tmp_path / f"cut{n}.jsonl", "--ticks", 3)
         assert done.returncode in (0, 3) and _damage(out) == [(f"000{n}", last)], "said though the run ends before it"
         assert re.search(rf"DAMAGED: 000{n}\S+ was cut short: \d+ lines", done.stderr)
+    silent = shutil.copytree(whole, tmp_path / "silent")
+    for path in sorted(silent.glob("*.jsonl.*"), reverse=True)[:2]:   # an hour without a file, and no tick is gone
+        path.rename(path.with_name(f"{int(path.name[:4]) + 1:04d}{path.name[4:]}"))
+    done, out = run_recording(silent, tmp_path / "silent.jsonl", "--ticks", 3)
+    assert done.returncode == 0 and _damage(out) == [] and "DAMAGED" not in done.stderr
     next((gone := shutil.copytree(whole, tmp_path / "gone")).glob("0001.*")).unlink()
     done, out = run_recording(gone, tmp_path / "gone.jsonl", "--ticks", 3)
     assert _damage(out) == [("no file 0001", False)] and "DAMAGED: no file 0001" in done.stderr
+
+
+def test_a_run_that_is_killed_leaves_what_it_had_written_in_its_place(recorded, tmp_path):
+    code = _engine_copy(tmp_path)
+    with open(code / "sextant" / "__init__.py", "a", encoding="utf-8") as f:
+        f.write("""
+_cycle_as_it_was, _cycles_left = world.TICKS["cycle"], [3]
+async def _killed(hass, *args):
+    _cycles_left[0] -= 1
+    if not _cycles_left[0]:
+        import os
+        os.kill(os.getpid(), 9)
+    return await _cycle_as_it_was(hass, *args)
+world.TICKS["cycle"] = _killed
+""")
+    (tmp_path / "out.jsonl").write_text("an older run\n")
+    done = _python(ROOT / "tools" / "cycle_run.py", recorded[0], "--out", tmp_path / "out.jsonl", "--code", code, TMPDIR=str(tmp_path))
+    assert done.returncode == -9, done.stderr
+    assert not (tmp_path / "out.jsonl.new").exists() and "an older run" not in (tmp_path / "out.jsonl").read_text()
 
 
 def test_an_answer_that_cannot_be_parsed_is_damage(recorded, tmp_path):
