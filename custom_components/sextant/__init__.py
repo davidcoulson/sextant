@@ -12108,7 +12108,7 @@ async def _check_bermuda(hass) -> None:
         _LOGGER.exception("Could not check the installed Bermuda")
 
 
-async def _check_addon(hass, addon: str) -> None:
+async def _check_addon(hass, addon: str, started: bool = False) -> None:
     """Say in Repairs when an add-on has an entry but is not running: nobody makes its sensors then."""
     issue_id = f"addon_not_running_{addon}"
     try:
@@ -12118,10 +12118,12 @@ async def _check_addon(hass, addon: str) -> None:
             return
         installed = addon in await async_get_custom_components(hass)
         # Only what does not come right by itself. In between, at a start or a reload, the notice stays as it is.
-        if all(e.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY)
-               or (e.state is ConfigEntryState.NOT_LOADED and (e.disabled_by or not installed)) for e in entries):
+        # `started`: Home Assistant has just started, so one whose code is still not loaded could not be imported.
+        failed = not installed or (started and addon not in hass.config.components)
+        if all(e.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY, ConfigEntryState.MIGRATION_ERROR)
+               or (e.state is ConfigEntryState.NOT_LOADED and (e.disabled_by or failed)) for e in entries):
             ir.async_create_issue(hass, DOMAIN, issue_id, is_fixable=False, severity=ir.IssueSeverity.WARNING,
-                                  translation_key="addon_not_running",
+                                  translation_key="addon_not_running" if installed else "addon_files_missing",
                                   translation_placeholders={"name": ADDON_NAMES[addon]})
     except Exception:  # only a notice: never fail setup over it
         _LOGGER.exception("Could not check whether %s is running", addon)
@@ -12136,8 +12138,8 @@ async def async_setup_entry(hass, entry):
 
     waited = set()   # the add-on entries whose last setup had to wait
 
-    def _check_addon_soon(addon: str) -> None:
-        entry.async_create_background_task(hass, _check_addon(hass, addon), f"sextant check {addon}")
+    def _check_addon_soon(addon: str, started: bool = False) -> None:
+        entry.async_create_background_task(hass, _check_addon(hass, addon, started), f"sextant check {addon}")
 
     @callback
     def _on_entry_change(change, changed) -> None:
@@ -12183,7 +12185,19 @@ async def async_setup_entry(hass, entry):
     # In the background: neither setup nor Home Assistant's start waits for it.
     entry.async_create_background_task(hass, _check_bermuda(hass), "sextant check bermuda")
     for addon in FAMILY[1:]:
-        _check_addon_soon(addon)
+        # One that is waiting may be waiting for this very setup: its next try decides.
+        if retrying := [e.entry_id for e in hass.config_entries.async_entries(addon) if e.state is ConfigEntryState.SETUP_RETRY]:
+            waited.update(retrying)
+        else:
+            _check_addon_soon(addon)
+
+    @callback
+    def _on_started(event) -> None:
+        for addon in FAMILY[1:]:
+            if not waited.intersection(e.entry_id for e in hass.config_entries.async_entries(addon)):   # those have their own next try
+                _check_addon_soon(addon, started=True)
+
+    entry.async_on_unload(hass.bus.async_listen("homeassistant_started", _on_started))
 
     """Set up Sextant from a config entry."""
     ok = await async_setup(hass, entry)

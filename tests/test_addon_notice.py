@@ -22,6 +22,7 @@ def toybox(house, monkeypatch):  # noqa: F811
     house.addons, house.installed = [entry], {ADDON_TOYBOX: object()}
     others = house.hass.config_entries.async_entries
     house.hass.config_entries.async_entries = lambda domain: list(house.addons) if domain == ADDON_TOYBOX else others(domain)
+    house.hass.config.components = {ADDON_TOYBOX}
     house.reloads = []
     house.hass.config_entries.async_schedule_reload = house.reloads.append
 
@@ -62,7 +63,8 @@ def test_without_an_add_on_there_is_never_a_notice(toybox):
     ("UNLOAD_IN_PROGRESS", {"disabled_by": "user"}, False),
     ("NOT_LOADED", {"disabled_by": "user"}, True),
     ("SETUP_ERROR", {}, True),
-    ("SETUP_RETRY", {}, True),          # from before this setup of the core
+    ("SETUP_RETRY", {}, False),         # it may only be waiting for this setup of the core
+    ("MIGRATION_ERROR", {}, True),
 ])
 def test_what_the_core_finds_when_it_sets_up(toybox, state, fields, raised):
     vars(toybox.addons[0]).update(state=ConfigEntryState[state], **fields)
@@ -74,8 +76,38 @@ def test_an_add_on_whose_files_are_gone(toybox):
     toybox.installed = {}
     notice = _start(toybox)
     assert notice["severity"] == "warning" and notice["is_fixable"] is False
-    assert notice["translation_key"] == "addon_not_running"
+    assert notice["translation_key"] == "addon_files_missing", "to install it again first"
     assert notice["translation_placeholders"] == {"name": "Sextant Pets Toybox"}
+
+
+def test_one_that_waited_for_the_core_gets_its_next_try(toybox):
+    toybox.addons[0].state = ConfigEntryState.SETUP_RETRY
+    assert _start(toybox) is None
+    assert _to(toybox, "SETUP_IN_PROGRESS") is None
+    assert _to(toybox, "SETUP_RETRY")["translation_key"] == "addon_not_running", "that try failed too"
+
+
+@pytest.mark.parametrize("components, raised", [
+    (set(), True),               # its package could not be imported, which changes no entry's state
+    ({ADDON_TOYBOX}, False),
+])
+def test_one_not_loaded_once_home_assistant_has_started(toybox, components, raised):
+    toybox.addons[0].state = ConfigEntryState.NOT_LOADED
+    toybox.hass.config.components = components
+    assert _start(toybox) is None, "not during the start"
+    assert _to(toybox, "NOT_LOADED") is None, "nor while it is being added"
+    if started := toybox.listeners.get("homeassistant_started"):
+        started(None)
+    assert (NOTICE in issues(toybox.hass)) is raised
+    assert _to(toybox, "LOADED") is None
+
+
+def test_one_that_waits_during_the_start_gets_its_next_try(toybox):
+    toybox.addons[0].state = ConfigEntryState.NOT_LOADED
+    _start(toybox)
+    assert _to(toybox, "SETUP_RETRY") is None
+    toybox.listeners["homeassistant_started"](None)   # which is when Home Assistant tries again
+    assert NOTICE not in issues(toybox.hass)
 
 
 def test_an_ordinary_start_and_reload_show_nothing(toybox):
@@ -121,8 +153,9 @@ def test_one_running_entry_is_enough(toybox):
 
 def test_the_text_and_the_names():
     root = Path(sextant.__file__).parent
-    text = json.loads((root / "translations/en.json").read_text(encoding="utf-8"))["issues"]["addon_not_running"]
-    text["title"].format(name=""), text["description"].format(name="")   # no other placeholder
+    texts = json.loads((root / "translations/en.json").read_text(encoding="utf-8"))["issues"]
+    for key in ("addon_not_running", "addon_files_missing"):
+        texts[key]["title"].format(name=""), texts[key]["description"].format(name="")   # no other placeholder
     assert set(ADDON_NAMES) == set(FAMILY[1:])
     for domain, name in ADDON_NAMES.items():
         manifest = root.parents[1] / f"addons/{domain}/custom_components/{domain}/manifest.json"

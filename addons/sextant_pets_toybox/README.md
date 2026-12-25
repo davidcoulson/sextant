@@ -151,6 +151,10 @@ were deleted while its entry is still there. Sextant then says "Sextant Pets
 Toybox is not running" in Repairs. Enable it, do what its own notice says, or
 delete its entry; the repair clears itself when Toybox runs again.
 
+If the files are gone already, download Toybox again and restart Home Assistant
+before you delete the entry. Deleted without the files, the two sensors lose the
+name and area you gave them.
+
 ## Problems and source
 
 Report problems at [Sextant's issues](https://github.com/davidcoulson/sextant/issues).
