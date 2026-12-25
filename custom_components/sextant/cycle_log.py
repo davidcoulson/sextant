@@ -379,7 +379,11 @@ class Recording:
         self._chars_written = 0
         self._held = Answered()   # the reads already queued, as (name, arguments)
         self._ready: dict[tuple, tuple] = {}   # name and arguments -> the source of the last Ready answer queued, and _scrubber.learned then
-        self._large: dict[tuple, str] = {}   # name and arguments -> the text of the last large answer queued
+        # Name and arguments -> the text of the last answer queued, if it was a large one, and _scrubber.learned then.
+        self._large: dict[tuple, tuple] = {}
+        # Reader -> the characters of its answers ever queued (the loop's), and of those the ones written (flush's).
+        self._queued_by: Counter = Counter()
+        self._written_by: Counter = Counter()
         self._newest = 0   # the number of the latest tick or push: they count up
         # Name and arguments -> the last answer, all as written, and the newest tick at the time: flush's own.
         self._last: dict[tuple, tuple] = {}
@@ -434,11 +438,16 @@ class Recording:
             why = str(err) if isinstance(err, NotPlain) else type(err).__name__
             raise TypeError(f"The answer of {name} cannot be recorded: {why}") from None
         if isinstance(text := line[2], str) and len(text) >= _LARGE:
-            # A store read again from tick after tick: one copy in the queue, however often it is asked for.
-            if self._large.get(key) == text:
-                line = (*line[:2], _Again(self._large[key]))
+            # A store read again from tick after tick: one copy in the queue, however often it is asked for. Only
+            # where flush will write it as "same" or not at all: after another answer or a new id it is written
+            # whole, and so it counts whole.
+            if self._large.get(key) == (text, self._scrubber.learned):
+                line = (*line[:2], _Again(self._large[key][0]))
             else:
-                self._large[key] = text
+                self._large[key] = (text, self._scrubber.learned)
+        else:
+            self._large.pop(key, None)
+        self._queued_by[name] += _chars(line)
         self._put(i, late, self._newest, *line)
 
     def skip(self, i, name, args) -> bool:
@@ -551,6 +560,9 @@ class Recording:
                 self._frame = frame   # none after a failure: what part of the block is in the file is not known
         self._last.update(last)
         self._chars_written += sum(_chars(line) for _t, *line in taken)
+        for _t, *line in taken:
+            if len(line) > 1:
+                self._written_by[json.loads(line[-3])] += _chars(line)
 
     def _pack(self, data: bytes) -> bytes:
         """`data` compressed, whole: what a flush has written can be read whatever becomes of the next."""
@@ -574,13 +586,12 @@ class Recording:
         self._bytes += len(data)
 
     def _most_queued(self) -> list:
-        """The names of the three readers whose answers fill most of the queue. Names only: the lines are not scrubbed."""
+        """The names of the three readers with the most characters not yet written, those a write has taken and not
+        finished included. Names only."""
         try:
-            chars: Counter = Counter()
-            for _t, *line in list(self._queue):   # a copy: flush may be taking from it
-                if len(line) > 1:
-                    chars[json.loads(line[-3])] += _chars(line)
-            return [name for name, _n in chars.most_common(3)]
+            left = Counter(dict(self._queued_by))   # copies: the other thread may be counting
+            left.subtract(dict(self._written_by))
+            return [name for name, n in left.most_common(3) if n > 0]
         except Exception:  # noqa: BLE001 - the end goes on without them
             return []
 

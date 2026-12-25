@@ -81,13 +81,17 @@ def _notify(hass, message: str) -> None:
 
 
 def _guarded(method):
-    """On the engine's path: ignored once the recording is closed, and an error closes it and goes no further."""
+    """On the engine's path: ignored once the recording is closed, and an error closes it and goes no further.
+    Whatever it queued, a write is asked for when that took the queue past another quarter (see WRITE_AT)."""
     @functools.wraps(method)
     def guarded(self, *args):
         if self.recording.closed:
             return
         try:
+            before = self._quarters()
             method(self, *args)
+            if self._quarters() > before and not self.recording.closed:
+                self._flush()
         except Exception:  # noqa: BLE001
             _LOGGER.exception("The cycle recorder failed and has stopped")
             self.recording.close("error")
@@ -110,7 +114,6 @@ class Recorder:
         self._cycles: set = set()    # the numbers of the cycles that have not ended
         self._safe = 0               # what `queued` stood at when Bermuda last answered: no line after that is written
         self._sent = 0               # up to where the last job writes
-        self._quarters = 0           # how many WRITE_ATths of the limit were queued at the last read
         self.folder = ""
         self.recording: cycle_log.Recording | None = None
 
@@ -193,10 +196,6 @@ class Recorder:
         if name == TEACHES and value is not None:   # None: Bermuda is not ready, or too old to say
             self._learn_layout()
             self._safe = self.recording.queued
-        quarters = self.recording.waiting * WRITE_AT // max(cycle_log._MAX_QUEUED, 1)
-        if quarters > self._quarters and not self.recording.closed:
-            self._flush()
-        self._quarters = quarters
 
     @_guarded
     def done(self, i) -> None:
@@ -213,6 +212,9 @@ class Recorder:
             self._layout_version = version
 
     # --- writing --- #
+
+    def _quarters(self) -> int:
+        return self.recording.waiting * WRITE_AT // max(cycle_log._MAX_QUEUED, 1)
 
     def _flush(self) -> None:
         """Ask Bermuda for its devices, and write what it has answered for in an executor thread."""
@@ -349,6 +351,10 @@ class Recorder:
         self.hass.loop.call_soon_threadsafe(self._closed_itself, reason)
 
     def _closed_itself(self, reason: str) -> None:
+        if reason != "time":   # nobody asked for this end, and most houses log from WARNING up. Said even if an unload was first.
+            chars, readers = self.recording.dropped
+            _LOGGER.warning("The cycle recording ended by itself (%s): %s. %s characters were waiting to be written, "
+                            "most of them answers of: %s", reason, self.folder, f"{chars:,}", ", ".join(readers) or "no reader")
         if self.hass.data.get(DATA) is self:   # else an unload or a stop was first
             self._detach()
             self.hass.async_create_task(self._finish(reason))
@@ -356,10 +362,6 @@ class Recorder:
     async def _finish(self, reason: str) -> None:
         hass = self.hass
         try:
-            if reason != "time":   # nobody asked for this end, and most houses log from WARNING up
-                chars, readers = self.recording.dropped
-                _LOGGER.warning("The cycle recording ended by itself (%s): %s. %s characters were waiting to be written, "
-                                "most of them answers of: %s", reason, self.folder, f"{chars:,}", ", ".join(readers) or "no reader")
             try:
                 await _window(hass).async_save({})
             finally:

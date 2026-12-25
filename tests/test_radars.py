@@ -14,6 +14,7 @@ import pytest
 import sextant
 from sextant import radars
 from sextant import storage as st
+from sextant import ws
 from conftest import make_hass
 
 
@@ -194,6 +195,9 @@ def test_one_still_target_and_one_still_thing_become_a_pin_once(tmp_path, monkey
     assert len(run(st.load_truth(hass))["marks"]) == 1
 
 
+_CONN = types.SimpleNamespace(send_result=lambda *args: None, send_error=lambda *args: None)
+
+
 def _declined_pin(tmp_path, monkeypatch):
     """A phone still at a spot it was pinned at, with the half hour since that pin over (or Sextant reloaded):
     (hass, layout, when, how often the pin store was loaded since)."""
@@ -222,7 +226,7 @@ def test_a_declined_auto_pin_does_not_load_the_pin_store_on_every_radar_tick(tmp
         sextant._truth_marks.clear()   # as after a start that could not read the file
     for n in range(1, 21):
         _cycle(hass, layout, t + 4 * n)
-    assert len(loads) <= 1
+    assert len(loads) == (0 if in_memory else 1), "memory decides it; where it cannot, the file does, once"
     assert len(run(st.load_truth(hass))["marks"]) == 1, "within a metre of the last one: still declined"
 
 
@@ -233,12 +237,42 @@ def test_a_declined_auto_pin_is_taken_once_the_pins_or_the_spot_allow_it(tmp_pat
         sextant._truth_marks.clear()
     _cycle(hass, layout, t + 4)
     assert len(run(st.load_truth(hass))["marks"]) == 1
-    store = run(st.load_truth(hass))
-    store["marks"][0]["x"] += 150.0                                    # the pin is moved 1.5 m away, as the Tune page saves one
-    run(st.save_truth(hass, store))
-    sextant._set_truth_marks(store["marks"])
+    [old] = run(st.load_truth(hass))["marks"]
+    run(ws.ws_truth_delete(hass, _CONN, {"id": 1, "type": "sextant/truth/delete", "mark_id": old["id"]}))   # in the Tune page
     _cycle(hass, layout, t + 8)
-    assert len(run(st.load_truth(hass))["marks"]) == 2, "no pin within a metre any more"
+    [new] = run(st.load_truth(hass))["marks"]
+    assert new["id"] != old["id"], "no pin within a metre any more"
+
+
+def test_a_pin_deleted_while_a_radar_tick_arrives_does_not_cost_that_tick_its_pin(tmp_path, monkeypatch):
+    """The Tune page holds the lock while it saves: the tick waits for it, as it did when it loaded the file itself."""
+    hass, layout, t, loads = _declined_pin(tmp_path, monkeypatch)
+    [old] = run(st.load_truth(hass))["marks"]
+
+    async def scenario():
+        lock, saving, go_on = asyncio.Lock(), asyncio.Event(), asyncio.Event()   # of this loop
+        for module in (sextant, st, ws):
+            monkeypatch.setattr(module, "TRUTH_LOCK", lock)
+
+        async def slow(hass, data):
+            saving.set()
+            await go_on.wait()
+            await st.save_truth(hass, data)
+
+        monkeypatch.setattr(ws, "save_truth", slow)
+        delete = asyncio.create_task(ws.ws_truth_delete(hass, _CONN, {"id": 1, "type": "sextant/truth/delete", "mark_id": old["id"]}))
+        await saving.wait()
+        sextant.apitricords = [_thing("phone", (520, 810), at=t + 4)]
+        sextant._radar_specs_cache["at"] = t + 4
+        tick = asyncio.create_task(sextant._radar_cycle(hass, layout, now=t + 4))   # the only one before the person gets up
+        for _ in range(5):
+            await asyncio.sleep(0)
+        go_on.set()
+        await asyncio.gather(delete, tick)
+
+    run(scenario())
+    [new] = run(st.load_truth(hass))["marks"]
+    assert new["id"] != old["id"]
 
 
 def test_a_declined_auto_pin_is_taken_once_the_person_sits_elsewhere(tmp_path, monkeypatch):

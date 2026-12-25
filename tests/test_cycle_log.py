@@ -1372,6 +1372,9 @@ def test_a_large_answer_read_again_from_tick_after_tick_is_queued_once(tmp_path,
         rec.read(i, "store.truth", (), _pin_store())
     assert rec.closed is None, "eight copies were over the limit"
     assert _bodies(rec) == 1 and rec.waiting < 2 * size
+    [body] = [line[-1] for line in rec._queue if isinstance(line[-1], str) and len(line[-1]) > 100_000]
+    again = [line[-1].text for line in rec._queue if isinstance(line[-1], cycle_log._Again)]
+    assert len(again) == 7 and all(text is body for text in again), "the one text, not seven equal ones"
     rec.flush()
     assert rec.waiting == 0
     reads = [line["v"] for line in lines(tmp_path) if line["k"] == "read"]
@@ -1393,6 +1396,24 @@ def test_a_large_answer_that_changes_is_queued_whole_each_time_it_does(tmp_path)
     assert [r.answer(line["i"], "store.truth", (), None) for line in r.ticks()] == loads
 
 
+@pytest.mark.parametrize("between", [None, cycle_log.Ready({"n": 1})], ids=["nothing", "a ready answer"])
+def test_a_large_answer_that_takes_turns_with_a_small_one_is_counted_whole_each_time(tmp_path, between):
+    """Each of them is written whole, so each must count as what the writer will hold."""
+    size = len(json.dumps(_pin_store(), separators=(",", ":")))
+    rec = recording(tmp_path)
+    loads = [_pin_store() if i % 2 else between for i in range(1, 9)]
+    for i, store in enumerate(loads, 1):
+        rec.tick(i, "radar", _START + i, float(i))
+        rec.read(i, "store.truth", (), store)
+    assert _bodies(rec) == 4 and rec.waiting >= 4 * size
+    rec.flush()
+    assert rec.waiting == 0
+    assert sum(line["k"] == "read" and line["v"] == _pin_store() for line in lines(tmp_path)) == 4
+    if between is None:
+        r = reader(tmp_path)
+        assert [r.answer(line["i"], "store.truth", (), "none") for line in r.ticks()] == loads
+
+
 def test_a_large_answer_read_again_after_an_id_was_learned_is_written_under_the_new_name(tmp_path):
     scrubber = cycle_log.Scrubber([])
     rec = cycle_log.Recording(str(tmp_path / "rec"), {"started": _START}, scrubber, until=_START + 9, max_mb=1)
@@ -1403,7 +1424,7 @@ def test_a_large_answer_read_again_after_an_id_was_learned_is_written_under_the_
     scrubber.add([_DEVICE_ID])
     rec.tick(2, "radar", _START + 1, 1.0)
     rec.read(2, "store.truth", (), store())
-    assert _bodies(rec) == 0
+    assert _bodies(rec) == 1, "it will be written whole, so it counts whole"
     rec.flush()
     assert [line["v"]["of"] for line in lines(tmp_path) if line["k"] == "read"] == [f"tag {_DEVICE_ID}", "tag " + scrubber.stand_in(_DEVICE_ID)]
 

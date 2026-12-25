@@ -5669,13 +5669,13 @@ async def _add_auto_pin(hass, ent, target, scale, now, frame=None):
     if len(samples) < truth_mod.MIN_SAMPLES:
         return False
     x, y = target["cords"]
-    # Someone in their usual seat is declined on every radar tick, and the file holds every pin's samples: the pins
-    # in memory are the file's, so they decide it without a load.
-    if _auto_pin_too_near(_auto_pin_declined.get(ent) or _auto_pins(_truth_marks, ent)[-5:], target, scale):
-        return False
     async with TRUTH_LOCK:  # the Tune page edits the same file
         if frame is not None and _frame_epoch.get(target["floor"], 0) != frame:
             return False   # an import moved the floor since the target was seen
+        # Someone in their usual seat is declined on every radar tick, and the file holds every pin's samples: the pins
+        # in memory are the file's, so they decide it without a load. Under the lock: a pin being deleted is gone from them.
+        if _auto_pin_too_near(_auto_pin_declined.get(ent) or _auto_pins(_truth_marks, ent)[-5:], target, scale):
+            return False
         store = await load_truth(hass)
         marks = store.setdefault("marks", [])
         mine = _auto_pins(marks, ent)
