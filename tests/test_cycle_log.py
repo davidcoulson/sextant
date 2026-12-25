@@ -560,6 +560,25 @@ def test_a_read_only_an_earlier_tick_still_at_work_answers_is_borrowed(tmp_path)
     assert dict(r.misses) == {("state", y): 2}
 
 
+@pytest.mark.parametrize("read, answers, misses, borrowed", [("B", None, 1, 0), ("A", "A", 0, 1)])
+def test_a_tick_whose_late_line_says_what_it_read_does_not_borrow_something_else(tmp_path, read, answers, misses, borrowed):
+    rec = recording(tmp_path)
+    x = ("sensor.x",)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.tick(2, "radar", _START, 0.0)
+    rec.read(1, "state", x, "A")
+    for i in range(3, 73):   # by the last of them the recorder has forgotten tick 2
+        rec.tick(i, "cycle", _START, 0.0)
+        rec.read(i, "state", x, "C")
+    rec.read(2, "state", x, read)
+    rec.close()
+    rec.flush()
+    r = reader(tmp_path)
+    asked = {line["i"]: r.answer(line["i"], "state", x, None) for line in r.ticks() if line["i"] == 2}
+    assert '"late":2' in all_text(tmp_path)
+    assert (asked, r.misses.total(), r.borrowed.total()) == ({2: answers}, misses, borrowed)
+
+
 def test_a_late_line_in_a_later_file_counts_the_miss(tmp_path):
     rec = recording(tmp_path)
     x = ("x",)

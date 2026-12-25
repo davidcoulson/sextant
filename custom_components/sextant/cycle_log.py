@@ -777,13 +777,14 @@ class Reader:
         key = _dumps([name, encode(args)])
         text = self._inside.get(i, {}).get(key)
         if text is None and key not in self._before:
-            # Nothing under its own number and nothing before it: in the house this tick did not ask. A replay runs
-            # the ticks one after another, so it may ask what the house asked only later, in a tick that began earlier
-            # and was still at work when this one began: its lines stand after this tick's. Its answer is the nearest
-            # the recording has. Counted apart from the misses: it is not what this tick read.
+            # Nothing under its own number and nothing before it: in the house this tick did not ask, or its read raised,
+            # or it asked after the recorder had forgotten it (a late line). A replay runs the ticks one after another, so
+            # it may ask what the house asked only later, in a tick that began earlier and was still at work when this one
+            # began: its lines stand after this tick's. Its answer is the nearest the recording has. Counted apart from
+            # the misses: it is not what this tick read. A late line that says this tick read something else makes it a miss.
             text = next((line["v"] for line in self._ahead
                          if line["k"] == "read" and line["key"] == key and None not in (i, line["i"]) and line["i"] < i), None)
-            if text is None:
+            if text is None or self._late.get((i, key), {hash(text)}) != {hash(text)}:
                 self._miss(name, args)
                 return default
             self._miss(name, args, self.borrowed)
