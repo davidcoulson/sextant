@@ -1286,10 +1286,6 @@ TUNING_SPEC = {
     "zone_clear_secs": (10.0, float, 0.0, 600.0),
     "zone_clear_inset_m": (0.75, float, 0.0, 5.0),
     "zone_agree_secs": (4.0, float, 0.0, 600.0),         # phones and watches: fix and nearest proxy name the same room; 0 = off
-    # Phones and watches: the dot this far (m) clear of its room's walls for this long (s)
-    # takes the dot's room. 0 s = off.
-    "zone_circle_exit_m": (1.0, float, 0.0, 10.0),
-    "zone_circle_exit_secs": (0.0, float, 0.0, 600.0),
     # A carried thing (a bag, a laptop, a case) with no person placed on its floor
     # was put down: it changes room only after another room leads for this long
     # without a break. No anchor or clear-move shortcut. 0 s = off.
@@ -1464,7 +1460,8 @@ TUNING_SPEC = {
 }
 # Settings that no longer exist. async_apply_tuning skips one that is sent and drops one that is stored,
 # never an error: an automation may still send it, and the Tuning page sends every stored key back.
-REMOVED_TUNING = frozenset({"zone_cross_secs", "zone_cross_floor", "zone_cross_stay_secs", "zone_cross_still_secs"})
+REMOVED_TUNING = frozenset({"zone_cross_secs", "zone_cross_floor", "zone_cross_stay_secs", "zone_cross_still_secs",
+                            "zone_circle_exit_m", "zone_circle_exit_secs"})
 
 # Reference fingerprints: receiver-to-receiver ranges, refreshed on a slow
 # cadence at the top of the loop (the receivers do not move).
@@ -9147,31 +9144,6 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
                   still_since=None, away_since=None, outvoted_since=None, let_in=None, entering=False)
         _habits_last[entity] = now
         return room, False, speed
-    # A phone or watch whose dot has been zone_circle_exit_m clear of its room's walls for
-    # zone_circle_exit_secs is out: it takes the dot's room. David's
-    # phone, 2026-12-04 16:58: two Great Room proxies held it there while the dot sat in the
-    # Morning Room. Replayed over a day (1 m, 45 s): 11.5% of fixes off the dot's room against
-    # 12.8%, 210 bounces against 137.
-    circle_secs = _tuning(layout, "zone_circle_exit_secs")
-    own = next((p for zid, p, _b, _n in zone_polys if zid == incumbent), None)
-    if (circle_secs > 0 and own is not None and instant_zone in valid and instant_zone != incumbent
-            and (layout.get("thing_classes") or {}).get(entity) in ("phone", "watch")
-            and isinstance(scale, (int, float)) and scale > 0
-            and own.distance(point) > _tuning(layout, "zone_circle_exit_m") * scale):
-        was = st.get("circle_out")
-        if was is None or was[0] != incumbent or now - was[2] > CROSS_GAP_S:   # unheard meanwhile: start again
-            st["circle_out"] = (incumbent, now, now)
-        else:
-            st["circle_out"] = (incumbent, was[1], now)
-            # Not through a shut door, nor a thing held still or shut in.
-            if now - was[1] >= circle_secs and instant_zone not in closed and not still and home is None:
-                st["probs"] = {instant_zone: 1.0}
-                st.update(zone=instant_zone, since=now, challenge=None, locked=False, clear=None, agree=None, left_at=None, entering=False,
-                          still_since=None, away_since=None, outvoted_since=None)
-                _habits_last[entity] = now
-                return instant_zone, False, speed
-    else:
-        st.pop("circle_out", None)
     if not probs:
         return (incumbent if incumbent is not None else instant_zone), False, speed
     best = max(probs, key=probs.get)

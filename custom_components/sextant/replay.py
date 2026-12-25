@@ -33,7 +33,7 @@ ROOM_KEYS = (
     "zone_lock_warmup_secs", "zone_unlock_margin", "zone_unlock_secs", "far_move_margin", "far_move_secs",
     "zone_anchor_inset_m", "habit_margin_gain", "motion_settle_secs", "motion_hold_secs",
     "motion_hold_release_m", "motion_hold_release_secs",
-    "zone_clear_secs", "zone_clear_inset_m", "zone_agree_secs", "zone_circle_exit_m", "zone_circle_exit_secs",
+    "zone_clear_secs", "zone_clear_inset_m", "zone_agree_secs",
 )
 
 

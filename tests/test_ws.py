@@ -144,9 +144,9 @@ def test_layout_save_clips_each_spot_to_its_one_room(tmp_path):
 def test_the_panels_apply_with_a_stored_removed_setting_succeeds(tmp_path):
     """The Tuning page sends every stored key back (sextant-health.js _saveTuning): one that is no longer a setting too."""
     hass = _hass_with_layout(tmp_path, _layout())
-    hass.data["sextant"]["layout"]["tuning"] = {"zone_cross_secs": 4, "zone_switch_secs": 30}   # as an older store holds it
+    hass.data["sextant"]["layout"]["tuning"] = {"zone_cross_secs": 4, "zone_circle_exit_secs": 45, "zone_switch_secs": 30}   # as an older store holds it
     conn = _Conn()
-    run(ws.ws_tuning_set(hass, conn, {"id": 4, "type": "sextant/tuning/set", "settings": {"zone_cross_secs": 4, "zone_switch_secs": 30},
+    run(ws.ws_tuning_set(hass, conn, {"id": 4, "type": "sextant/tuning/set", "settings": {"zone_cross_secs": 4, "zone_circle_exit_secs": 45, "zone_switch_secs": 30},
                                       "reset": True, "keep_maps": True}))
     assert not conn.errors and conn.results[-1][1]["tuning"] == {"zone_switch_secs": 30}
     assert st.get_layout(hass)["tuning"] == {"zone_switch_secs": 30}

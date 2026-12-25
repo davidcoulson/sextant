@@ -3376,7 +3376,7 @@ def _phone_shut_in_watch_out(monkeypatch, worn=True, read_age=0.0, phone_x=200.0
     layout = {"thing_classes": {"dphone": "phone", "dwatch": "watch"},
               "thing_owners": {"dphone": "person.d", "dwatch": "person.d"},
               "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0,
-                         "zone_circle_exit_secs": 0.0, **(tuning or {})}}
+                         **(tuning or {})}}
     room = lambda x: "Kitchen" if x < 100 else "Hall" if x < 400 else "Office"
     kf = lambda x, v: {"floor": "F", "P": np.diag([1.0, 1.0, 1.0, 1.0]), "x": np.array([x, 50.0, v, 0.0])}
     out = []
@@ -4225,36 +4225,6 @@ def test_a_thing_is_unattended_with_no_person_on_its_floor():
     assert not alone(unattended_move_secs=0)             # off
 
 
-def test_a_dot_well_out_of_its_room_for_long_enough_takes_the_dots_room():
-    rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False),
-             ("Den", Polygon([(400, 0), (800, 0), (800, 400), (400, 400)]), 5.0, False)]
-
-    def run(secs, **kw):
-        # Every other way out of the Den is slow here, so only the circle exit can move it by 155 s.
-        lay = {"tuning": {"zone_lock_warmup_secs": 0.0, "zone_circle_exit_secs": secs, "zone_clear_secs": 0.0,
-                          "zone_switch_secs": 600.0, "zone_unlock_secs": 600.0}, "thing_classes": {"e": "phone"}}
-
-        def elect(px, t, **more):
-            return sextant._elect_zone("e", "F", "Kitchen" if px < 400 else "Den", Point(px, 200.0), _kf(px, 200.0, sigma_px=20.0),
-                                       rooms, 100.0, lay, now=float(t), **more)[0]
-        sextant._zone_state.clear()
-        for t in range(0, 65, 5):
-            assert elect(600, t) == "Den"
-        for t in range(65, 110, 5):
-            assert elect(350, t) == "Den"                          # 0.5 m out: not clear of the wall
-        for t in range(110, 155, 5):
-            assert elect(150, t, **kw) == "Den"                    # 2.5 m out, the clock runs ...
-        return elect(150, 155, **kw), elect(150, 160, **kw)
-
-    assert run(45.0) == ("Kitchen", "Kitchen")                     # ... 45 s: out
-    assert run(0.0) == ("Den", "Den")                              # off
-    assert run(45.0, closed={"Kitchen"}) == ("Den", "Den")         # not through a shut door
-    assert run(45.0, still=True) == ("Den", "Den")                 # nor a thing its motion sensor holds still
-    sextant._shut_in.clear(), sextant._let_out.clear()
-    assert run(45.0, doors_shut={"Den": 1.0}) == ("Den", "Den")    # nor one shut in the Den: only the door rules let it out
-    assert sextant._shut_in.pop("e") == ("F", "Den", 1.0)
-
-
 def test_elect_zone_takes_no_claim():
     """The cross-over elector is gone: nothing names a room for the election but the fix, the anchor and the doors."""
     import inspect
@@ -4271,7 +4241,7 @@ def test_elect_zone_takes_no_claim():
         assert sextant._elect_zone("e", "F", "Kitchen" if px < 400 else "Den", Point(px, 200.0), None, rooms, 100.0, lay, now=float(t),
                                    doors_shut={"Kitchen": 1.0})[0] == "Kitchen"
     assert sextant._shut_in.pop("e") == ("F", "Kitchen", 1.0)
-    assert not {"stay_out", "stay_left", "unheard", "circle_left"} & set(sextant._zone_state.pop("e"))
+    assert not {"stay_out", "stay_left", "unheard", "circle_left", "circle_out"} & set(sextant._zone_state.pop("e"))
 
 
 def test_slot_share_is_the_last_two_minutes_of_framed_cycles():
