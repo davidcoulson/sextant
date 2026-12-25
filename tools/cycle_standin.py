@@ -19,6 +19,7 @@ import logging
 import re
 import sys
 import time
+import traceback
 import types
 import warnings
 import zoneinfo
@@ -31,7 +32,7 @@ from conftest import make_hass  # noqa: E402 - importing it also puts the stubbe
 
 # What an entity says of itself, as written in a `state` line.
 _SAID = ("native_value", "is_on", "state", "extra_state_attributes", "available", "latitude", "longitude",
-         "location_accuracy", "location_name", "source_type", "icon", "entity_picture", "name")
+         "location_accuracy", "location_name", "in_zones", "source_type", "icon", "entity_picture", "name")
 # What Home Assistant keeps or shows of it beside its state, that a class may give as a property. Whatever else it has
 # an `_attr_` for is written too (_kept). `_unrecorded_attributes` is what the house's history leaves out.
 _KEPT = ("unique_id", "device_info", "device_class", "state_class", "unit_of_measurement", "native_unit_of_measurement",
@@ -184,10 +185,12 @@ class _Components:
 
 class _States:
     """The state machine: it holds what the engine's own entities wrote, and nothing else. `own` is entity id -> its
-    state as this run last wrote it, or None once the run has removed it."""
+    state as this run last wrote it, or None once the run has removed it. `zones` is zone id -> name, as the engine was
+    last told them."""
 
     def __init__(self, hass, ask):
         self._hass, self._ask, self.own = hass, ask, {}
+        self.zones = {}
         self._registered = {}   # entity id -> the text of what its last `entity` line said of _kept
 
     def register(self, entity, op: str) -> None:
@@ -207,8 +210,7 @@ class _States:
         return [st for st in self.own.values() if st is not None and (domain is None or st.entity_id.startswith(f"{domain}."))]
 
     def async_remove(self, entity_id) -> None:
-        if entity_id in self.own:
-            self.own[entity_id] = None
+        self.own[entity_id] = None   # one this run never wrote too: the recording still has it
         self._hass.out({"k": "entity", "op": "remove", "e": entity_id})
 
     def write(self, entity) -> None:
@@ -217,6 +219,12 @@ class _States:
         if self._registered.get(entity.entity_id) != text(_kept(entity)):
             self.register(entity, "change")
         said = _said(entity, _SAID)
+        if said.get("in_zones") is not None and said.get("location_name") is None:
+            # Home Assistant's own (2026.10.1, device_tracker.TrackerEntity): a name goes first, then the zones it is in, then
+            # its coordinates. Of several zones the smallest that is not passive counts.
+            # shortcut: neither is recorded, so here it is the first there is; the engine names zones of one name only.
+            names = {**self.zones, "zone.home": "home"}
+            said["state"] = next((names[zone] for zone in said["in_zones"] if zone in names), "not_home")
         self._hass.out({"k": "state", "e": entity.entity_id, **said})
         # shortcut: its attributes are the entity's own; those Home Assistant adds (friendly_name, icon, a tracker's
         # source_type and coordinates) are left out. Add them when the engine comes to read one back.
@@ -351,7 +359,7 @@ def build(config_dir: str, out):
     """A hass whose every published thing is handed to `out`, with `entry` and `add` for the platforms' start,
     `clock`, and `drain()` for the tasks the engine started."""
     hass = make_hass(config_dir)
-    hass.out, hass.untapped, hass.where, hass.clock = out, Counter(), None, Clock()
+    hass.out, hass.untapped, hass.warned, hass.where, hass.clock = out, Counter(), Counter(), None, Clock()
 
     def ask(what, *args) -> None:
         what = " ".join([what, *[a for a in args if isinstance(a, str)]])
@@ -393,15 +401,23 @@ def build(config_dir: str, out):
                 out(_error(hass.where, err))
             if not done.done():   # else it was taken back while it ran
                 done.set_result(result)
+        for done, what in failed:
+            if done._log_traceback:   # asyncio's own mark: nobody has asked for its error
+                done.exception()   # said here, so asyncio need not
+                out({"k": "error", "where": hass.where, "what": f"{what}, in a job nobody waited for"})
+        failed.clear()
+
+    failed = []   # the executor jobs of this tick that raised, and what to say of each if nobody waits for it
 
     def executor(function, *args):
-        """Inline, and at once: the engine does not always wait for it.
-        shortcut: the error of a job nobody waits for is lost, where Home Assistant logs it; make it a line if one shows up."""
+        """Inline, and at once: the engine does not always wait for it."""
         done = asyncio.get_running_loop().create_future()
         try:
             done.set_result(function(*args))
         except Exception as err:  # noqa: BLE001 - for whoever waits for it
             done.set_exception(err)
+            at = traceback.extract_tb(err.__traceback__)[-1]   # no line number: another version of the code has another
+            failed.append((done, f"{type(err).__name__} in {Path(at.filename).name} {at.name}"))
         return done
 
     hass.async_create_task = hass.async_create_background_task = create_task
@@ -418,11 +434,18 @@ def build(config_dir: str, out):
 
 
 class _Errors(logging.Handler):
+    """An error the engine logs is a line. A warning is often an error it caught: it is counted in `hass.warned`, by the
+    text in the code, without what that was filled in with. One with nothing to fill in may have been made of its
+    values, and is counted by its place."""
+
     def __init__(self, hass):
-        super().__init__(logging.ERROR)
+        super().__init__(logging.WARNING)
         self._hass = hass
 
     def emit(self, record) -> None:
+        if record.levelno < logging.ERROR:
+            self._hass.warned[str(record.msg) if record.args else f"{record.filename} {record.funcName}"] += 1
+            return
         what = record.getMessage()
         if record.exc_info and record.exc_info[0] is not None:
             what = f"{record.exc_info[0].__name__}: {what}"
@@ -442,10 +465,11 @@ def install(hass, time_zone: str = "UTC") -> None:
         for key, value in vars(Entity).items():
             if not key.startswith("__"):
                 setattr(getattr(sys.modules[f"homeassistant.components.{module}"], name), key, value)
-    # Not in conftest. Without `_attr_in_zones` a tracker says where it is in `location_name`.
+    # Not in conftest. With `_attr_in_zones`, as Home Assistant has since 2026.9, a tracker says there where it is, and
+    # without it in `location_name`.
     sys.modules["homeassistant.components.device_tracker"] = types.SimpleNamespace(
         SourceType=types.SimpleNamespace(GPS="gps", ROUTER="router", BLUETOOTH_LE="bluetooth_le"),
-        TrackerEntity=type("TrackerEntity", (Entity,), {}))
+        TrackerEntity=type("TrackerEntity", (Entity,), {"_attr_in_zones": None}))
     sys.modules["homeassistant.helpers.device_registry"].DeviceInfo = dict
     # The house's zone, not this machine's: the engine reads the hour of the day in it.
     sys.modules["homeassistant.util.dt"].get_default_time_zone = lambda: zoneinfo.ZoneInfo(time_zone)

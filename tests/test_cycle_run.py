@@ -46,10 +46,10 @@ def run_recording(recording, out, *args, seed="0"):
 
 def _published(lines):
     """What a replay has to repeat of the live house: all but what was asked around the door (live, the door's own
-    readers ask Home Assistant too) and the bytes of the saved layout (it holds the things' ids, and a recording
+    readers ask Home Assistant too), the count of the warnings, which only the runner writes, and the bytes of the saved layout (it holds the things' ids, and a recording
     holds a stand-in for each)."""
     return [{**line, "sha": None} if line["k"] == "save" and line["key"] == "sextant" else line
-            for line in lines if line["k"] != "untapped"]
+            for line in lines if line["k"] not in ("untapped", "warned")]
 
 
 def _ticks(recording) -> int:
@@ -255,6 +255,39 @@ def test_an_error_inside_a_tick_fails_the_run(recorded, tmp_path, constant, wher
     assert done.stderr.startswith(f"{_ticks(recorded[0])} ticks, "), "the run went on to the end"
 
 
+def test_what_the_engine_loses_or_catches_is_said_without_its_text(recorded, tmp_path):
+    code = _engine_copy(tmp_path)
+    (code / "sextant" / "newer.py").write_text('raise RuntimeError("Robin is in the Kitchen")\n')
+    with open(code / "sextant" / "__init__.py", "a") as f:
+        f.write("""
+_one = world.TICKS["cycle"]
+def _fails(name):
+    raise OSError(name + " is in the Kitchen")
+async def _more(hass, *args):
+    await _one(hass, *args)
+    if not hass.data.get("asked"):
+        hass.data["asked"] = True
+        hass.async_add_executor_job(_fails, "Robin")
+        try:
+            await hass.async_add_executor_job(_fails, "Sam")
+        except OSError:
+            _LOGGER.warning("%s was not found", "Sam")
+        try:
+            await asyncio.gather(hass.async_add_executor_job(_fails, "Tom"))
+        except OSError:
+            _LOGGER.warning("%s was not found", "Tom")
+        _LOGGER.warning("Tom" + " is out")
+world.TICKS["cycle"] = _more
+""")
+    done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--code", code)
+    assert done.returncode == 3, done.stderr
+    errors = [(line["where"], line["what"]) for line in out if line["k"] == "error"]
+    assert errors == [("import newer", "RuntimeError"), ("cycle", "OSError in __init__.py _fails, in a job nobody waited for")]
+    warned = {line["what"]: line["n"] for line in out if line["k"] == "warned"}
+    assert warned["%s was not found"] == 2 and warned["__init__.py _more"] == 1, "one that is made of its values is named by its place"
+    assert not [what for what in warned if "Tom" in what or "Sam" in what]
+
+
 def test_a_tick_this_code_does_not_have_is_an_error_and_the_run_goes_on(recorded, tmp_path):
     renamed = []
 
@@ -274,6 +307,83 @@ def test_a_tick_this_code_does_not_have_is_an_error_and_the_run_goes_on(recorded
 def test_a_setting_that_names_nothing_is_refused(recorded, tmp_path):
     done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--set", "sextant.NO_SUCH_CONSTANT=1")
     assert done.returncode == 2 and "NO_SUCH_CONSTANT" in done.stderr and out is None, "no output is left"
+
+
+@pytest.mark.parametrize("args, why", [
+    (("--set", "sextant.NO_SUCH_CONSTANT=1"), "NO_SUCH_CONSTANT"),
+    (("--stores", "{stores}", "--from", "100000"), "ends before"),   # known only once it has been read through
+    (("--ticks", "-1"), "--ticks"), (("--stores", "{stores}", "--from", "0"), "--from")])
+def test_a_refused_run_leaves_an_earlier_output_alone(recorded, dumped, tmp_path, args, why):
+    (out := tmp_path / "out.jsonl").write_text('{"i":1,"k":"earlier"}\n')
+    done, lines = run_recording(recorded[0], out, *(arg.format(stores=dumped) for arg in args))
+    assert done.returncode == 2 and why in done.stderr and lines == [{"i": 1, "k": "earlier"}]
+    assert [left.name for left in tmp_path.iterdir()] == [out.name]
+
+
+@pytest.mark.parametrize("args", [("--ticks", "-1"), ("--stores", "nowhere", "--from", "0")])
+def test_a_number_that_cannot_be_is_refused_before_anything_is_opened(tmp_path, args):
+    done, _none = run_recording(tmp_path / "nowhere", tmp_path / "out.jsonl", *args)
+    assert done.returncode == 2 and args[-2] in done.stderr
+
+
+def test_an_output_among_the_recording_is_refused(recorded, tmp_path):
+    recording = shutil.copytree(recorded[0], tmp_path / "rec")
+    before = {path.name: path.read_bytes() for path in recording.iterdir()}
+    (tmp_path / "link").symlink_to(recording)
+    for out in (recording / "header.json", recording / "9999.jsonl.zst", tmp_path / "link" / "out.jsonl"):
+        done = _python(ROOT / "tools" / "cycle_run.py", recording, "--out", out)
+        assert done.returncode == 2 and "--out" in done.stderr
+    assert {path.name: path.read_bytes() for path in recording.iterdir()} == before
+
+
+# --- a damaged recording ------------------------------------------------------ #
+
+
+def in_hours(recording, to, *cuts):
+    """A copy of the recording in as many files as there are `cuts` and one more, each cut at a share of its lines."""
+    shutil.copytree(recording, to)
+    (path,) = to.glob("*.jsonl.*")
+    lines = unpacked(path).splitlines(keepends=True)
+    ends = [0, *(int(len(lines) * cut) for cut in cuts), len(lines)]
+    for n, (start, end) in enumerate(zip(ends, ends[1:])):
+        path.with_name(f"{n:04d}{''.join(path.suffixes)}").write_bytes(
+            (cycle_log.zstd if path.suffix == ".zst" else gzip).compress("".join(lines[start:end]).encode()))
+    return to
+
+
+def cut(recording, n):
+    """Loses the second half of file `n`."""
+    path = sorted(recording.glob("*.jsonl.*"))[n]
+    path.write_bytes(path.read_bytes()[:path.stat().st_size // 2])
+    return recording
+
+
+def _damage(lines):
+    return [(line["what"].partition(".")[0], line["last"]) for line in lines if line["k"] == "damage"]
+
+
+def test_what_a_damaged_recording_has_lost_is_in_the_output_and_on_the_screen(recorded, tmp_path):
+    whole = in_hours(recorded[0], tmp_path / "whole", 0.4, 0.7)
+    done, out = run_recording(whole, tmp_path / "whole.jsonl")
+    assert done.returncode == 0 and _damage(out) == [] and "DAMAGED" not in done.stderr
+    for n, last in ((1, False), (2, True)):
+        done, out = run_recording(cut(shutil.copytree(whole, tmp_path / f"cut{n}"), n), tmp_path / f"cut{n}.jsonl", "--ticks", 3)
+        assert done.returncode in (0, 3) and _damage(out) == [(f"000{n}", last)], "said though the run ends before it"
+        assert re.search(rf"DAMAGED: 000{n}\S+ was cut short: \d+ lines", done.stderr)
+    next((gone := shutil.copytree(whole, tmp_path / "gone")).glob("0001.*")).unlink()
+    done, out = run_recording(gone, tmp_path / "gone.jsonl", "--ticks", 3)
+    assert _damage(out) == [("no file 0001", False)] and "DAMAGED: no file 0001" in done.stderr
+
+
+def test_an_answer_that_cannot_be_parsed_is_damage(recorded, tmp_path):
+    def broken(text):
+        return text.replace('"v":{', '"v":{{', 1) if '"n":"state"' in text else text
+    recording = shutil.copytree(recorded[0], tmp_path / "rec")
+    (path,) = recording.glob("*.jsonl.*")
+    data = "".join(broken(text) for text in unpacked(path).splitlines(keepends=True)).encode()
+    path.write_bytes((cycle_log.zstd if path.suffix == ".zst" else gzip).compress(data))
+    done, out = run_recording(recording, tmp_path / "out.jsonl")
+    assert ("an answer of state", False) in _damage(out), done.stderr
 
 
 def test_ticks_ends_the_run_early_and_keep_leaves_the_engine_s_own_files(recorded, played, tmp_path):
@@ -510,12 +620,56 @@ def test_the_engine_reads_back_what_this_run_wrote_as_home_assistant_would_show_
     assert world.state(hass, LOCATION) is None and len(hass.recorded.asked) == 1
 
 
-@pytest.mark.parametrize("name, latitude, longitude, state", [
-    (None, 1.0, 2.0, "not_home"), (None, 0.0, 0.0, "not_home"), ("Work", 1.0, 2.0, "Work"), (None, None, None, "unknown"), (None, 1.0, None, "unknown")])
-def test_a_tracker_with_coordinates_and_no_zone_is_not_home(replaying, name, latitude, longitude, state):
-    hass, tracker = replaying({}), "device_tracker.robin_sextant"
-    hass.states.write(types.SimpleNamespace(entity_id=tracker, _attr_location_name=name, _attr_latitude=latitude, _attr_longitude=longitude))
-    assert world.state(hass, tracker).state == state
+def _tracker(**fix):
+    """The engine's own tracker with that fix, on the TrackerEntity of the stand-in: where its zones stand, as in a run."""
+    code = f"""
+import json, sys, types
+sys.path[:0] = [{str(ROOT / "tools")!r}, {str(ROOT / "tests")!r}]
+import conftest, cycle_standin
+lines = []
+hass = cycle_standin.build("/nonexistent", lines.append)
+cycle_standin.install(hass)
+from sextant import device_tracker, world
+world.zones = lambda hass: [types.SimpleNamespace(entity_id="zone.office", name="Work")]
+hass.states.zones = {{"zone.office": "Work"}}   # as the runner fills it when the engine asks
+entity = device_tracker.SextantPersonTracker("Robin", "robin")
+entity.hass, entity.entity_id = hass, "device_tracker.robin_sextant"
+entity.set_fix({fix!r})
+print(json.dumps([[line.get("in_zones"), "location_name" in line] for line in lines if line["k"] == "state"]
+                 + [hass.states.own[entity.entity_id].state]))
+"""
+    done = _python("-c", code)
+    assert done.returncode == 0, done.stderr
+    said, state = json.loads(done.stdout)
+    return *said, state
+
+
+# What Home Assistant 2026.10.1 shows, worked out by hand from TrackerEntity.state and async_write_ha_state in its
+# components/device_tracker: a name first, then the zones, then the coordinates.
+@pytest.mark.parametrize("fix, zones, state", [
+    ({"location_name": "home", "latitude": 1.0, "longitude": 2.0}, ["zone.home"], "home"),
+    ({"location_name": "not_home", "latitude": 1.0, "longitude": 2.0}, [], "not_home"),
+    ({"location_name": "Work"}, ["zone.office"], "Work"),
+    ({"location_name": "Gym"}, [], "not_home"),   # no zone of that name
+    ({"location_name": None, "latitude": 1.0, "longitude": 2.0}, None, "not_home"),   # in none: a recording holds no zone's place
+    ({"location_name": None, "latitude": 0.0, "longitude": 0.0}, None, "not_home"),
+    ({"location_name": None, "latitude": 1.0}, None, "unknown"),
+])
+def test_a_tracker_takes_the_branch_and_has_the_state_it_has_in_the_house(fix, zones, state):
+    assert _tracker(source="ble", **fix) == (zones, False, state)
+
+
+def test_a_name_goes_before_the_zones_and_a_zone_that_is_not_there_is_none(replaying):
+    hass, tracker = replaying({("zones", ()): [("zone.home", "Our place"), ("zone.office", "Work")]}), "device_tracker.robin_sextant"
+
+    def shown(**said):
+        hass.states.write(types.SimpleNamespace(entity_id=tracker, **{f"_attr_{key}": value for key, value in said.items()}))
+        return world.state(hass, tracker).state
+    assert shown(in_zones=["zone.office"]) == "not_home", "the run has not asked for the zones yet: none is known but home"
+    world.zones(hass)
+    assert shown(in_zones=["zone.office"]) == "Work" and shown(in_zones=["zone.gone", "zone.office"]) == "Work"
+    assert shown(in_zones=["zone.home"]) == "home", "whatever it is called"
+    assert shown(in_zones=["zone.home"], location_name="Garden") == "Garden"
 
 
 def test_a_readings_question_is_counted_each_time_though_the_recording_is_asked_once_a_tick():
@@ -548,13 +702,27 @@ def test_the_state_of_no_entity_fails_as_it_does_in_the_house(replaying):
 
 
 def test_an_entity_this_run_has_not_written_is_answered_from_the_recording(replaying):
-    door, nobody = "binary_sensor.dining_door", "sensor.nobody_sextant_person_location"
+    door = "binary_sensor.dining_door"
     hass = replaying({("state", (door,)): _state("on")})
     hass.states.write(_entity(LOCATION, "Dining"))
-    hass.states.async_remove(nobody)   # asked to go, never written: not this run's
     assert world.state(hass, door).state == "on"
-    assert world.state(hass, nobody) is None
-    assert hass.recorded.asked == [("state", (door,)), ("state", (nobody,))]   # the second is the recording's miss to count
+    assert hass.recorded.asked == [("state", (door,))]
+
+
+def test_what_this_run_has_removed_is_gone_though_it_never_wrote_it(replaying):
+    gone, kept, wifi = "sensor.a_sextant_room", "sensor.b_sextant_room", "device_tracker.a_wifi"
+    router = {"source_type": "router"}
+    hass = replaying({
+        ("state", (gone,)): _state("Den"), ("entity_ids", ("sensor",)): [gone, kept],
+        ("states", ("sensor",)): [{"e": gone, **_state("Den")}, {"e": kept, **_state("Den")}],
+        ("device_trackers", ()): [(wifi, "home", router)]})
+    hass.states.write(_entity(kept, "Dining"))
+    for entity in (gone, wifi):
+        hass.states.async_remove(entity)
+    assert world.state(hass, gone) is None and world.entity_ids(hass, "sensor") == [kept] and world.device_trackers(hass) == []
+    assert [(st.entity_id, st.state) for st in world.states(hass, "sensor")] == [(kept, "Dining")]
+    hass.states.write(_entity(gone, "Kitchen"))   # made again
+    assert world.state(hass, gone).state == "Kitchen" and world.entity_ids(hass, "sensor") == [gone, kept]
 
 
 def test_a_list_keeps_the_recorded_membership_and_carries_this_run_s_newer_state(replaying):
@@ -693,3 +861,36 @@ world.TICKS["start"] = _more
                  if json.loads(text)["k"] == "tick" and json.loads(text)["i"] == 60]
     (said,) = [line["d"] for line in out if line["k"] == "event"]
     assert said == {"t": moment, "door": "off"}, "shut since: it was open when the recording began"
+
+
+def test_a_restart_keeps_the_layout_the_engine_made_of_the_one_in_its_store(recorded, dumped, tmp_path):
+    code = _engine_copy(tmp_path)
+    with open(code / "sextant" / "__init__.py", "a") as f:   # a release that moves the layout on when it starts
+        f.write("""
+from . import storage
+_start, _cycle = world.TICKS["start.layout"], world.TICKS["cycle"]
+async def _moved_on(hass, *args):
+    await _start(hass, *args)
+    storage._bucket(hass)["layout"] = {**storage.get_layout(hass), "moved_on": True}
+async def _said(hass, *args):
+    hass.bus.async_fire("sextant_test", {"moved_on": storage.get_layout(hass).get("moved_on")})
+    await _cycle(hass, *args)
+world.TICKS["start.layout"], world.TICKS["cycle"] = _moved_on, _said
+""")
+
+    def moved_on(stores, name):
+        done, out = run_recording(recorded[0], tmp_path / name, "--code", code, "--stores", stores, "--from", RESTART)
+        assert done.returncode == 0, done.stderr
+        return {line["d"]["moved_on"] for line in out if line["k"] == "event"}
+    assert moved_on(dumped, "same.jsonl") == {True}, "the store holds the plan the recording has at that tick"
+    other = shutil.copytree(dumped, tmp_path / "other")
+    layout = json.loads((other / "sextant.json").read_text())
+    layout["tuning"]["zone_switch_secs"] = 7.0
+    (other / "sextant.json").write_text(json.dumps(layout))
+    assert moved_on(other, "other.jsonl") == {None}, "another one: the recording's goes over it"
+
+
+def test_a_restarted_run_says_where_it_began(recorded, dumped, played, tmp_path):
+    _done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--stores", dumped, "--from", RESTART)
+    assert [(line["i"], line["n"]) for line in out if line["k"] == "from"] == [(None, RESTART)]
+    assert not [line for line in played[1] if line["k"] == "from"]

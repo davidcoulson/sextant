@@ -36,7 +36,11 @@ cycle_log.Reader.answer), one line for each question in a tick, with `asks`, how
 at the end of the tick, sorted, the misses first. `unknown` is a reader newer than the recording, which was answered with its
 default: a line for each at the end of the run, with its `asks`. `untapped` is what it asked of Home Assistant around the recording: a
 line the first time, and one with the count `n` at the end of the run. Two are there in every run, with `n` 0: they are
-what a replay never has (NOT_PLAYED).
+what a replay never has (NOT_PLAYED). `warned`, at the end too, is a warning the engine logged, `n` times, by the text in the
+code and without its values: often an error it caught.
+Two kinds stand before the first tick. `damage` is what the recording has lost: a file cut short or not there (and later, in
+its tick, an answer that cannot be parsed). It is on the screen too. A last file that is gone cannot be seen: nothing in a
+recording says how many there were. `from` is the number of the tick a restart began at.
 
 Some reads of the entity and device registries stay `untapped` on purpose:
 - The device of a room's sensor (binary_sensor._device), asked again and again by link_room_areas: it only leads to an
@@ -57,14 +61,14 @@ The output holds rooms, positions and GPS fixes of real people, and so do the du
 the folder of --dump-stores, which only their owner can read; the screen gets counts. The folder the engine writes its
 own files to is as private, and is deleted at the end unless --keep.
 
-Exit 0: the run finished. 3: it finished, and the engine logged an error (`error` lines). 2: refused, nothing played.
+Exit 0: the run finished. 3: it finished, and there are `error` lines. 2: refused; what was at --out before is still there. 1: the
+run failed, and --out holds what it had written by then.
 Run it as the tests are run: Python 3.14, with requirements_test.txt.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import copy
 import importlib
 import importlib.util
@@ -102,10 +106,12 @@ def untapped_kind(what: str) -> str:
 
 
 class Lines:
-    """The output: each line with the number of the tick it came from, written as it comes."""
+    """The output: each line with the number of the tick it came from, written as it comes. It takes its place at `path`
+    once `settle` is called: a run may still be refused after its first lines, and then what was there before stays."""
 
     def __init__(self, path: str, text):
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        self._path, self._new = path, f"{path}.new"
+        fd = os.open(self._new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         os.fchmod(fd, 0o600)   # one that was there before keeps its mode otherwise
         self._f, self._text = os.fdopen(fd, "w", encoding="utf-8"), text
         self.i = None
@@ -115,8 +121,17 @@ class Lines:
         self.kinds[line["k"]] += 1
         self._f.write(self._text({"i": self.i, **line}) + "\n")
 
-    def close(self) -> None:
+    def settle(self) -> None:
+        if self._new:
+            os.replace(self._new, self._path)
+            self._new = None
+
+    def close(self, refused: bool) -> None:
         self._f.close()
+        if not refused:
+            self.settle()
+        elif self._new:
+            os.unlink(self._new)
 
 
 class Refused(Exception):
@@ -163,9 +178,9 @@ class Source:
     an entity is answered as Home Assistant would answer it: with the state the engine last wrote, in the very tick
     that wrote it, where the recording holds what the house had when the tick first asked; and with nothing once the
     run has removed it. Until the run's first write of an entity the recording answers. A list keeps the recorded
-    members and their order, each with the run's own state if it has one. That covers `state`, `states` and
-    `device_trackers`; `entity_ids` holds only members, `zones` none of the engine's, and `last_state` is what was
-    there before the run.
+    members and their order, each with the run's own state if it has one, but for those the run has removed. That covers
+    `state`, `states`, `device_trackers` and `entity_ids`; `zones` holds none of the engine's, and `last_state` is what
+    was there before the run.
 
     And each readings answer is decoded once a tick. They are megabytes, the engine asks for them again for every
     thing, and decoding one takes as long as the rest of a cycle. (Each time counts as an ask all the same.) In the house it is handed Bermuda's one cached
@@ -178,13 +193,14 @@ class Source:
         # Of a tracker the recording holds the attributes the Wi-Fi view reads, if it has them.
         "device_trackers": (lambda entry: entry[0], lambda entry, st: (
             entry[0], st.state, {key: st.attributes[key] for key in entry[2] if key in st.attributes})),
+        "entity_ids": (lambda entry: entry, lambda entry, st: entry),
     }
 
     def __init__(self, reader, log, states, stores=None):
         """`log` is the cycle_log module `reader` is of; `states` the stand-in's state machine; `stores` its Store files,
         when they were seeded for a restart: the ones there now are the run's own from here on."""
         self._stores, self._seeded = stores, frozenset(stores or ())
-        self._reader, self._log, self._own = reader, log, states.own
+        self._reader, self._log, self._states, self._own = reader, log, states, states.own
         self._tick, self._held = None, {}
 
     def _as_read(self, name, plain):
@@ -218,7 +234,9 @@ class Source:
         if name in self.LISTS and answer:
             entity, entry_of = self.LISTS[name]
             answer = [self._as_read(name, [entry_of(entry, own)])[0] if (own := self._own.get(entity(entry))) else entry
-                      for entry in answer]
+                      for entry in answer if self._own.get(entity(entry), entry) is not None]
+        elif name == "zones":
+            self._states.zones = dict(answer)   # a tracker that names one of them has its name for a state
         return answer
 
 
@@ -230,7 +248,13 @@ def _own_cycle_log():
     return module
 
 
-def _load_engine(code: str | None) -> None:
+def damaged(line: dict) -> str:
+    """A `damage` line in words."""
+    return (f"DAMAGED: {line['what']}" + ("" if line["lines"] is None else f" was cut short: {line['lines']} lines of it could be read")
+            + (". What came after that is NOT COMPARED." if line["last"] else ". All after that may be wrong."))
+
+
+def _load_engine(code: str | None, lines) -> None:
     """The engine as the package `sextant`, the way tests/conftest.py loads it, from `code` if that is given."""
     if code:
         if not (Path(code) / "sextant" / "__init__.py").is_file():
@@ -238,8 +262,10 @@ def _load_engine(code: str | None) -> None:
         sys.path.insert(0, str(Path(code).resolve()))   # before this checkout's, which conftest has put there
     engine = importlib.import_module("sextant")
     for found in pkgutil.iter_modules(engine.__path__):   # all of them now: the clock is to stand in each from the first tick
-        with contextlib.suppress(Exception):   # a platform that does not load shows as a tick the code does not have
+        try:
             importlib.import_module(f"sextant.{found.name}")
+        except Exception as err:  # noqa: BLE001 - its text may be anything
+            lines({"k": "error", "where": f"import {found.name}", "what": type(err).__name__})
     if "sextant.world" not in sys.modules:
         raise Refused("this code has no world.py: it cannot be replayed")
 
@@ -305,19 +331,29 @@ async def _play(reader, source, hass, lines, step, limit, restart=None, restored
     `restored` is called once the start of a restart was played."""
     world, storage = sys.modules["sextant.world"], sys.modules["sextant.storage"]
     world.replay(source)
-    recorded_layout, unknown, done, started, took = None, set(), 0, time.monotonic(), {}
+    # The layout the engine's own was last made from. A restart's is in its store already.
+    recorded_layout = None if restart is None else copy.deepcopy(dict.get(hass._store_backing, STORES["store.layout"]))
+    unknown, unreadable, done, started, took = set(), set(), 0, time.monotonic(), {}
+    for lost in reader.damage():
+        print(damaged(lost), file=sys.stderr, flush=True)
+        lines({"k": "damage", **lost})
+    if restart is not None:
+        lines({"k": "from", "n": restart})
     asked = {"miss": Counter(), "borrowed": Counter()}   # as the reader's counters stood at the end of the last tick
     for line, at in _schedule(reader, limit, restart):
         if restored and line is at:
             restored()
             restored = None
+        if line is at:   # nothing refuses the run from here on
+            lines.settle()
         began = time.perf_counter()
         lines.i = line["i"]
         world.current.set(at["i"])
         hass.clock.t, hass.clock.m = at["t"], at["m"]
         # A layout line is the layout as the live engine had it when this tick began. The engine here has made the
         # same one by itself, unless it was saved from outside: from the panel, or by code that has changed since.
-        # The start of a restart has the one in its store: like any start, it begins with none.
+        # The start of a restart has the one in its store: like any start, it begins with none. When that is the one the
+        # recording has at tick N, what the engine made of it stays.
         if line is at and (layout := reader.layout_at(line["i"])) is not None and layout != recorded_layout:
             recorded_layout = layout
             hass._store_backing[STORES["store.layout"]] = copy.deepcopy(layout)   # on the disk too, for a restart later on
@@ -338,6 +374,9 @@ async def _play(reader, source, hass, lines, step, limit, restart=None, restored
             for (name, about), asks in sorted((counted - asked[kind]).items(), key=repr):   # whatever was asked first
                 lines({"k": kind, "n": name, "a": about, "asks": asks})
             asked[kind] = counted.copy()
+        for name in sorted(reader.unreadable - unreadable):
+            unreadable.add(name)
+            lines({"k": "damage", "what": f"an answer of {name}", "lines": None, "last": False})
         count, seconds = took.get(line["n"], (0, 0.0))
         took[line["n"]] = count + 1, seconds + time.perf_counter() - began
         done += 1
@@ -348,13 +387,21 @@ async def _play(reader, source, hass, lines, step, limit, restart=None, restored
         lines({"k": "unknown", "n": name, "asks": asks})
     for what, count in sorted({**dict.fromkeys(NOT_PLAYED, 0), **hass.untapped}.items()):
         lines({"k": "untapped", "what": what, "n": count})
+    for what, count in sorted(hass.warned.items()):
+        lines({"k": "warned", "what": what, "n": count})
     return took
 
 
 def _run(args) -> tuple:
     """The whole run: (seconds by tick name, (misses, borrowed answers), lines by kind). One that is refused leaves no output."""
+    if args.ticks is not None and args.ticks < 0:
+        raise Refused("--ticks cannot be below 0")
+    if args.restart is not None and args.restart < 1:
+        raise Refused("--from counts from 1")
     if not os.path.isfile(os.path.join(args.recording, "header.json")):
         raise Refused(f"{args.recording} is not a recording: it has no header.json")
+    if Path(args.out).resolve().is_relative_to(Path(args.recording).resolve()):
+        raise Refused("--out is inside the recording")
     if args.dump_stores and os.path.exists(args.dump_stores) and (not os.path.isdir(args.dump_stores) or os.listdir(args.dump_stores)):
         raise Refused("--dump-stores: there is something there already")
     if (args.stores is None) != (args.restart is None):
@@ -370,12 +417,12 @@ def _run(args) -> tuple:
     reader = log.Reader(args.recording)
     import cycle_standin  # noqa: PLC0415 - it puts conftest's stubbed Home Assistant in place: not before the seed is right
     config = tempfile.mkdtemp(prefix="cycle_run_")   # private to its owner
-    lines = Lines(args.out, cycle_standin.text)
+    lines, refused = Lines(args.out, cycle_standin.text), False
     try:
         hass = cycle_standin.build(config, lines)
         cycle_standin.install(hass, reader.header.get("tz") or "UTC")
         hass.config.latitude, hass.config.longitude = reader.header.get("lat"), reader.header.get("lon")
-        _load_engine(args.code)
+        _load_engine(args.code, lines)
         contract = getattr(sys.modules["sextant.world"], "CONTRACT", None)
         if reader.header.get("contract") != contract:
             raise Refused(f"The recording is of contract {reader.header.get('contract')} and this code reads contract {contract}: "
@@ -388,10 +435,10 @@ def _run(args) -> tuple:
         if args.dump_stores:
             dump_stores(args.dump_stores, hass._store_backing)
     except Refused:
-        os.unlink(args.out)
+        refused = True
         raise
     finally:
-        lines.close()
+        lines.close(refused)
         if args.keep:
             print(f"The engine's own files are in {config}", file=sys.stderr)
         else:
@@ -412,7 +459,7 @@ def main() -> int:
     parser.add_argument("--dump-stores", metavar="folder", help="write what the engine had last saved under each store key here, at the end; private to its owner")
     parser.add_argument("--stores", metavar="folder", help="restart from these saved stores (with --from)")
     parser.add_argument("--from", type=int, dest="restart", metavar="N", help="where in the recording to restart (with --stores)")
-    parser.add_argument("--must-restore", action="store_true", help="refuse a restart that did not get back all of the saved state")
+    parser.add_argument("--must-restore", action="store_true", help="refuse a restart whose engine dropped any of the saved state for its age (it proves no more than that)")
     args = parser.parse_args()
 
     started = time.monotonic()

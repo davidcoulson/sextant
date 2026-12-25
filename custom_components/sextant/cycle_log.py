@@ -739,6 +739,7 @@ class Reader:
         # What is known to be lost, once the lines have been walked: file -> the lines read of it before the damage. A
         # file that was never ended, as after a crash, is whole.
         self.damaged: dict[str, int] = {}
+        self.unreadable: set = set()   # the readers with an answer whose text is damaged
         self._ahead: deque = deque()   # the lines read for the answers of a tick, and not yet come to
 
     def _segments(self) -> list:
@@ -750,6 +751,14 @@ class Reader:
         A last file that is gone cannot be seen: nothing in a recording says how many there were."""
         numbers = {int(name.partition(".")[0]) for name in self._segments()}
         return sorted(set(range(max(numbers, default=0))) - numbers)
+
+    def damage(self) -> list:
+        """What is known to be lost, from one pass over the recording: `what`, the `lines` read of a file that was cut
+        short, and whether it is the `last` file, which is what a crash leaves: all before that is as it was. Damage
+        further up may have changed any answer after it, for one that did not change was not written again."""
+        self._first_pass()
+        return [*({"what": f"no file {n:04d}", "lines": None, "last": False} for n in self.missing),
+                *({"what": name, "lines": count, "last": name == self._segments()[-1]} for name, count in sorted(self.damaged.items()))]
 
     def _file(self, name: str):
         """The lines of one file, as far as it goes."""
@@ -871,7 +880,11 @@ class Reader:
                 self._miss(name, args)   # it had this answer or the late one, and the recording cannot tell
         # Parsed each time: the engine may change what it is given.
         # shortcut: damage inside an answer (not a cut) is an error here, where it is first parsed; parse on the way in if that ever happens
-        return decode(json.loads(text))
+        try:
+            return decode(json.loads(text))
+        except ValueError:
+            self.unreadable.add(name)   # the engine may catch the error, and go on without a word
+            raise
 
     def layout_at(self, i) -> dict | None:
         """The layout as it stood at the start of tick `i`."""
