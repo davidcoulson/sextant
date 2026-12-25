@@ -582,26 +582,52 @@ def _lost_nothing(path: str) -> bool:
 
 
 _CUT_SHORT = (EOFError, zlib.error, gzip.BadGzipFile, ValueError) + ((zstd.ZstdError,) if zstd else ())
+# The start of a read's line as _written makes it, up to its arguments.
+_READ = re.compile(r'\{"k":"read","i":(?:(\d+)|null(?:,"late":(\d+))?),"n":("(?:[^"\\]|\\.)*"),"a":')
+_scan = json.JSONDecoder().raw_decode
+
+
+def _line(text: str) -> dict:
+    """One line of a file. The answer of a read stays the text of its JSON, parsed only when it is asked for:
+    an hour of them is gigabytes."""
+    head = _READ.match(text)
+    args, at = _scan(text, head.end()) if head else (None, 0)
+    if head and text.startswith(',"v":', at) and text.endswith("}\n"):
+        line = {"k": "read", "i": head[1] and int(head[1]), "n": json.loads(head[3]), "a": args, "v": text[at + 5:-2]}
+        if head[2]:
+            line["late"] = int(head[2])
+    else:   # written by hand, or cut
+        line = json.loads(text)
+        if line["k"] == "read":
+            line["v"] = _dumps(line["v"])
+    if line["k"] == "read":
+        line["key"] = _dumps([line["n"], line["a"]])
+    return line
 
 
 class Reader:
-    """The source of world.py in a replay: walk `ticks()`, and ask for the answers of the line it last gave."""
+    """The source of world.py in a replay: walk `ticks()`, and ask for the answers of the line it last gave.
+    It holds a few lines at a time, whatever the length of the recording."""
 
     def __init__(self, folder: str):
         self._folder = folder
         with open(os.path.join(folder, "header.json"), encoding="utf-8") as f:
             self.header = decode(json.load(f))
         self.misses: Counter = Counter()
-        self._inside: dict = {}   # (i, name and arguments) -> the first answer in this segment
-        self._late: dict = {}     # the same -> the answers a tick had after the recorder had forgotten what it had read
+        # An answer is held as the text of its JSON.
+        self._inside: dict = {}   # tick -> name and arguments -> the first answer under its number, of the lines read so far
         self._before: dict = {}   # name and arguments -> the latest answer on a line before the current tick's
+        # From the first pass:
+        self._reach: dict = {}    # tick -> the count of the last line that holds an answer under its number
+        self._late: dict = {}     # (tick, name and arguments) -> the hashes of the answers it had after the recorder had forgotten what it had read
         self._layouts: list | None = None
+        self._cut: set = set()    # the files already said to be cut short
 
     def _segments(self) -> list:
         return sorted(n for n in os.listdir(self._folder) if n.endswith((".jsonl.gz", ".jsonl.zst")))
 
-    def _lines(self, name: str) -> list:
-        lines = []
+    def _file(self, name: str):
+        """The lines of one file, as far as it goes."""
         packed = gzip
         if name.endswith(".zst"):
             if not zstd:
@@ -610,47 +636,80 @@ class Reader:
             # shortcut: damage inside a file (not a cut) also loses up to 128 KB before it; feed smaller pieces if that ever happens
             packed = zstd
         path = os.path.join(self._folder, name)
+        count = 0
         try:
             with packed.open(path, "rt", encoding="utf-8") as f:
-                for line in f:
-                    lines.append(json.loads(line))
+                for text in f:
+                    line = _line(text)
+                    count += 1
+                    yield line
         except _CUT_SHORT as err:
-            if packed is gzip or not isinstance(err, EOFError) or not _lost_nothing(path):
-                _LOGGER.warning("%s was cut short: read up to the cut (%d lines)", name, len(lines))
-        return lines
+            if name not in self._cut and (packed is gzip or not isinstance(err, EOFError) or not _lost_nothing(path)):
+                self._cut.add(name)   # every pass comes by here
+                _LOGGER.warning("%s was cut short: read up to the cut (%d lines)", name, count)
+
+    def _lines(self):
+        """Every line of the recording in the order written, one at a time. A read that says "same" comes with the
+        answer it points at."""
+        written: dict = {}
+        for name in self._segments():
+            for line in self._file(name):
+                if line["k"] == "read":
+                    if line["v"] != _SAME:
+                        written[line["key"]] = line["v"]
+                    elif line["key"] in written:
+                        line["v"] = written[line["key"]]
+                    else:
+                        line["k"] = "lost"   # its answer is not in the recording: a miss, and the rest is still good
+                yield line
+
+    def _first_pass(self) -> None:
+        """What the lines up to a tick's own cannot tell: how far on its answers stand, what it read late, and the
+        layouts. One pass over the whole recording, which parses no answer."""
+        if self._layouts is not None:
+            return
+        layouts, self._reach, self._late = [], {}, {}
+        for at, line in enumerate(self._lines()):
+            if line["k"] == "layout":
+                # shortcut: every layout of the recording in memory, look them up per file if it is edited all day long
+                layouts.append((line["i"], line["v"]))
+            elif line["k"] == "read" and "late" in line:
+                # Its hash, not the text: a late line of a big answer would keep it all.
+                self._late.setdefault((line["late"], line["key"]), set()).add(hash(line["v"]))
+            elif line["k"] in ("read", "lost") and line["i"] is not None:   # a lost one too: its miss is the tick's
+                self._reach[line["i"]] = at
+        self._layouts = layouts
 
     def ticks(self):
         """The tick and push lines, in the order they were written."""
-        self._before = {}
-        written: dict = {}   # what a "same" line points at
-        for name in self._segments():
-            self._inside, self._late = {}, {}
-            yield from self._ticks_of(name, written)
+        self._first_pass()
+        self._before, self._inside = {}, {}
+        lines = self._lines()
+        ahead: deque = deque()   # read for the answers of a tick, and not yet come to
+        at = -1
 
-    # An hour of lines is large. Each segment is walked in a frame of its own, so it is let go before the next is loaded.
-    def _ticks_of(self, name: str, written: dict):
-        lines = self._lines(name)
-        for line in lines:
-            if line["k"] == "read":
-                key = line["key"] = _dumps([line["n"], line["a"]])
-                if line["v"] == {"same": True}:
-                    if key not in written:
-                        line["k"] = "lost"   # its answer is not in the recording: a miss, and the rest is still good
-                        self._miss(line["n"], decode(line["a"]))
-                        continue
-                    line["v"] = written[key]
-                written[key] = line["v"]
-                if "late" in line:
-                    self._late.setdefault((line["late"], key), []).append(line["v"])
-                else:
-                    self._inside.setdefault((line["i"], key), line["v"])
-        for line in lines:
+        def read_on() -> bool:
+            nonlocal at
+            line = next(lines, None)
+            if line is None:
+                return False
+            at += 1
+            ahead.append(line)
+            if line["k"] == "lost":
+                self._miss(line["n"], decode(line["a"]))
+            elif line["k"] == "read" and line["i"] is not None:   # not a late one, nor one outside every tick
+                self._inside.setdefault(line["i"], {}).setdefault(line["key"], line["v"])
+            return True
+
+        while ahead or read_on():
+            line = ahead.popleft()
             if line["k"] == "read":
                 self._before[line["key"]] = line["v"]
-            elif line["k"] == "tick":
-                yield line
-            elif line["k"] == "push":
-                yield {**line, "a": decode(line["a"])}
+            elif line["k"] in ("tick", "push"):
+                while at < self._reach.get(line["i"], 0) and read_on():   # its answers, in a later write or the next file
+                    pass
+                yield line if line["k"] == "tick" else {**line, "a": decode(line["a"])}
+                self._inside.pop(line["i"], None)
 
     def _miss(self, name, args) -> None:
         try:
@@ -660,28 +719,26 @@ class Reader:
 
     def answer(self, i, name, args, default):
         key = _dumps([name, encode(args)])
-        if (i, key) in self._inside:
-            return decode(self._inside[i, key])   # decoded each time: the engine may change what it is given
-        if key in self._before:
-            # shortcut: a late line in the next segment is not seen, look there too when the reader is rebuilt
-            if any(_dumps(v) != _dumps(self._before[key]) for v in self._late.get((i, key), ())):
+        text = self._inside.get(i, {}).get(key)
+        if text is None:
+            if key not in self._before:
+                self._miss(name, args)
+                return default
+            text = self._before[key]
+            late = self._late.get((i, key))
+            if late and late != {hash(text)}:
                 self._miss(name, args)   # it had this answer or the late one, and the recording cannot tell
-            return decode(self._before[key])
-        self._miss(name, args)
-        return default
+        # Parsed each time: the engine may change what it is given.
+        # shortcut: damage inside an answer (not a cut) is an error here, where it is first parsed; parse on the way in if that ever happens
+        return decode(json.loads(text))
 
     def layout_at(self, i) -> dict | None:
         """The layout as it stood at the start of tick `i`."""
-        if self._layouts is None:
-            # shortcut: every layout of the recording in memory, look them up per segment if it is edited all day long
-            self._layouts = []
-            for name in self._segments():
-                self._layouts += [(line["i"], line["v"]) for line in self._lines(name) if line["k"] == "layout"]
+        self._first_pass()
         return next((decode(v) for at, v in reversed(self._layouts) if at <= i), None)
 
     def published(self):
-        for name in self._segments():
-            yield from ({k: decode(v) for k, v in line.items()} for line in self._lines(name) if line["k"] == "pub")
+        return ({k: decode(v) for k, v in line.items()} for line in self._lines() if line["k"] == "pub")
 
 
 def folder_mb(root: str) -> float:

@@ -4,13 +4,14 @@ import gzip
 import importlib.util
 import json
 import math
+import random
 import re
 import stat
 import sys
 import threading
+import tracemalloc
 import types
-import weakref
-from collections import deque
+from collections import Counter
 from datetime import datetime, timezone
 
 import pytest
@@ -520,16 +521,190 @@ def test_the_reader_gives_the_first_answer_of_the_tick_then_the_last_known_then_
     assert dict(r.misses) == {("state", y): 1}
 
 
-def test_an_answer_in_a_later_segment_than_its_tick_is_known_to_later_ticks(tmp_path):
+def test_a_ticks_reads_in_the_next_file_are_found(tmp_path):
     rec = recording(tmp_path)
+    x = ("sensor.x",)
     rec.tick(1, "cycle", _START, 0.0)
+    rec.read(1, "state", x, "old")
+    rec.tick(2, "cycle", _START + 3599, 1.0)   # still at work when the hour ends
     rec.flush()
-    rec.tick(2, "cycle", _START + 3700, 1.0)
-    rec.read(1, "state", ("sensor.x",), "late")
-    rec.tick(3, "cycle", _START + 3701, 2.0)
+    rec.push(3, "exit_door", (), _START + 3601, 2.0)
+    rec.read(3, "state", x, "new")
+    rec.read(2, "state", x, "new")
+    rec.tick(4, "cycle", _START + 3602, 3.0)
     rec.flush()
+    files = sorted((tmp_path / "rec").glob("*.jsonl.*"))
+    assert [[line["i"] for line in map(json.loads, unpacked(p).splitlines()) if line["k"] == "read"] for p in files] == [[1], [3, 2]]
     r = reader(tmp_path)
-    assert [r.answer(line["i"], "state", ("sensor.x",), None) for line in r.ticks()] == [None, None, "late"]
+    assert [r.answer(line["i"], "state", x, None) for line in r.ticks()] == ["old", "new", "new", "new"] and not r.misses
+
+
+def test_a_late_line_in_a_later_file_counts_the_miss(tmp_path):
+    rec = recording(tmp_path)
+    x = ("x",)
+    for i in range(1, 73):   # by the last of them the recorder has forgotten tick 2
+        rec.tick(i, "cycle", _START, 0.0)
+        if i != 2:   # it asked, and was known to have what tick 1 had: no line
+            rec.read(i, "room", x, "A")
+    rec.flush()
+    rec.tick(73, "cycle", _START + 3600, 0.0)
+    rec.flush()
+    rec.tick(74, "cycle", _START + 7200, 0.0)
+    rec.read(2, "room", x, "B")
+    rec.tick(75, "cycle", _START + 7201, 0.0)
+    rec.flush()
+    files = sorted((tmp_path / "rec").glob("*.jsonl.*"))
+    assert len(files) == 3 and '"late":2' in unpacked(files[2]) and "late" not in unpacked(files[0]) + unpacked(files[1])
+    r = reader(tmp_path)
+    assert [r.answer(line["i"], "room", x, None) for line in r.ticks()] == ["A"] * 74 + ["B"]
+    assert dict(r.misses) == {("room", x): 1}   # tick 2 had A or B, and the recording cannot tell
+
+
+def test_the_reader_never_holds_a_whole_file(tmp_path):
+    rec = recording(tmp_path)
+    for i in range(1, 201):
+        rec.tick(i, "cycle", _START + i, 0.0)
+        rec.read(i, "big", (), cycle_log.Ready({"readings": f"{i:06d}" * 40_000}))   # 240 KB, and no two alike
+        rec.layout(i, {"floor": [i]})
+        rec.published({"t": _START + i, "e": "sensor.socks", "s": "Kitchen"})
+        rec.flush()
+    rec.close()
+    rec.flush()
+    size = len(all_text(tmp_path))
+    r = reader(tmp_path)
+    tracemalloc.start()
+    try:
+        assert [len(r.answer(line["i"], "big", (), None)["readings"]) for line in r.ticks()] == [240_000] * 200
+        assert r.layout_at(200) == {"floor": [200]} and sum(1 for _line in r.published()) == 200
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(list((tmp_path / "rec").glob("*.jsonl.*"))) == 1 and size > 48_000_000 > 10 * peak
+
+
+class ReaderBefore:
+    """The reader as it was while it loaded each file whole. Where no tick reads on into the next file it was right,
+    and there the one that streams must answer as it did."""
+
+    def __init__(self, folder):
+        self._folder = folder
+        self.misses = Counter()
+        self._inside, self._late, self._before, self._layouts = {}, {}, {}, None
+
+    def _segments(self):
+        return sorted(p.name for p in self._folder.glob("*.jsonl.*"))
+
+    def _lines(self, name):
+        with (gzip if name.endswith(".gz") else cycle_log.zstd).open(self._folder / name, "rt", encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def ticks(self):
+        self._before = {}
+        written = {}
+        for name in self._segments():
+            self._inside, self._late = {}, {}
+            yield from self._ticks_of(name, written)
+
+    def _ticks_of(self, name, written):
+        lines = self._lines(name)
+        for line in lines:
+            if line["k"] == "read":
+                key = line["key"] = cycle_log._dumps([line["n"], line["a"]])
+                if line["v"] == {"same": True}:
+                    if key not in written:
+                        line["k"] = "lost"
+                        self._miss(line["n"], cycle_log.decode(line["a"]))
+                        continue
+                    line["v"] = written[key]
+                written[key] = line["v"]
+                if "late" in line:
+                    self._late.setdefault((line["late"], key), []).append(line["v"])
+                else:
+                    self._inside.setdefault((line["i"], key), line["v"])
+        for line in lines:
+            if line["k"] == "read":
+                self._before[line["key"]] = line["v"]
+            elif line["k"] == "tick":
+                yield line
+            elif line["k"] == "push":
+                yield {**line, "a": cycle_log.decode(line["a"])}
+
+    def _miss(self, name, args):
+        try:
+            self.misses[name, args] += 1
+        except TypeError:
+            self.misses[name, repr(args)] += 1
+
+    def answer(self, i, name, args, default):
+        key = cycle_log._dumps([name, cycle_log.encode(args)])
+        if (i, key) in self._inside:
+            return cycle_log.decode(self._inside[i, key])
+        if key in self._before:
+            if any(cycle_log._dumps(v) != cycle_log._dumps(self._before[key]) for v in self._late.get((i, key), ())):
+                self._miss(name, args)
+            return cycle_log.decode(self._before[key])
+        self._miss(name, args)
+        return default
+
+    def layout_at(self, i):
+        if self._layouts is None:
+            self._layouts = [(line["i"], line["v"]) for name in self._segments() for line in self._lines(name) if line["k"] == "layout"]
+        return next((cycle_log.decode(v) for at, v in reversed(self._layouts) if at <= i), None)
+
+    def published(self):
+        for name in self._segments():
+            yield from ({k: cycle_log.decode(v) for k, v in line.items()} for line in self._lines(name) if line["k"] == "pub")
+
+
+_ASKED = [("state", ("sensor.0",)), ("state", ("sensor.1",)), ("state", ("sensor.2",)), ("room", ("x", 1)), ("big", ())]
+
+
+def random_recording(folder, seed) -> int:
+    """Three hours of ticks and pushes and what they read, none of it in a later file than its tick. Gives the last number."""
+    rng = random.Random(seed)
+    rec = recording(folder)
+    i = 0
+    for hour in range(3):
+        first, t = i + 1, _START + 3600 * hour
+        for _ in range(rng.randrange(40, 140)):   # the recorder forgets what a tick has read once 64 newer ones have read
+            i, t = i + 1, t + 1
+            if rng.random() < 0.7:
+                rec.tick(i, "cycle", t, float(i))
+            else:
+                rec.push(i, "exit_door", (f"lock.{rng.randrange(3)}", "on"), t, float(i))
+            for _ in range(rng.randrange(5)):
+                name, args = rng.choice(_ASKED)
+                value = rng.choice([None, "on", 1.5, ["a", ("b", 2)], {"s": "off", "a": {"n": rng.randrange(3)}}])
+                if name == "big":
+                    value = cycle_log.Ready({"phone|a": {"distance": rng.randrange(3)}, "tag|b": None})
+                # Read by the tick itself, by one it interrupted, by any of this hour (many long forgotten), or by nobody.
+                rec.read(rng.choice([i, i, max(first, i - rng.randrange(4)), rng.randrange(first, i + 1), None]), name, args, value)
+            if rng.random() < 0.1:
+                rec.layout(i, {"floor": [i]})
+                rec.published({"t": t, "e": "sensor.socks", "s": rng.choice(["Kitchen", "Office"])})
+            if rng.random() < 0.3:
+                rec.flush()
+        rec.flush()
+    rec.close()
+    rec.flush()
+    return i
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_the_streaming_reader_answers_like_the_old_one(tmp_path, monkeypatch, fallback):
+    if fallback:
+        monkeypatch.setattr(cycle_log, "zstd", None)
+    asked = _ASKED + [("state", ("sensor.never",)), ("never", ())]
+    late = 0
+    for seed in range(12):
+        last = random_recording(tmp_path / str(seed), seed)
+        late += sum("late" in line for line in lines(tmp_path / str(seed)))
+        seen = []
+        for r in (ReaderBefore(tmp_path / str(seed) / "rec"), reader(tmp_path / str(seed))):
+            answers = [(line, [r.answer(line["i"], name, args, "default") for name, args in asked]) for line in r.ticks()]
+            seen.append((answers, dict(r.misses), [r.layout_at(i) for i in range(last + 2)], list(r.published())))
+        assert seen[0] == seen[1] and len(seen[0][0]) == last and len(seen[0][1]) > 2
+    assert late > 20   # lines of ticks that read on after the recorder had forgotten them
 
 
 def write_segment(tmp_path, number, *rows):
@@ -554,36 +729,6 @@ def test_a_same_line_without_its_answer_is_a_miss_and_the_rest_is_read(tmp_path)
     assert r.answer(1, "state", ("x",), "default") == "default"
     next(ticks)
     assert r.answer(2, "state", ("x",), None) == "on"
-
-
-@pytest.mark.parametrize("walk", ["ticks", "published", "layout_at"])
-def test_a_segment_is_let_go_before_the_next_is_loaded(tmp_path, monkeypatch, walk):
-    for n in range(4):
-        write_segment(tmp_path, n, {"k": "tick", "i": n, "n": "cycle", "t": _START, "m": 0.0},
-                      {"k": "read", "i": n, "n": "state", "a": {"__t": ["x"]}, "v": n},
-                      {"k": "layout", "i": n, "v": {}}, {"k": "pub", "t": _START})
-    r = reader(tmp_path)
-    made, alive_at_open = [], []
-
-    class Line(dict):   # a plain dictionary takes no weak reference
-        pass
-
-    def loads(text):
-        line = Line(json.loads(text))
-        made.append(weakref.ref(line))
-        return line
-
-    def opened(*args, **kwargs):
-        alive_at_open.append(sum(ref() is not None for ref in made))
-        return gzip.open(*args, **kwargs)
-
-    monkeypatch.setattr(cycle_log, "json", types.SimpleNamespace(loads=loads, dumps=json.dumps))
-    monkeypatch.setattr(cycle_log, "gzip", types.SimpleNamespace(open=opened, BadGzipFile=gzip.BadGzipFile))
-    if walk == "layout_at":
-        r.layout_at(3)
-    else:
-        deque(getattr(r, walk)(), maxlen=0)
-    assert len(made) == 16 and alive_at_open == [0, 0, 0, 0]
 
 
 def test_the_reader_gives_the_layout_of_a_tick_and_what_was_published(tmp_path):
