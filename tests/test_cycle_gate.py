@@ -2,6 +2,7 @@
 
 Each test makes a small repository of its own: the base is its commit, the head what is then changed in its files."""
 import argparse
+import gzip
 import json
 import os
 import shutil
@@ -13,6 +14,8 @@ import time
 
 import pytest
 
+from sextant import cycle_log
+from test_cycle_log import unpacked
 from test_cycle_run import ROOT, _engine_copy, _python, _rewritten, recorded  # noqa: F401 - the last is a fixture
 import cycle_gate  # isort: skip - tools/ is on the path from test_cycle_run on
 
@@ -117,6 +120,33 @@ def test_a_new_unanswered_read_is_exit_2_unless_it_is_excused(versions, recorded
     done = gate(recorded[0], "--allow", key)
     assert done.returncode == 0, done.stdout + done.stderr
     assert f"Excused by '{key}': 0 on the base, " in done.stdout and ", 0 on this checkout" not in done.stdout
+
+
+@pytest.mark.parametrize("base, head", [(1, 3), (3, 1)])
+def test_a_question_asked_more_or_less_often_passes(versions, recorded, base, head):  # noqa: F811
+    asked = ["api_mod.addon_owns(hass, 'sextant_new')\n    " * n for n in (base, head)]
+    done = versions(_each_cycle(asked[0]), _each_cycle(asked[1]))(recorded[0])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "nanswered questions" not in done.stdout, done.stdout
+    assert [line.split(" misses")[0].split()[-1] for line in done.stdout.splitlines() if " misses, " in line] == [str(60 * base), str(60 * head)]
+
+
+def test_a_new_borrowed_question_is_exit_2_unless_it_is_excused(versions, recorded, tmp_path):  # noqa: F811
+    # A read of an entity the engine does not ask about, by the first tick, which went on after the second had begun.
+    sensor = "sensor.around_the_door"
+    recording = shutil.copytree(recorded[0], tmp_path / "rec")
+    path = sorted(recording.glob("*.jsonl.*"))[-1]
+    lines = unpacked(path).splitlines()
+    lines.append(json.dumps({"k": "read", "i": 1, "n": "state", "a": cycle_log.encode((sensor,)), "v": None}))
+    path.write_bytes((cycle_log.zstd if path.suffix == ".zst" else gzip).compress(("\n".join(lines) + "\n").encode()))
+    gate = versions(head=_each_cycle(f"world.state(hass, '{sensor}')"))
+    done = gate(recording)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "NEW unanswered questions of this checkout: 60" in done.stdout and "60 x + borrowed state" in done.stdout, done.stdout
+    assert "around_the_door" not in done.stdout
+    done = gate(recording, "--allow", f"borrowed state {sensor}")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"Excused by 'borrowed state {sensor}': 0 on the base, 60 on this checkout" in done.stdout
 
 
 def test_a_question_no_longer_asked_is_said_and_fails_nothing(versions, recorded):  # noqa: F811
@@ -332,6 +362,7 @@ def test_the_key_of_every_kind_and_what_the_screen_gets_of_it():
         "save sextant": ({"k": "save", "key": "sextant", "sha": ""}, "save sextant"),
         "miss state person.robin": ({"k": "miss", "n": "state", "a": ["person.robin"]}, "miss state"),
         'miss history person.robin 24.0 ["a","b"]': ({"k": "miss", "n": "history", "a": ["person.robin", 24.0, ["a", "b"]]}, "miss history"),
+        "borrowed state person.robin": ({"k": "borrowed", "n": "state", "a": ["person.robin"], "asks": 2}, "borrowed state"),
         "miss history ('robin', [1])": ({"k": "miss", "n": "history", "a": "('robin', [1])"}, "miss history"),
         "untapped states.get person.robin": ({"k": "untapped", "what": "states.get person.robin"}, "untapped states.get"),
         "absent robot": ({"k": "error", "where": "robot", "what": "this code has no push of that name"}, "absent robot"),
@@ -358,6 +389,15 @@ def test_asking_more_often_is_new_and_less_often_is_not(tmp_path):
     assert _compare(tmp_path, asked(3), asked(5)).code() == 2
     fewer = _compare(tmp_path, asked(5), asked(3))
     assert fewer.code() == 0 and len(fewer.gone) == 2
+
+
+@pytest.mark.parametrize("kind", ["miss", "borrowed"])
+def test_how_often_a_question_was_asked_is_no_difference_but_against_itself(tmp_path, kind):
+    def asked(n):
+        return [{"i": 1, "k": kind, "n": "state", "a": ["x"], "asks": n}]
+    found = _compare(tmp_path, asked(1), asked(7))
+    assert found.code() == 0 and not found.new and not found.gone
+    assert cycle_gate.Comparison([tmp_path / "base", tmp_path / "head"], strict=True).code() == 1, "a run that is not repeatable"
 
 
 def test_against_itself_a_question_has_to_be_the_same_too(tmp_path):

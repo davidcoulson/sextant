@@ -7,9 +7,10 @@ this checkout (cycle_run.py, once each, at the same time) and compare the two ou
 This checkout is played as it stands on the disk, uncommitted changes too, and both sides by this checkout's runner.
 --self plays it twice instead, and fails on any difference: a run that is not repeatable can prove nothing.
 
-What is published are the lines of every kind but `miss` and `untapped`, which are the questions a run asked and got
-no answer to. Published lines have to be the same, in the same order, tick by tick. Of the questions, one more on this
-side fails; one fewer is said, and fails nothing by itself.
+What is published are the lines of every kind but `miss`, `borrowed` and `untapped`, which are the questions a run asked
+and got no answer to, or only one that another tick read later (`borrowed`). Published lines have to be the same, in the
+same order, tick by tick. Of the questions, one more on this side fails; one fewer is said, and fails nothing by itself.
+How often a tick asked the same one (`asks`) is no difference, but with --self.
 
 --allow leaves the lines whose key matches out of the comparison, on both sides, and says how many there were on each.
 A line's key is its kind, a space, and what it is about:
@@ -17,6 +18,7 @@ A line's key is its kind, a space, and what it is about:
     event <event>            call <domain>.<service>  issue <repair's id>
     signal <signal>          save <store key>
     miss <reader> <its arguments, a space between; one that is not text as JSON>
+    borrowed <reader> <its arguments, as of a miss>
     untapped <what was asked> <its arguments that are text>
     absent <tick or push>    (one of the recording that this side's code does not have)
 A pattern is a whole key, where * stands for any text; its kind is written out. No pattern excuses an engine error.
@@ -52,10 +54,10 @@ from pathlib import Path
 from cycle_run import HERE, Refused
 
 SIDES = ("base", "head")   # the head is this checkout
-QUESTIONS = ("miss", "untapped")
-# Kind -> where a line of it says what it is about. A `call` and a `miss` say it in two fields (_key).
+QUESTIONS = ("miss", "borrowed", "untapped")
+# Kind -> where a line of it says what it is about. A `call`, a `miss` and a `borrowed` say it in two fields (_key).
 SUBJECT = {"state": "e", "entity": "e", "event": "ev", "issue": "id", "signal": "n", "save": "key",
-           "untapped": "what", "error": "where", "absent": "where", "call": None, "miss": None}
+           "untapped": "what", "error": "where", "absent": "where", "call": None, "miss": None, "borrowed": None}
 SHOWN = 20
 # The runner's words for a tick or push the code does not have (cycle_run._play). It writes them as an `error` line.
 ABSENT = ("this code has no tick of that name", "this code has no push of that name")
@@ -75,7 +77,7 @@ def _key(line: dict) -> str:
     kind = _kind(line)
     if kind == "call":
         about = f"{line['domain']}.{line['service']}"
-    elif kind == "miss":   # its arguments are one text when they could not be told apart (cycle_log.Reader._miss)
+    elif kind in ("miss", "borrowed"):   # its arguments are one text when they could not be told apart (cycle_log.Reader._miss)
         args = [line["a"]] if isinstance(line["a"], str) else line["a"]
         about = " ".join([line["n"], *(a if isinstance(a, str) else json.dumps(a, separators=(",", ":")) for a in args)])
     else:
