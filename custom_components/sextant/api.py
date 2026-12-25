@@ -5,12 +5,14 @@ sextant.reload_code never leaves it holding old code. INTERFACE goes up when som
 """
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from importlib import import_module
+
+from homeassistant.core import HomeAssistant, ServiceCall
 
 from . import world
 from .activity import FAST_WEIGHT
-from .const import DOMAIN
+from .const import ADDON_COMMANDS, ADDON_SERVICES, DOMAIN
 from .storage import get_layout
 
 _LOGGER = logging.getLogger(__name__)
@@ -18,6 +20,8 @@ _LOGGER = logging.getLogger(__name__)
 INTERFACE = 1
 # Not inside hass.data["sextant"], which reload_code drops whole: this key is on _reset_runtime_state's keep list.
 AFTER_CYCLE = "sextant_after_cycle"
+# {"commands": {name: (key, handler)}, "services": the same, "window": {key: snapshot}}, on that keep list too.
+REGISTERED = "sextant_registered"
 # The keys of the callbacks that failed on their last call, each warned about already.
 _failing = set()
 
@@ -76,6 +80,45 @@ class SextantApi:
 
         return remove
 
+    def register_command(self, name: str, handler: Callable[[HomeAssistant, dict], Awaitable[dict]]) -> Callable[[], None]:
+        """Answer this websocket command of the core's (const.ADDON_COMMANDS) until the returned remover is called.
+
+        ``handler(hass, msg)`` answers the result. A later registration of the name replaces this one, and like
+        after_cycle's it stays across a reload of Sextant."""
+        return self._register("commands", ADDON_COMMANDS, name, handler)
+
+    def register_service(self, name: str, handler: Callable[[ServiceCall], Awaitable[None]]) -> Callable[[], None]:
+        """The same for a ``sextant.<name>`` service (const.ADDON_SERVICES)."""
+        return self._register("services", ADDON_SERVICES, name, handler)
+
+    def _register(self, kind: str, allowed: frozenset, name: str, handler: Callable) -> Callable[[], None]:
+        if name not in allowed:
+            raise ValueError(f"{name} is not one of the {kind} an add-on may answer")
+        handlers = _registered(self._hass, kind)
+        handlers[name] = entry = (object(), handler)   # its own, as in after_cycle: the same function may come again
+
+        def remove() -> None:
+            if handlers.get(name) is entry:
+                del handlers[name]
+
+        return remove
+
+    def range_window_source(self, snapshot: Callable[[], dict[str, list[float]]]) -> Callable[[], None]:
+        """Give the self-test its samples, until the returned remover is called: ``snapshot()`` answers
+        {"tx|rx": [metres, ...]}, the ranges between the proxies, as copies.
+
+        It is a plain function and a quick one: it runs on the event loop. The newest source is the one asked, and
+        like after_cycle's it stays across a reload of Sextant."""
+        sources = _registered(self._hass, "window")
+        key = object()   # as in after_cycle
+        sources[key] = snapshot
+
+        def remove() -> None:
+            sources.pop(key, None)
+            _failing.discard(key)
+
+        return remove
+
     async def release_entities(self, entity_ids) -> None:
         """Unload these of the core's sensors, so an add-on can take them over. Their registry entries stay.
 
@@ -101,6 +144,44 @@ def get(hass) -> SextantApi | None:
     return (hass.data.get(DOMAIN) or {}).get("api")
 
 
+def _registered(hass, kind: str) -> dict:
+    return hass.data.setdefault(REGISTERED, {"commands": {}, "services": {}, "window": {}})[kind]
+
+
+def command(hass, name: str) -> Callable | None:
+    """The add-on's handler for this websocket command, if one is registered."""
+    return _registered(hass, "commands").get(name, (None, None))[1]
+
+
+def service(hass, name: str) -> Callable | None:
+    """The add-on's handler for this service, if one is registered."""
+    return _registered(hass, "services").get(name, (None, None))[1]
+
+
+def range_window(hass) -> dict[str, list[float]] | None:
+    """The newest source's samples: none when it fails, and None when no add-on gives any."""
+    sources = _registered(hass, "window")
+    if not sources:
+        return None
+    key, snapshot = list(sources.items())[-1]
+    try:
+        samples = snapshot()
+        _failing.discard(key)
+        return samples
+    except (Exception, asyncio.CancelledError):  # noqa: BLE001 - as in run_after_cycle
+        _say_failed(key, snapshot, "range window source")
+        return {}
+
+
+def _say_failed(key, callback, what: str) -> None:
+    """Log the error being handled: a warning the first time, until the callback has worked again."""
+    if key not in _failing:   # not every cycle; and not the error's text, which may hold the add-on's values
+        _failing.add(key)
+        _LOGGER.warning("An add-on's %s failed (%s); debug logging of %s has the cause. "
+                        "Not said again until it has worked", what, getattr(callback, "__module__", None), __name__)
+    _LOGGER.debug("An add-on's %s %r failed", what, callback, exc_info=True)
+
+
 def run_after_cycle(hass) -> None:
     """Call the add-ons' callbacks. Nothing one does reaches the positioning cycle."""
     if get(hass) is None:   # the first pass after a reload can come before the core is all set up
@@ -110,8 +191,4 @@ def run_after_cycle(hass) -> None:
             callback()
             _failing.discard(key)
         except (Exception, asyncio.CancelledError):  # noqa: BLE001 - nothing is awaited here, so a cancel is the add-on's own
-            if key not in _failing:   # not every cycle; and not the error's text, which may hold the add-on's values
-                _failing.add(key)
-                _LOGGER.warning("An add-on's after-cycle callback failed (%s); debug logging of %s has the cause. "
-                                "Not said again until it has worked", getattr(callback, "__module__", None), __name__)
-            _LOGGER.debug("An add-on's after-cycle callback %r failed", callback, exc_info=True)
+            _say_failed(key, callback, "after-cycle callback")

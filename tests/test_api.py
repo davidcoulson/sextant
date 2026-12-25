@@ -365,3 +365,94 @@ def test_a_failing_callback_warns_once_until_it_works_again(tmp_path, caplog):
         for _ in range(2):
             api.run_after_cycle(hass)
     assert len(warnings()) == 2
+
+
+def test_the_interface_number_is_still_1():
+    assert api.INTERFACE == 1, "Toybox 2026.12.25.1 ships INTERFACES = (1,) and refuses a higher core"
+
+
+def test_a_registration_survives_a_core_reload_and_its_remover_takes_only_its_own(tmp_path):
+    hass = _with_layout(tmp_path, {})
+
+    async def first(hass, msg):
+        return {"n": 1}
+
+    async def second(hass, msg):
+        return {"n": 2}
+
+    async def start(call):
+        pass
+
+    name = "sextant/calibration/status"
+    remove_first = api.get(hass).register_command(name, first)
+    remove_second = api.get(hass).register_command(name, second)
+    remove_first()
+    assert api.command(hass, name) is second
+    asyncio.run(sextant._reset_runtime_state(hass))   # as reload_code does
+    assert api.command(hass, name) is second and api.service(hass, "start_calibration") is None
+
+    hass.data["sextant"] = {"api": api.SextantApi(hass)}
+    remove_start = api.get(hass).register_service("start_calibration", start)
+    assert api.service(hass, "start_calibration") is start
+    remove_start()
+    remove_second()   # the remover from before the reload
+    assert api.service(hass, "start_calibration") is None and api.command(hass, name) is None
+
+
+def test_one_function_registered_twice_is_two_registrations(tmp_path):
+    hass = _with_layout(tmp_path, {})
+    a = api.get(hass)
+
+    def same(*_args):
+        return {}
+
+    for register, registered in (
+            (lambda: a.register_command("sextant/calibration/status", same), lambda: api.command(hass, "sextant/calibration/status")),
+            (lambda: a.register_service("start_calibration", same), lambda: api.service(hass, "start_calibration"))):
+        remove_first, remove_second = register(), register()
+        remove_first()
+        assert registered() is same
+        remove_second()
+        assert registered() is None
+
+    remove_first, remove_second = a.range_window_source(same), a.range_window_source(same)
+    remove_first()
+    assert api.range_window(hass) == {}
+    remove_second()
+    assert api.range_window(hass) is None
+
+
+def test_a_name_off_the_core_s_lists_is_refused(tmp_path):
+    a = api.get(_with_layout(tmp_path, {}))
+    with pytest.raises(ValueError):
+        a.register_command("sextant/layout/save", None)
+    with pytest.raises(ValueError):
+        a.register_service("set_tuning", None)
+
+
+def test_the_window_is_asked_each_time_and_one_that_fails_gives_no_samples(tmp_path, caplog):
+    hass = _with_layout(tmp_path, {})
+    assert api.range_window(hass) is None
+    asked = []
+
+    def window():
+        asked.append(1)
+        return {"r0|r1": [8.0]}
+
+    def bad():
+        raise ValueError("Socks was 8 m away")
+
+    remove = api.get(hass).range_window_source(window)
+    assert api.range_window(hass) == api.range_window(hass) == {"r0|r1": [8.0]} and len(asked) == 2
+
+    remove_bad = api.get(hass).range_window_source(bad)   # the newest is the one asked
+    with caplog.at_level("INFO", logger=api.__name__):
+        assert api.range_window(hass) == api.range_window(hass) == {}
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    assert __name__ in caplog.text and "Socks" not in caplog.text
+    asyncio.run(sextant._reset_runtime_state(hass))
+    assert api.range_window(hass) == {}, "it survives a reload of the core"
+    remove_bad()
+    assert api.range_window(hass) == {"r0|r1": [8.0]}
+    remove()
+    assert api.range_window(hass) is None

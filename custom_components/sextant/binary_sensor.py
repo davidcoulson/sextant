@@ -24,6 +24,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from . import world
 from .assist import expose
 from .calibration import get_calibration_state
+from .const import CALIBRATING_ENTITY_ID
 from .rooms import (CLASS_PREFIX, CLASS_SENSORS, HOUSE_ID, class_ids, floor_ids, ids_for, people_aggregate_ids, people_ids,
                     room_keys, spot_ids, spot_keys)
 from .storage import get_layout
@@ -35,7 +36,6 @@ PEOPLE_PREFIX = "sextant_room_people_"
 SPOT_PREFIXES = ("sextant_spot_occupancy_", "sextant_spot_people_")
 RESTORE_GRACE_S = 600.0
 CALIBRATING_CHECK = timedelta(seconds=5)
-CALIBRATING_ENTITY_ID = "binary_sensor.sextant_calibrating"
 
 
 class SextantCalibrating(BinarySensorEntity):

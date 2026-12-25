@@ -7,7 +7,7 @@ import pytest
 
 import sextant
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange, ConfigEntryState
-from sextant.const import ADDON_NAMES, ADDON_TOYBOX, FAMILY
+from sextant.const import ADDON_CALIBRATION, ADDON_NAMES, ADDON_TOYBOX, FAMILY
 
 from test_requires import house, issues  # noqa: F401 - house is a fixture
 from test_setup import run
@@ -15,14 +15,13 @@ from test_setup import run
 NOTICE = ("sextant", f"addon_not_running_{ADDON_TOYBOX}")
 
 
-@pytest.fixture
-def toybox(house, monkeypatch):  # noqa: F811
+def _with_addon(house, monkeypatch, domain):  # noqa: F811
     """The core's fake house with one add-on entry, loaded."""
-    entry = types.SimpleNamespace(entry_id="toy", domain=ADDON_TOYBOX, state=ConfigEntryState.LOADED, disabled_by=None)
-    house.addons, house.installed = [entry], {ADDON_TOYBOX: object()}
+    entry = types.SimpleNamespace(entry_id="toy", domain=domain, state=ConfigEntryState.LOADED, disabled_by=None)
+    house.addons, house.installed = [entry], {domain: object()}
     others = house.hass.config_entries.async_entries
-    house.hass.config_entries.async_entries = lambda domain: list(house.addons) if domain == ADDON_TOYBOX else others(domain)
-    house.hass.config.components = {ADDON_TOYBOX}
+    house.hass.config_entries.async_entries = lambda asked: list(house.addons) if asked == domain else others(asked)
+    house.hass.config.components = {domain}
     house.reloads = []
     house.hass.config_entries.async_schedule_reload = house.reloads.append
 
@@ -31,6 +30,11 @@ def toybox(house, monkeypatch):  # noqa: F811
 
     monkeypatch.setattr(sextant, "async_get_custom_components", custom_components)
     return house
+
+
+@pytest.fixture
+def toybox(house, monkeypatch):  # noqa: F811
+    return _with_addon(house, monkeypatch, ADDON_TOYBOX)
 
 
 def _start(house):  # noqa: F811
@@ -151,6 +155,13 @@ def test_one_running_entry_is_enough(toybox):
     assert _start(toybox) is None
 
 
+def test_a_calibration_entry_that_is_not_running_gets_the_core_s_notice(house, monkeypatch):  # noqa: F811
+    _with_addon(house, monkeypatch, ADDON_CALIBRATION).addons[0].state = ConfigEntryState.SETUP_ERROR
+    assert _start(house) is None, "the Toybox has no entry"
+    notice = issues(house.hass)["sextant", "addon_not_running_sextant_calibration"]
+    assert notice["translation_placeholders"] == {"name": "Sextant Calibration"}
+
+
 def test_the_text_and_the_names():
     root = Path(sextant.__file__).parent
     texts = json.loads((root / "translations/en.json").read_text(encoding="utf-8"))["issues"]
@@ -158,5 +169,7 @@ def test_the_text_and_the_names():
         texts[key]["title"].format(name=""), texts[key]["description"].format(name="")   # no other placeholder
     assert set(ADDON_NAMES) == set(FAMILY[1:])
     for domain, name in ADDON_NAMES.items():
+        if domain == ADDON_CALIBRATION and not (root.parents[1] / "addons" / domain).exists():
+            continue   # the folder arrives with the add-on, in the plan's second pull request
         manifest = root.parents[1] / f"addons/{domain}/custom_components/{domain}/manifest.json"
         assert json.loads(manifest.read_text(encoding="utf-8"))["name"] == name

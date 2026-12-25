@@ -11337,7 +11337,7 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
         for key in [k for k in hass.data if str(k).startswith("sextant_")
                     and k not in ("sextant_views_registered", "sextant_stop_listeners", "sextant_reloading",
                                   "sextant_reload_blocked", cycle_recorder.LOCK, cycle_recorder.STOPS,
-                                  api_mod.AFTER_CYCLE,  # the add-ons stay loaded and register once
+                                  api_mod.AFTER_CYCLE, api_mod.REGISTERED,  # the add-ons stay loaded and register once
                                   "sextant_started_requirements")  # installed only at a restart
                     and not any(k == addon or str(k).startswith(f"{addon}_") for addon in FAMILY[1:])]:
             hass.data.pop(key, None)
