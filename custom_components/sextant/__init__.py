@@ -12380,6 +12380,7 @@ async def _used_toybox(hass) -> bool:
         try:
             text = await hass.async_add_executor_job(json.dumps, await dashboard.async_load(False))
         except Exception:  # noqa: BLE001 - one nobody has edited has no config; one that cannot be read says nothing
+            _LOGGER.debug("A dashboard was not searched for what moved to Sextant Pets Toybox", exc_info=True)
             continue
         if any(sign in text for sign in _TOYBOX_SIGNS):
             return True
@@ -12394,7 +12395,8 @@ async def _check_moved_toybox(hass) -> None:
     try:
         if hass.config_entries.async_entries(ADDON_TOYBOX):
             ir.async_delete_issue(hass, DOMAIN, _MOVED_TOYBOX)
-        elif await _used_toybox(hass):
+        # Said already: the dashboards are not all loaded again at every setup.
+        elif (DOMAIN, _MOVED_TOYBOX) not in ir.async_get(hass).issues and await _used_toybox(hass):
             ir.async_create_issue(hass, DOMAIN, _MOVED_TOYBOX, is_fixable=False, is_persistent=True, severity=ir.IssueSeverity.WARNING,
                                   learn_more_url=TOYBOX_URL, translation_key=_MOVED_TOYBOX, translation_placeholders={"url": TOYBOX_URL})
     except Exception:  # only a notice: never fail setup over it

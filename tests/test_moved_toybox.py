@@ -64,7 +64,9 @@ def test_a_house_with_the_cat_board_and_no_toybox_is_told_where_it_went(home):
     # The sign went with the resource: the notice must outlive that, and a restart.
     assert notice["is_persistent"] is True
     run(sextant.async_unload_entry(home.hass, home.entry))
+    loads = home.dashboards["lovelace"].loads
     assert _start(home) is notice
+    assert home.dashboards["lovelace"].loads == loads, "already said: the dashboards are not read again"
 
 
 @pytest.mark.parametrize("config", [
@@ -86,9 +88,12 @@ def test_a_yaml_dashboard_is_not_read_and_a_yaml_resource_is_a_sign(home):
     assert _start(home) is not None
 
 
-def test_a_lovelace_that_cannot_be_read_fails_no_setup(home):
-    home.hass.data["lovelace"] = types.SimpleNamespace(resources=None, dashboards={"x": _Dashboard(object())})   # no JSON
-    assert _start(home) is None
+def test_a_lovelace_that_cannot_be_read_fails_no_setup(home, caplog):
+    home.hass.data["lovelace"] = types.SimpleNamespace(resources=None, dashboards={"x": _Dashboard(object()), "empty": _Dashboard(None)})   # no JSON
+    with caplog.at_level("DEBUG", logger="sextant"):
+        assert _start(home) is None
+    said = [r for r in caplog.records if "for what moved to Sextant Pets Toybox" in r.getMessage()]
+    assert [r.levelname for r in said] == ["DEBUG", "DEBUG"] and all(r.exc_info for r in said), "each skipped dashboard leaves a trace"
     home.hass.data["lovelace"] = None
     run(sextant.async_unload_entry(home.hass, home.entry))
     assert _start(home) is None
@@ -115,3 +120,5 @@ def test_the_text():
     text = json.loads((Path(sextant.__file__).parent / "translations/en.json").read_text(encoding="utf-8"))["issues"]["moved_pets_toybox"]
     assert "Sextant Pets Toybox" in text["title"].format() and "]({url})" in text["description"]
     assert URL in text["description"].format(url=URL)
+    assert "restart Home Assistant" in text["description"] and "receiver" not in text["description"].lower()
+    assert all(entity_id in text["description"] for entity_id in ("sensor.sextant_cat_activity", "sensor.sextant_holiday"))
