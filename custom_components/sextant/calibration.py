@@ -1017,6 +1017,18 @@ def _auto_decision(judge, result):
     return "hold", f"this solve would be {new_m:.2f} m against {incumbent:.2f} m in place"
 
 
+def _take_out_corrections(floor: dict, reason: str, selftest: dict | None, at: str) -> dict[str, float]:
+    """Remove a floor's corrections and stamp it with what they were. The caller holds the lock and saves."""
+    # Kept with the layout (and its snapshots): why they went, and what
+    # they were, so a removal can be explained and undone afterwards.
+    # Not a proxy taken out of calibration: its correction is the user's.
+    removed = {str(r.get("entity_id")): r.pop("correction") for r in floor.get("receivers", [])
+               if "correction" in r and r.get("calibrate") is not False}
+    floor["calibration"] = {**(floor.get("calibration") or {}), "applied_at": at, "auto": True, "reverted": True,
+                            "reason": reason, "selftest": selftest, "removed": removed}
+    return removed
+
+
 async def _auto_solve_and_apply_locked(hass, cal: dict) -> None:
     # Re-read inside the lock so a concurrent writer is not clobbered; the
     # wrapper's pre-lock read was only to refresh the matching state.
@@ -1081,13 +1093,7 @@ async def _auto_solve_and_apply_locked(hass, cal: dict) -> None:
             changed = True
             _LOGGER.info("Auto-calibration applied on %s: %s", floor_name, reason)
         elif action == "revert":
-            # Kept with the layout (and its snapshots): why they went, and what
-            # they were, so a removal can be explained and undone afterwards.
-            # Not a proxy taken out of calibration: its correction is the user's.
-            removed = {str(r.get("entity_id")): r.pop("correction") for r in floor.get("receivers", [])
-                       if "correction" in r and r.get("calibrate") is not False}
-            floor["calibration"] = {**(floor.get("calibration") or {}), "applied_at": now_iso, "auto": True, "reverted": True,
-                                    "reason": reason, "selftest": result.get("selftest"), "removed": removed}
+            removed = _take_out_corrections(floor, reason, result.get("selftest"), now_iso)
             cal["applied"].pop(floor_name, None)
             changed = True
             _LOGGER.warning("Auto-calibration removed its %d corrections on %s: %s", len(removed), floor_name, reason)
@@ -1443,9 +1449,7 @@ async def reset_corrections(hass, cal: dict, floor_name: str) -> int:
 
 
 async def revert_floor_corrections(hass, floor_name: str, reason: str, selftest: dict | None) -> dict[str, float]:
-    """Take out the corrections auto wrote on one floor and save. Returns what was removed.
-
-    The auto loop has its own copy (_auto_solve_and_apply_locked) until calibration leaves the core."""
+    """Take out the corrections auto wrote on one floor and save. Returns what was removed."""
     async with LAYOUT_LOCK:
         coords = await _read_coords(hass)
         if not coords:
@@ -1454,18 +1458,11 @@ async def revert_floor_corrections(hass, floor_name: str, reason: str, selftest:
         if floor is None:
             raise ValueError(f'No floor named "{floor_name}".')
 
-        # Kept with the layout (and its snapshots): why they went, and what
-        # they were, so a removal can be explained and undone afterwards.
-        # Not a proxy taken out of calibration: its correction is the user's.
-        removed = {str(r.get("entity_id")): r.pop("correction") for r in floor.get("receivers", [])
-                   if "correction" in r and r.get("calibrate") is not False}
-        floor["calibration"] = {**(floor.get("calibration") or {}),
-                                "applied_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                "auto": True, "reverted": True, "reason": reason,
-                                "selftest": copy.deepcopy(selftest), "removed": dict(removed)}
+        removed = _take_out_corrections(floor, reason, copy.deepcopy(selftest),
+                                        datetime.now(timezone.utc).isoformat(timespec="seconds"))
         await save_layout(hass, coords)
         _LOGGER.warning("Auto-calibration removed its %d corrections on %s: %s", len(removed), floor.get("name"), reason)
-        return removed
+        return dict(removed)   # the stamp keeps the other one
 
 
 def _status_payload(cal: dict) -> dict:

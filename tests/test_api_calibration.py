@@ -97,6 +97,15 @@ def test_apply_stores_factors_and_stamp_and_refuses_a_layout_that_moved_on(tmp_p
     assert _stored(hass)["r2"] == 0.8
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 0, -1.0, "0.8", None, True])
+def test_apply_refuses_a_factor_that_is_not_a_positive_number(tmp_path, bad):
+    hass, a = _api(tmp_path)
+    before, version = st.get_layout_for_edit(hass), st.get_layout_version(hass)
+    with pytest.raises(ValueError, match="r2"):
+        run(a.apply_corrections("F", {"r1": 0.9, "r2": bad}, auto=True, stats=STATS))
+    assert (st.get_layout(hass), st.get_layout_version(hass)) == (before, version)
+
+
 def test_apply_to_bermuda_names_the_proxies_whose_windows_start_over(tmp_path, monkeypatch):
     hass, a = _api(tmp_path)
     run(st.save_layout(hass, {**_layout(), "tuning": {"calibration_target": "bermuda"}}))

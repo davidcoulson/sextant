@@ -5,6 +5,7 @@ sextant.reload_code never leaves it holding old code. INTERFACE goes up when som
 """
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable, Iterable
 from importlib import import_module
 
@@ -144,7 +145,11 @@ class SextantApi:
 
         ``stats`` is {"pairs_used", "error_factor_before", "error_factor_after"}. Answers {"updated": int,
         "restart": [slug, ...], "stale": bool}. ``restart`` names the proxies whose offsets in Bermuda changed:
-        drop the ranges they heard before. Stale: the layout is no longer ``if_version``, and nothing was written."""
+        drop the ranges they heard before. Stale: the layout is no longer ``if_version``, and nothing was written.
+        A factor that is not a finite number above zero is a ValueError, and nothing is written either."""
+        for slug, factor in factors.items():
+            if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor) or factor <= 0:
+                raise ValueError(f"The correction for proxy {slug} is not a number above zero: {factor!r}")
         async with LAYOUT_LOCK:
             if if_version is not None and if_version != get_layout_version(self._hass):
                 return {"updated": 0, "restart": [], "stale": True}
