@@ -79,8 +79,8 @@ def _plain(st) -> dict:
 class Source:
     """The recording as world.py asks it, but for three things.
 
-    The state of what is no entity id (None, where a thing has no such entity) is the error Home Assistant answers
-    that with, which the engine catches: a recording holds no line of it, and it is not a miss.
+    The state of what is no text (None, where a thing has no such entity) is what Home Assistant makes of it, mostly
+    an error, which the engine catches: a recording holds no line of it, and it is not a miss.
 
     What this run has itself written to the state machine is the run's own, not the outside world's. A read of such
     an entity is answered as Home Assistant would answer it: with the state the engine last wrote, in the very tick
@@ -114,9 +114,10 @@ class Source:
 
     def answer(self, i, name, args, default):
         if name == "state" and not isinstance(args[0], str):
-            # Home Assistant's states.get fails on what is no entity id (it has no lower()), and the engine catches
-            # that. So the house had no answer to record, and this is no miss.
-            raise AttributeError(f"'{type(args[0]).__name__}' object has no attribute 'lower'")
+            # What Home Assistant's states.get does, with no such entity there: most of what is no entity id fails, for
+            # it has no lower() or cannot be looked up, and the engine catches that. So the house had no answer to
+            # record, and this is no miss.
+            return {}.get(args[0]) or {}.get(args[0].lower())
         if name == "state" and args[0] in self._own:
             own = self._own[args[0]]
             return own and self._as_read(name, _plain(own))

@@ -353,8 +353,11 @@ def test_a_readings_question_is_counted_each_time_though_the_recording_is_asked_
 
 def test_the_state_of_no_entity_fails_as_it_does_in_the_house(replaying):
     hass = replaying({})
-    with pytest.raises(AttributeError):   # Home Assistant's states.get(None): the engine catches it, a recording holds nothing of it
-        world.state(hass, None)
+    # What Home Assistant 2026.12.3 does with each: the engine catches the error, a recording holds nothing of it.
+    for nothing, error in ((None, AttributeError), (7, AttributeError), (("a",), AttributeError), (["a"], TypeError), ({}, TypeError), ({"a"}, TypeError)):
+        with pytest.raises(error):
+            world.state(hass, nothing)
+    assert world.state(hass, b"sensor.x") is None
     assert hass.recorded.asked == [], "the recording is not asked, so it counts no miss"
 
 
