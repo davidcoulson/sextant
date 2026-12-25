@@ -177,8 +177,8 @@ class Recorder:
         self._layout(i)
 
     @_guarded
-    def read(self, i, name, args, value) -> None:
-        self.recording.read(i, name, args, value)
+    def read(self, i, name, args, value, late=None) -> None:
+        self.recording.read(i, name, args, value, late)
         if name == TEACHES and value is not None:   # None: Bermuda is not ready, or too old to say
             self._learn_layout()
             self._flush()
@@ -285,7 +285,7 @@ class Recorder:
             self._learn_last()
             writing = asyncio.ensure_future(self.hass.async_add_executor_job(self.recording.flush))
             if not (await asyncio.wait({writing}, timeout=LAST_SECS))[0]:   # it goes on in its thread
-                _LOGGER.warning("The disk is slow: the last lines of the cycle recording may be missing")
+                _LOGGER.warning("The disk is slow: the last file of the cycle recording may still be being finished")
             else:
                 writing.result()
         except Exception:  # noqa: BLE001 - an unload and a stop go on

@@ -51,12 +51,14 @@ class NotPlain(TypeError):
 class Ready:
     """An answer that needs no encoding: a dictionary with text for keys, whose values JSON can hold as they are (a tuple
     becomes a list). It is held by reference until the flush, in another thread, has written it: nothing may write into
-    the dictionary or anything in it after it is handed over."""
+    the dictionary or anything in it after it is handed over. `source` is the object it was made from, if another: two
+    made from the same one are the same answer."""
 
-    __slots__ = ("mapping",)
+    __slots__ = ("mapping", "source")
 
-    def __init__(self, mapping: dict):
+    def __init__(self, mapping: dict, source=None):
         self.mapping = mapping
+        self.source = mapping if source is None else source
 
 
 def encode(value, as_text=False):
@@ -287,7 +289,7 @@ def _chars(line) -> int:
 class Answered:
     """Which questions each of the latest ticks and pushes has had an answer to. A replay takes the first answer a tick's
     number stands on for all it had, and a first answer often needs no line: a later one under that number would take its
-    place. So a tick this has forgotten may put its number on nothing more."""
+    place. So a tick this has forgotten may put its number on nothing more: its reads are written as `late`."""
 
     def __init__(self):
         self._ticks: dict[int, set] = {}
@@ -355,13 +357,14 @@ class Recording:
         self._until = until
         self._max_bytes = max_mb * _MB
         self._on_close = on_close
-        # (time of the tick, line), or (time, tick number, newest tick number, name, arguments, answer) for a read. Not scrubbed yet, so never to be logged.
+        # (time of the tick, line), or (time, tick number, late, newest tick number, name, arguments, answer) for a read. Not scrubbed yet, so never to be logged.
         self._queue: deque = deque()
         self.queued = 0   # lines ever queued, and of those the ones taken by a flush
         self._taken = 0
         self._chars_queued = 0    # ever: counted on the loop, and the next by flush
         self._chars_written = 0
         self._held = Answered()   # the reads already queued, as (name, arguments)
+        self._ready: dict[tuple, tuple] = {}   # name and arguments -> the source of the last Ready answer queued, and _scrubber.learned then
         self._newest = 0   # the number of the latest tick or push: they count up
         # Name and arguments -> the last answer, all as written, and the newest tick at the time: flush's own.
         self._last: dict[tuple, tuple] = {}
@@ -393,14 +396,21 @@ class Recording:
         self._put(_dumps(line))
 
     @_while_open
-    def read(self, i, name, args, value) -> None:
+    def read(self, i, name, args, value, late=None) -> None:
+        """`late` is the number of the tick that asked, when it is forgotten and `i` is None for that."""
         if name in _IDS_IN:
             self._scrubber.add(_IDS_IN[name](value))   # before the line is queued: a flush may be running
         key = (name, repr(args))
         if self._held.has(i, key):   # see skip()
             return
-        i = self._held.number(i)
+        if self._held.number(i) != i:
+            i, late = None, i
         self._held.add(i, key)
+        if isinstance(value, Ready):
+            source, learned = self._ready.get(key, (None, None))
+            if i is None and late is None and source is value.source and learned == self._scrubber.learned:
+                return   # outside every tick nothing else limits how often it is asked for
+            self._ready[key] = (value.source, self._scrubber.learned)
         try:
             if name == "store.layout":
                 value = self._without_ids(value)
@@ -408,7 +418,7 @@ class Recording:
         except Exception as err:  # noqa: BLE001 - its text may quote the answer
             why = str(err) if isinstance(err, NotPlain) else type(err).__name__
             raise TypeError(f"The answer of {name} cannot be recorded: {why}") from None
-        self._put(i, self._newest, *line)
+        self._put(i, late, self._newest, *line)
 
     def skip(self, i, name, args) -> bool:
         """Whether this tick already has the answer to this: the reader gives the first one it finds, so a second is
@@ -442,7 +452,7 @@ class Recording:
         if self._chars_queued - self._chars_written > _MAX_QUEUED:
             self._end("overload")
 
-    def _written(self, last: dict, i, newest, n, a, v) -> str | None:
+    def _written(self, last: dict, i, late, newest, n, a, v) -> str | None:
         """The line of a read, scrubbed, or None when it needs none. Whether it is the same as the last is decided
         here, on what goes to disk: an id learned since the last one was written has changed the name its answer
         would be found under. `last` takes what is new: it counts only once this batch is on the disk."""
@@ -453,11 +463,12 @@ class Recording:
         old, since = last.get((n, a)) or self._last.get((n, a)) or (None, 0)
         if old != v:
             last[n, a] = v, newest
-        elif zstd and (i is None or since < i):
+        elif zstd and late is None and (i is None or since < i):
             return None
-        else:   # in format 2: it changed after tick `i` began, and the reader would give that tick the answer from before
+        else:   # in format 2: a late one, or it changed after tick `i` began and the reader would give that tick the answer from before
             v = _SAME
-        return f'{{"k":"read","i":{_dumps(i)},"n":{n},"a":{a},"v":{v}}}'
+        tick = _dumps(i) if late is None else f'null,"late":{_dumps(late)}'
+        return f'{{"k":"read","i":{tick},"n":{n},"a":{a},"v":{v}}}'
 
     @_guarded
     def flush(self, upto: int | None = None) -> None:
@@ -582,6 +593,7 @@ class Reader:
             self.header = decode(json.load(f))
         self.misses: Counter = Counter()
         self._inside: dict = {}   # (i, name and arguments) -> the first answer in this segment
+        self._late: dict = {}     # the same -> the answers a tick had after the recorder had forgotten what it had read
         self._before: dict = {}   # name and arguments -> the latest answer on a line before the current tick's
         self._layouts: list | None = None
 
@@ -612,7 +624,7 @@ class Reader:
         self._before = {}
         written: dict = {}   # what a "same" line points at
         for name in self._segments():
-            self._inside = {}
+            self._inside, self._late = {}, {}
             yield from self._ticks_of(name, written)
 
     # An hour of lines is large. Each segment is walked in a frame of its own, so it is let go before the next is loaded.
@@ -628,7 +640,10 @@ class Reader:
                         continue
                     line["v"] = written[key]
                 written[key] = line["v"]
-                self._inside.setdefault((line["i"], key), line["v"])
+                if "late" in line:
+                    self._late.setdefault((line["late"], key), []).append(line["v"])
+                else:
+                    self._inside.setdefault((line["i"], key), line["v"])
         for line in lines:
             if line["k"] == "read":
                 self._before[line["key"]] = line["v"]
@@ -648,6 +663,9 @@ class Reader:
         if (i, key) in self._inside:
             return decode(self._inside[i, key])   # decoded each time: the engine may change what it is given
         if key in self._before:
+            # shortcut: a late line in the next segment is not seen, look there too when the reader is rebuilt
+            if any(_dumps(v) != _dumps(self._before[key]) for v in self._late.get((i, key), ())):
+                self._miss(name, args)   # it had this answer or the late one, and the recording cannot tell
             return decode(self._before[key])
         self._miss(name, args)
         return default

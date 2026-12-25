@@ -460,7 +460,7 @@ def _plain_readings(readings):
     readings nobody changes once they are returned; the cache hands them out again, so nobody may."""
     if readings is None:
         return None
-    return world.Ready({f"{prefix}{_KEY_BREAK}{scanner}": reading for (prefix, scanner), reading in readings.items()})
+    return world.Ready({f"{prefix}{_KEY_BREAK}{scanner}": reading for (prefix, scanner), reading in readings.items()}, readings)
 
 
 def _live_readings(_args, recorded):

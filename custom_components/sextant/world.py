@@ -97,18 +97,18 @@ def reads(name: str, *, default=None, plain=lambda value: value, back=lambda arg
     `replaced(value)` says whether a change always makes another object of it, so the same one again is not looked at.
 
     A sink with a `skip(i, name, args)` that answers true already holds the answer to that question in that tick. One with
-    a `learned` changes it when it may write a name differently from then on."""
+    a `learned` changes it when it may write a name differently from then on. `read` is given the number of a forgotten
+    tick as a fifth argument, and None for `i`."""
     def deco(f):
         _register(READERS, name, f)
 
         def answer(args):
             return back(args, _source.answer(current.get(), name, args, default))
 
-        def known(i, args, value) -> bool:
+        def known(i, key, value) -> bool:
             """Whether a replay of tick `i` needs nothing more: it has had an answer to this, or this very object was
             recorded before it began. (One recorded by a push that came in later is written after the tick's line,
             where the reader does not look.)"""
-            key = (name, args)
             if _answered.has(i, key):
                 return True
             last = _recorded.get(key)
@@ -120,22 +120,34 @@ def reads(name: str, *, default=None, plain=lambda value: value, back=lambda arg
         def note(args, value):
             def send(sink):
                 global _learned
-                i = _answered.number(current.get())
+                now = current.get()
+                i = _answered.number(now)
+                late = () if i == now else (now,)
                 if (learned := getattr(sink, "learned", 0)) != _learned:   # an entity named after an id has another name now
                     _recorded.clear()
                     _learned = learned
-                if known(i, args, value):
-                    return
-                if hasattr(sink, "skip") and sink.skip(i, name, args):
-                    return
+                key = (name, args)
+                try:
+                    hash(key)
+                except TypeError:   # a list among the arguments: nothing is remembered of it
+                    key = None
+                if not late:   # nobody knows what a forgotten tick has read, so all it reads is written
+                    if key and known(i, key, value):
+                        return
+                    if hasattr(sink, "skip") and sink.skip(i, name, args):
+                        return
                 try:
                     recordable = plain(value)
                 except Exception as err:  # noqa: BLE001 - its text may quote the value, so only its type is passed on
                     raise TypeError(f"The answer of {name} cannot be recorded ({type(err).__name__})") from None
-                sink.read(i, name, args, recordable)
+                sink.read(i, name, args, recordable, *late)
+                if not key:
+                    return
                 if replaced(value):   # only now: an answer that was skipped is not in the recording
-                    _recorded[name, args] = (value, _newest)
-                    _answered.add(i, (name, args))
+                    _recorded[key] = (value, _newest)
+                    _answered.add(i, key)
+                else:   # what it remembers is no longer the last answer in the recording
+                    _recorded.pop(key, None)
             _tell(send)
 
         if inspect.iscoroutinefunction(f):

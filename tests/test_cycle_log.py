@@ -1,4 +1,5 @@
 """The recording files (sextant/cycle_log.py): the encoding, the scrubber, the writer and the reader."""
+import functools
 import gzip
 import importlib.util
 import json
@@ -1060,7 +1061,8 @@ def test_a_late_read_by_a_tick_long_gone_is_not_its_first_answer(tmp_path, house
     run_tick(lambda: read("sensor.x"))
     house.rec.flush()
     seen, r = replayed(tmp_path, "sensor.x")
-    assert [s for ((s, _a),) in seen] == ["A"] * 72 + ["B"] and not r.misses
+    assert [s for ((s, _a),) in seen] == ["A"] * 72 + ["B"]
+    assert dict(r.misses) == {("state", ("sensor.x",)): 1}   # a reader cannot tell this from a first read
 
 
 def test_nor_is_a_late_read_of_anything_else(tmp_path):
@@ -1165,15 +1167,16 @@ def test_nothing_is_added_after_a_write_that_failed_halfway(tmp_path, monkeypatc
     rec.flush()
 
     def half(data):
+        monkeypatch.undo()   # once: whatever comes next does reach the file
         with open(path, "ab") as f:
             f.write(data[:5])
         raise OSError("full")
 
+    size = path.stat().st_size + 5
     monkeypatch.setattr(rec, "_append", half)
     rec.tick(2, "cycle", _START, 0.0)
     rec.flush()
-    monkeypatch.undo()
-    size = path.stat().st_size
+    assert path.stat().st_size == size
     rec.flush()
     assert rec.closed == "error" and rec._frame is None and path.stat().st_size == size
     assert [line["i"] for line in reader(tmp_path).ticks()] == [1]
@@ -1204,7 +1207,7 @@ def test_the_readings_are_queued_as_plain_made_them(tmp_path, monkeypatch, name)
     snap = fake_bermuda._snapshot()
     fake_bermuda._install_featureful_api(monkeypatch, snap)
     made, plain = [], world.Ready
-    monkeypatch.setattr(world, "Ready", lambda mapping: made.append(plain(mapping)) or made[-1])
+    monkeypatch.setattr(world, "Ready", lambda *a: made.append(plain(*a)) or made[-1])
     rec = recording(tmp_path)
     try:
         world.record(rec)
@@ -1217,3 +1220,193 @@ def test_the_readings_are_queued_as_plain_made_them(tmp_path, monkeypatch, name)
     first = next(iter(answer))
     answer.pop(first)   # the engine may do this
     assert f"{first[0]}\n{first[1]}" in ready.mapping
+
+
+# --- an entity that goes away --------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("inner", [["one"], "scalar"])
+def test_an_entity_that_goes_away_again_is_replayed_as_gone(tmp_path, house, inner):
+    there = ha_state("sensor.x", "on", {"inner": inner})
+    live = [None, there, None, there, there, None]
+    for st in live:
+        house.states["sensor.x"] = st
+        run_tick(lambda: world.state(house.hass, "sensor.x"))
+    house.rec.flush()
+    seen, r = replayed(tmp_path, "sensor.x")
+    assert [v for (v,) in seen] == [st and ("on", {"inner": inner}) for st in live] and not r.misses
+
+
+# --- a read by a tick long gone ------------------------------------------------------- #
+
+
+@pytest.fixture(params=["state", "another reader"])
+def long_tick(request, house, monkeypatch):
+    """Runs 70 ticks inside one, which then reads x: its number is forgotten by then."""
+    values = {}
+    if request.param == "state":
+        read = lambda name: world.state(house.hass, name)
+        put = lambda name, value: house.states.update({name: ha_state(name, value, {})})
+    else:
+        monkeypatch.setattr(world, "READERS", {})
+        read = functools.partial(world.reads("state")(lambda _hass, name: values.get(name)), None)
+        put = lambda name, value: values.update({name: {"s": value, "a": {}}})
+
+    def go(*, first, change, seen_first=False):
+        put("x", "A")
+        run_tick(lambda: read("x"))
+
+        def long():
+            if first:
+                read("x")
+            for n in range(70):
+                run_tick(lambda: read(f"other{n}"))
+            if change:
+                put("x", "B")
+            if seen_first:
+                run_tick(lambda: read("x"))
+            read("x")
+
+        run_tick(long)
+        house.rec.flush()
+    return go
+
+
+@pytest.mark.parametrize("seen_first", [False, True])
+def test_a_first_read_by_a_tick_long_gone_of_what_has_changed_is_counted(tmp_path, long_tick, seen_first):
+    long_tick(first=False, change=True, seen_first=seen_first)
+    long = [line["i"] for line in lines(tmp_path) if line["k"] == "tick"][1]
+    (late,) = [line for line in lines(tmp_path) if "late" in line]
+    assert (late["i"], late["late"], late["a"]) == (None, long, {"__t": ["x"]})
+    r = reader(tmp_path)
+    for line in r.ticks():
+        if line["i"] == long:
+            assert r.answer(long, "state", ("x",), None)["s"] == "A"
+    assert dict(r.misses) == {("state", ("x",)): 1}
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_a_read_by_a_tick_long_gone_of_what_has_not_changed_is_written_and_not_counted(tmp_path, long_tick, first):
+    long_tick(first=first, change=False)
+    r = reader(tmp_path)
+    ticks = [line["i"] for line in r.ticks() if r.answer(line["i"], "state", ("x",), None)["s"] == "A"]
+    assert len(ticks) == 72 and not r.misses
+    assert [line["late"] for line in lines(tmp_path) if "late" in line] == [ticks[1]]
+
+
+def test_what_a_late_read_saw_is_not_the_first_answer_outside_every_tick(tmp_path):
+    rec = recording(tmp_path)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.read(1, "room", ("x",), "A")
+    rec.tick(2, "cycle", _START, 0.0)
+    rec.read(None, "room", ("x",), "B", 1)
+    rec.flush()
+    r = reader(tmp_path)
+    assert [r.answer(None, "room", ("x",), "none") for _line in r.ticks()] == ["none", "A"]
+
+
+def test_world_forgets_a_tick_though_the_later_ones_told_the_recording_nothing(tmp_path, house):
+    read = lambda name: world.state(house.hass, name)
+    for name in ("x", *(f"other{n}" for n in range(70))):
+        house.states[name] = ha_state(name, "A", {})
+    run_tick(lambda: [read(name) for name in house.states])
+
+    def long():
+        read("x")
+        for n in range(70):
+            run_tick(lambda: read(f"other{n}"))   # unchanged, so not handed over
+        house.states["x"] = ha_state("x", "B", {})
+        read("x")
+
+    run_tick(long)
+    house.rec.flush()
+    assert house.rec._held._forgotten == 0
+    seen, _r = replayed(tmp_path, "x")
+    assert [s for ((s, _a),) in seen] == ["A"] * 72
+    ticks = [line["i"] for line in lines(tmp_path) if line["k"] == "tick"]
+    assert [line["late"] for line in lines(tmp_path) if "late" in line] == [ticks[1]]
+
+
+# --- the same big answer outside every tick --------------------------------------------- #
+
+
+def test_a_big_answer_asked_for_again_outside_every_tick_is_queued_once(tmp_path):
+    rec = recording(tmp_path)
+    big = {f"entry {n}": {"n": n} for n in range(1200)}
+    ask = lambda source, times=1: [rec.read(None, "big", (), cycle_log.Ready(dict(source), source)) for _ in range(times)]
+    ask(big, 500)
+    assert rec.closed is None and rec.queued == 1
+    other = dict(big)
+    ask(other, 500)
+    assert rec.closed is None and rec.queued == 2
+    ask(big)   # not the last one
+    assert rec.queued == 3
+    rec.read(None, "big", (), cycle_log.Ready(big), 1)   # a late one always is
+    rec.read(None, "other", (), cycle_log.Ready(big))
+    assert rec.queued == 5
+    rec.flush()
+    rec._scrubber.add([_DEVICE_ID])   # its entries may be named otherwise now
+    rec.read(None, "big", (), cycle_log.Ready(big))
+    assert rec.queued == 6
+
+
+@pytest.mark.parametrize("name", ["async_get_readings", "async_get_readings_by_address"])
+def test_the_readings_asked_for_in_a_loop_do_not_fill_the_queue(tmp_path, monkeypatch, name):
+    fake_bermuda._install_featureful_api(monkeypatch, fake_bermuda._snapshot())
+    hass = types.SimpleNamespace(data={})
+    bermuda_source.hold(hass, True)   # the same readings, however long this takes
+    rec = recording(tmp_path)
+    count = lambda: sum(isinstance(line[-1], cycle_log.Ready) for line in rec._queue)
+    try:
+        world.record(rec)
+        for _ in range(500):
+            getattr(bermuda_source, name)(hass)
+        assert count() == 1
+        bermuda_source.async_invalidate_cache(hass)
+        getattr(bermuda_source, name)(hass)
+        assert count() == 2
+    finally:
+        world.off()
+
+
+# --- what older recordings hold ----------------------------------------------------------- #
+
+
+def by_hand(tmp_path, *segments):
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    (folder / "header.json").write_text(json.dumps({"format": 1, "contract": 1, "started": _START}))
+    for n, segment in enumerate(segments):
+        (folder / f"{n:04d}.jsonl.gz").write_bytes(gzip.compress("".join(json.dumps(line) + "\n" for line in segment).encode()))
+
+
+def hand_tick(i):
+    return {"k": "tick", "i": i, "n": "cycle", "t": _START, "m": 0.0}
+
+
+def hand_read(i, v):
+    return {"k": "read", "i": i, "n": "room", "a": {"__t": ["x"]}, "v": v}
+
+
+def test_the_first_of_two_lines_of_a_tick_is_its_answer(tmp_path):
+    by_hand(tmp_path, [hand_tick(1), hand_read(1, "A"), hand_read(1, "B"), hand_tick(2)])
+    r = reader(tmp_path)
+    assert [r.answer(line["i"], "room", ("x",), None) for line in r.ticks()] == ["A", "B"]
+
+
+def test_same_points_at_an_answer_in_an_earlier_file(tmp_path):
+    by_hand(tmp_path, [hand_tick(1), hand_read(1, "A")], [hand_tick(2), hand_read(2, {"same": True})])
+    r = reader(tmp_path)
+    assert [r.answer(line["i"], "room", ("x",), None) for line in r.ticks()] == ["A", "A"] and not r.misses
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_a_reader_asked_with_a_list_does_not_stop_the_recording(tmp_path, house, monkeypatch, replaced):
+    monkeypatch.setattr(world, "READERS", {})
+    read = world.reads("sum", replaced=lambda _value: replaced)(lambda _hass, numbers: sum(numbers))
+    for numbers in ([1, 2], [1, 2], [3]):
+        run_tick(lambda: read(None, numbers))
+    assert world.mode == "record" and house.rec.closed is None
+    house.rec.flush()
+    r = reader(tmp_path)
+    assert [r.answer(line["i"], "sum", (numbers,), None) for line, numbers in zip(r.ticks(), ([1, 2], [1, 2], [3]))] == [3, 3, 3]

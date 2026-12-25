@@ -772,7 +772,7 @@ def test_the_engines_end_does_not_wait_for_a_stuck_disk(tmp_path, bermuda, monke
         _cycle(lambda hass: None)(hass)
         hass.held = []
         await asyncio.wait_for(cycle_recorder.async_close(hass), 1)
-        assert "slow" in caplog.text and cycle_recorder.DATA not in hass.data and world.mode == "off"
+        assert "still be being finished" in caplog.text and cycle_recorder.DATA not in hass.data and world.mode == "off"
         _run_held(hass)
         assert [line["k"] for line in _lines(tmp_path)] == ["tick"]
 
