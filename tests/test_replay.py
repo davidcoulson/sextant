@@ -148,3 +148,27 @@ def test_the_phone_beside_watch_window_and_dot_are_not_saved():
                                                       "with_watch": ((("F", "Office", None), "dwatch"), 980.0, 990.0, True)}})
     zone = json.dumps(snap)
     assert '"Office"' in zone and "dot" not in zone and "with_watch" not in zone
+
+
+def test_the_replay_takes_cross_over_from_the_logs_own_settings_not_todays_layout(tmp_path):
+    """Codex review: an hour logged at zone_cross_secs 4, then Apply (the key is gone from the layout); or the key
+    still stored and only cycles logged since the elector went. The log says which rows had it: its settings lines,
+    and the ``cross`` field every row carried while the elector existed."""
+    t0 = 1795000000.0
+    was = {**LAYOUT, "tuning": {**LAYOUT["tuning"], "zone_cross_secs": 4}, "thing_classes": {"phone": "phone", "cat": "cat"}}
+    row = lambda t, ent, **more: json.dumps({"t": t, "ent": ent, "floor": "F", "cords": [150, 150], "zone_raw": "A", "zone": "A", **more})  # noqa: E731
+    lines = [json.dumps({"t": t0, "settings": {"layout": was}}),
+             row(t0 + 1, "phone", cross=["F", "A"]), row(t0 + 2, "phone", cross=None), row(t0 + 3, "cat", cross=None),   # the old code's rows
+             row(t0 + 4, "phone")]                                                                                     # after the update, the key still stored
+    (tmp_path / sextant.election_log.file_for(t0)).write_text("\n".join(lines) + "\n")
+    rows = replay.load_rows(str(tmp_path), 6, now=t0 + 600)
+    assert [r["crossed"] for r in rows] == [True, True, False, False]     # a cat's room was never the elector's; nor a row written since
+    out = replay.compare(sextant, LAYOUT, rows, {"zone_switch_secs": 120})   # today's layout no longer has the key
+    assert out["rows"] == 4 and "2 of 4" in out["note"] and "cross-over" in out["note"]
+    assert "note" not in replay.compare(sextant, was, rows[3:], {"zone_switch_secs": 120})   # stored still, but no row had it
+    # A log that does not say (rows from before the settings lines): today's layout is the only hint, and the note says so.
+    (tmp_path / sextant.election_log.file_for(t0)).write_text("\n".join(lines[1:]) + "\n")
+    rows = replay.load_rows(str(tmp_path), 6, now=t0 + 600)
+    assert [r["crossed"] for r in rows] == [None, None, None, False]
+    assert "may have been" in replay.compare(sextant, was, rows, {"zone_switch_secs": 120})["note"]
+    assert "note" not in replay.compare(sextant, LAYOUT, rows, {"zone_switch_secs": 120})

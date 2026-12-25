@@ -238,9 +238,9 @@ def test_a_removed_setting_sent_to_set_tuning_is_skipped_not_refused(tmp_path, c
 
 def test_a_stored_removed_setting_is_dropped_on_the_next_save(tmp_path):
     hass, _h = _hass(tmp_path)
-    layout = st.get_layout_for_edit(hass)
-    layout["tuning"] = {"zone_cross_secs": 4, "zone_cross_floor": False}
-    run(st.save_layout(hass, layout))
+    # As a store written before the update holds it (a save now would drop it: test_storage.py).
+    hass.data["sextant"]["layout"]["tuning"] = {"zone_cross_secs": 4, "zone_cross_floor": False}
+    assert st.get_layout(hass)["tuning"]["zone_cross_secs"] == 4
     assert sextant._tuning(st.get_layout(hass), "zone_switch_secs") == sextant.TUNING_SPEC["zone_switch_secs"][0]   # it loads and runs
     assert run(sextant.async_apply_tuning(hass, {"zone_switch_secs": 12})) == {"zone_switch_secs": 12}
     assert st.get_layout(hass)["tuning"] == {"zone_switch_secs": 12}

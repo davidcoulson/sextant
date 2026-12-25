@@ -37,13 +37,36 @@ ROOM_KEYS = (
 )
 
 
+def cross_was_on(layout, row):
+    """Whether the cross-over elector (gone since) could move this logged row's room: True, False,
+    or None when the log does not say.
+
+    Every row carried ``cross`` while the elector existed (its answer was logged at 0 too), so a row
+    without it was written since. With it, the ``settings`` line the row was made under (``layout``)
+    says whether zone_cross_secs was above 0; a phone's or watch's room only. Not decidable from the
+    log: whether the elector did move the room on that cycle (no reason was logged), unless it pulled
+    the floor (``rp.el.xo``, see resolve)."""
+    if "cross" not in row:
+        return False
+    if not isinstance(layout, dict):
+        return None
+    secs = (layout.get("tuning") or {}).get("zone_cross_secs") if isinstance(layout.get("tuning"), dict) else None
+    return (isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs > 0
+            and (layout.get("thing_classes") or {}).get(row.get("ent")) in ("phone", "watch"))
+
+
 def load_rows(dirpath: str, hours: float, now: float | None = None) -> list:
-    """The log's rows from the last ``hours`` that the room election can replay, oldest first."""
+    """The log's rows from the last ``hours`` that the room election can replay, oldest first.
+    Each has ``crossed``: cross_was_on under the log's own settings line."""
     since = (time.time() if now is None else now) - hours * 3600.0
     rows = []
+    was = None   # the layout of the settings line in force
     for r in election_log.iter_rows(dirpath, since):
-        if r.get("cords") and r.get("floor") and r.get("zone_raw"):
-            rows.append({k: r.get(k) for k in ("t", "ent", "floor", "cords", "zone_raw", "zone", "anchor", "rms_m", "speed", "activity", "beacon", "closed", "floor_cands", "floors")})
+        if "settings" in r:
+            was = (r["settings"] or {}).get("layout")
+        elif r.get("cords") and r.get("floor") and r.get("zone_raw"):
+            rows.append({**{k: r.get(k) for k in ("t", "ent", "floor", "cords", "zone_raw", "zone", "anchor", "rms_m", "speed", "activity", "beacon", "closed", "floor_cands", "floors")},
+                         "crossed": cross_was_on(was, r)})
     rows.sort(key=lambda r: r["t"])
     return rows
 
@@ -176,11 +199,17 @@ def compare(core, layout, rows, tuning, habits=None) -> dict:
         b, t = _stats({e: base[e]}), _stats({e: trial.get(e, [])})
         if b != t:
             per[e] = {"base": b, "trial": t}
-    # The cross-over elector is gone: a log made with it on (zone_cross_secs above 0) is replayed without it.
-    crossed = (layout.get("tuning") or {}).get("zone_cross_secs")
-    note = ({"note": "This log was made with the cross-over on (zone_cross_secs), which no longer exists: it is replayed without it, "
-                     "so neither line is what was published."}
-            if isinstance(crossed, (int, float)) and not isinstance(crossed, bool) and crossed > 0 else {})
+    # The cross-over elector is gone: rows logged with it on are replayed without it. The log says which
+    # (load_rows); for rows it cannot speak for, the layout's own stored setting is the only hint.
+    on = sum(r.get("crossed") is True for r in rows)
+    note = {}
+    if on:
+        note = {"note": f"{on} of {len(rows)} rows were logged with the cross-over on (zone_cross_secs), which no longer exists: "
+                        "they are replayed without it, so neither line is what was published for them."}
+    elif any(r.get("crossed") is None for r in rows) and cross_was_on(layout, {"cross": None, "ent": next(
+            (e for e, c in (layout.get("thing_classes") or {}).items() if c in ("phone", "watch")), None)}):
+        note = {"note": "This log does not say what settings it was made with, and the layout has zone_cross_secs above 0: it may have been "
+                        "made with the cross-over on, which no longer exists. It is replayed without it."}
     return {
         **note,
         "rows": len(rows), "things": len(base), "hours": round((rows[-1]["t"] - rows[0]["t"]) / 3600.0, 1),
@@ -252,7 +281,9 @@ def resolve(core, layout, row, tuning=None, refs=None):
     SETTINGS_FP_SECS stale. Returns None for a row without replay inputs, else
     {"floors": {floor: {fix, conf, rms_m, prox, score}}, "probs", "pick" (the
     floor election's), "floor" (the same), "xo" (the floor the cross-over elector pulled it to, in a log
-    made while it existed, else None: that pull is not replayed, so such a row's logged floor is not "floor")}.
+    made while it existed, else None: that pull is not replayed, so such a row's logged floor is not "floor"),
+    "cross_on" (cross_was_on under ``layout`` as given, not ``tuning``: the elector could move this row's room,
+    floor pull or not; whether it did is not in the log)}.
     """
     rp = row.get("rp")
     if not rp:
@@ -322,7 +353,8 @@ def resolve(core, layout, row, tuning=None, refs=None):
               * (logged_cands.get(f) or {}).get("habit", 1.0) for f, s in prox.items()}
     out = {"floors": {f: {"fix": [float(s["fix"][0]), float(s["fix"][1])], "conf": s["conf"], "rms_m": s["rms_m"],
                           "prox": prox[f], "score": scores[f]} for f, s in solved.items()},
-           "probs": {}, "pick": None, "floor": None, "xo": (rp.get("el") or {}).get("xo")}
+           "probs": {}, "pick": None, "floor": None, "xo": (rp.get("el") or {}).get("xo"),
+           "cross_on": cross_was_on(layout, row)}
     if not el or not scores:
         return out
     now = el["now"]

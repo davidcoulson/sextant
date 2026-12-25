@@ -212,3 +212,19 @@ def test_a_cycle_logged_with_a_cross_over_floor_says_so(tmp_path, monkeypatch):
     got = list(replay.resolve_rows(sextant, rows))
     assert got and all(out["xo"] == "U" and out["floor"] == out["pick"] for _row, out in got)
     assert all(out["xo"] is None for _row, out in replay.resolve_rows(sextant, _logged(tmp_path, monkeypatch)[1]))
+
+
+def test_a_cycle_logged_with_the_cross_over_on_says_so_without_a_floor_pull(tmp_path, monkeypatch):
+    """Codex review: on one floor the elector moved rooms and never wrote ``xo``. The settings line and the row's ``cross`` field tell."""
+    _layout_, rows = _logged(tmp_path, monkeypatch)
+    assert all(out["cross_on"] is False for _row, out in replay.resolve_rows(sextant, rows))
+    for row in rows:
+        if "settings" in row:
+            row["settings"]["layout"]["tuning"] = {**(row["settings"]["layout"].get("tuning") or {}), "zone_cross_secs": 4}
+            row["settings"]["layout"]["thing_classes"] = {"e": "phone"}
+    assert all(out["cross_on"] is False for _row, out in replay.resolve_rows(sextant, rows))   # stored, but rows written since it went
+    for row in rows:
+        if row.get("ent"):
+            row["cross"] = None
+    got = list(replay.resolve_rows(sextant, rows))
+    assert got and all(out["cross_on"] is True and out["xo"] is None for _row, out in got)
