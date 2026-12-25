@@ -659,13 +659,15 @@ def _line(text: str) -> dict:
 
 class Reader:
     """The source of world.py in a replay: walk `ticks()`, and ask for the answers of the line it last gave.
-    It holds a few lines at a time, whatever the length of the recording."""
+    It holds a few lines at a time, whatever the length of the recording. `misses` counts the reads it could not
+    answer, `borrowed` those it answered with what another tick read (see answer)."""
 
     def __init__(self, folder: str):
         self._folder = folder
         with open(os.path.join(folder, "header.json"), encoding="utf-8") as f:
             self.header = decode(json.load(f))
         self.misses: Counter = Counter()
+        self.borrowed: Counter = Counter()   # the answers taken from a tick that was still at work: see answer()
         # An answer is held as the text of its JSON.
         self._inside: dict = {}   # tick -> name and arguments -> the first answer under its number, of the lines read so far
         self._before: dict = {}   # name and arguments -> the latest answer on a line before the current tick's
@@ -674,6 +676,7 @@ class Reader:
         self._late: dict = {}     # (tick, name and arguments) -> the hashes of the answers it had after the recorder had forgotten what it had read
         self._layouts: list | None = None
         self._cut: set = set()    # the files already said to be cut short
+        self._ahead: deque = deque()   # the lines read for the answers of a tick, and not yet come to
 
     def _segments(self) -> list:
         return sorted(n for n in os.listdir(self._folder) if n.endswith((".jsonl.gz", ".jsonl.zst")))
@@ -737,7 +740,7 @@ class Reader:
         self._first_pass()
         self._before, self._inside = {}, {}
         lines = self._lines()
-        ahead: deque = deque()   # read for the answers of a tick, and not yet come to
+        ahead = self._ahead = deque()
         at = -1
 
         def read_on() -> bool:
@@ -763,19 +766,28 @@ class Reader:
                 yield line if line["k"] == "tick" else {**line, "a": decode(line["a"])}
                 self._inside.pop(line["i"], None)
 
-    def _miss(self, name, args) -> None:
+    def _miss(self, name, args, counted=None) -> None:
+        counted = self.misses if counted is None else counted
         try:
-            self.misses[name, args] += 1
+            counted[name, args] += 1
         except TypeError:   # a list among the arguments cannot be a key
-            self.misses[name, repr(args)] += 1
+            counted[name, repr(args)] += 1
 
     def answer(self, i, name, args, default):
         key = _dumps([name, encode(args)])
         text = self._inside.get(i, {}).get(key)
-        if text is None:
-            if key not in self._before:
+        if text is None and key not in self._before:
+            # Nothing under its own number and nothing before it: in the house this tick did not ask. A replay runs
+            # the ticks one after another, so it may ask what the house asked only later, in a tick that began earlier
+            # and was still at work when this one began: its lines stand after this tick's. Its answer is the nearest
+            # the recording has. Counted apart from the misses: it is not what this tick read.
+            text = next((line["v"] for line in self._ahead
+                         if line["k"] == "read" and line["key"] == key and None not in (i, line["i"]) and line["i"] < i), None)
+            if text is None:
                 self._miss(name, args)
                 return default
+            self._miss(name, args, self.borrowed)
+        elif text is None:
             text = self._before[key]
             late = self._late.get((i, key))
             if late and late != {hash(text)}:

@@ -539,6 +539,26 @@ def test_a_ticks_reads_in_the_next_file_are_found(tmp_path):
     assert [r.answer(line["i"], "state", x, None) for line in r.ticks()] == ["old", "new", "new", "new"] and not r.misses
 
 
+def test_a_read_only_an_earlier_tick_still_at_work_answers_is_borrowed(tmp_path):
+    """In the house tick 2 began while tick 1 was at work, and did not ask for x. Replayed after the whole of tick 1 the
+    engine may ask: it gets what tick 1 read after tick 2 began, counted as borrowed and not as a miss."""
+    rec = recording(tmp_path)
+    x, y = ("sensor.x",), ("sensor.y",)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.tick(2, "radar", _START + 1, 1.0)
+    rec.read(1, "state", x, "on")
+    rec.read(None, "state", y, "outside every tick")
+    rec.tick(3, "radar", _START + 2, 2.0)
+    rec.read(3, "state", y, "from a tick that began later")
+    rec.close()
+    rec.flush()
+    r = reader(tmp_path)
+    assert [(r.answer(line["i"], "state", x, None), r.answer(line["i"], "state", y, None)) for line in r.ticks()] == [
+        ("on", None), ("on", None), ("on", "from a tick that began later")]
+    assert dict(r.borrowed) == {("state", x): 1}   # tick 2's; tick 1 has its own, and tick 3 the one before it
+    assert dict(r.misses) == {("state", y): 2}
+
+
 def test_a_late_line_in_a_later_file_counts_the_miss(tmp_path):
     rec = recording(tmp_path)
     x = ("x",)
@@ -702,8 +722,13 @@ def test_the_streaming_reader_answers_like_the_old_one(tmp_path, monkeypatch, fa
         seen = []
         for r in (ReaderBefore(tmp_path / str(seed) / "rec"), reader(tmp_path / str(seed))):
             answers = [(line, [r.answer(line["i"], name, args, "default") for name, args in asked]) for line in r.ticks()]
-            seen.append((answers, dict(r.misses), [r.layout_at(i) for i in range(last + 2)], list(r.published())))
-        assert seen[0] == seen[1] and len(seen[0][0]) == last and len(seen[0][1]) > 2
+            seen.append((answers, r.misses, [r.layout_at(i) for i in range(last + 2)], list(r.published())))
+        (old, old_misses, *old_rest), (new, new_misses, *new_rest) = seen
+        # They differ only where the new one borrows the answer of a tick still at work, which the old one counted as a miss.
+        differ = [was for (_line, a), (_line, b) in zip(old, new, strict=True) for was, now in zip(a, b) if was != now]
+        assert differ == ["default"] * sum(r.borrowed.values()) and old_misses == new_misses + r.borrowed
+        assert [line for line, _a in old] == [line for line, _a in new] and old_rest == new_rest
+        assert len(old) == last and len(old_misses) > 2
     assert late > 20   # lines of ticks that read on after the recorder had forgotten them
 
 

@@ -70,7 +70,10 @@ def _plain(st) -> dict:
 
 
 class Source:
-    """The recording as world.py asks it, but for two things.
+    """The recording as world.py asks it, but for three things.
+
+    The state of what is no entity id (None, where a thing has no such entity) is the error Home Assistant answers
+    that with, which the engine catches: a recording holds no line of it, and it is not a miss.
 
     What this run has itself written to the state machine is the run's own, not the outside world's. A read of such
     an entity is answered as Home Assistant would answer it: with the state the engine last wrote, in the very tick
@@ -103,6 +106,10 @@ class Source:
         return self._log.decode(json.loads(json.dumps(self._log._encode_answer(name, plain))))
 
     def answer(self, i, name, args, default):
+        if name == "state" and not isinstance(args[0], str):
+            # Home Assistant's states.get fails on what is no entity id (it has no lower()), and the engine catches
+            # that. So the house had no answer to record, and this is no miss.
+            raise AttributeError(f"'{type(args[0]).__name__}' object has no attribute 'lower'")
         if name == "state" and args[0] in self._own:
             own = self._own[args[0]]
             return own and self._as_read(name, _plain(own))
@@ -184,15 +191,16 @@ async def _play(reader, source, hass, lines, step, limit) -> dict:
         else:
             # shortcut: a push's keyword arguments would come as one last tuple of pairs; no push has any today.
             await step(hass, line["n"], function, hass, *line.get("a", ()))
-        for key, count in reader.misses.items():
-            if missed.get(key) != count:
-                missed[key] = count
-                lines({"k": "miss", "n": key[0], "a": key[1]})
+        for kind, counted in (("miss", reader.misses), ("borrowed", reader.borrowed)):
+            for key, count in counted.items():
+                if missed.get((kind, key)) != count:
+                    missed[kind, key] = count
+                    lines({"k": kind, "n": key[0], "a": key[1]})
         count, seconds = took.get(line["n"], (0, 0.0))
         took[line["n"]] = count + 1, seconds + time.perf_counter() - began
         done += 1
         if done % 500 == 0:
-            print(f"{done} ticks, {time.monotonic() - started:.0f} s, {sum(missed.values())} misses", file=sys.stderr, flush=True)
+            print(f"{done} ticks, {time.monotonic() - started:.0f} s, {sum(reader.misses.values())} misses", file=sys.stderr, flush=True)
     lines.i = None
     for what, count in sorted(hass.untapped.items()):
         lines({"k": "untapped", "what": what, "n": count})
@@ -200,7 +208,7 @@ async def _play(reader, source, hass, lines, step, limit) -> dict:
 
 
 def _run(args) -> tuple:
-    """The whole run: (seconds by tick name, misses, lines by kind). One that is refused leaves no output."""
+    """The whole run: (seconds by tick name, (misses, borrowed answers), lines by kind). One that is refused leaves no output."""
     if not os.path.isfile(os.path.join(args.recording, "header.json")):
         raise Refused(f"{args.recording} is not a recording: it has no header.json")
     log = _own_cycle_log()
@@ -228,7 +236,7 @@ def _run(args) -> tuple:
             print(f"The engine's own files are in {config}", file=sys.stderr)
         else:
             shutil.rmtree(config, ignore_errors=True)
-    return took, sum(reader.misses.values()), lines.kinds
+    return took, (sum(reader.misses.values()), sum(reader.borrowed.values())), lines.kinds
 
 
 def main() -> int:
@@ -245,7 +253,7 @@ def main() -> int:
 
     started = time.monotonic()
     try:
-        took, misses, kinds = _run(args)
+        took, (misses, borrowed), kinds = _run(args)
     except Refused as refused:
         print(f"cycle_run: {refused}", file=sys.stderr)
         return 2
@@ -254,7 +262,7 @@ def main() -> int:
         print(f"cycle_run failed: {type(err).__name__} at {Path(at.filename).name}:{at.lineno}", file=sys.stderr)
         return 1
     # Counts and the names of ticks, nothing of the house.
-    print(f"{sum(count for count, _s in took.values())} ticks, {time.monotonic() - started:.0f} s, {misses} misses. Lines: "
+    print(f"{sum(count for count, _s in took.values())} ticks, {time.monotonic() - started:.0f} s, {misses} misses, {borrowed} borrowed. Lines: "
           + (", ".join(f"{count} {kind}" for kind, count in sorted(kinds.items())) or "none"), file=sys.stderr)
     print("Seconds: " + ", ".join(f"{name} {count} in {seconds:.1f}" for name, (count, seconds) in sorted(took.items()))
           + f". Most memory: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024} MB", file=sys.stderr)

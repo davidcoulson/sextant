@@ -127,6 +127,18 @@ def test_a_read_the_recording_cannot_answer_is_named(recorded, tmp_path):
     assert all(isinstance(line["i"], int) for line in misses)
 
 
+def test_a_read_answered_by_a_tick_still_at_work_is_named_as_borrowed(recorded, tmp_path):
+    def all_by_the_first_tick(line):   # as if the first tick had gone on to the end, and nobody else had asked
+        return {**line, "i": 1} if line["k"] == "read" and line["n"] == "state" and DOOR in json.dumps(line["a"]) else line
+
+    done, out = run_recording(_rewritten(recorded[0], tmp_path / "rec", all_by_the_first_tick), tmp_path / "out.jsonl")
+    assert done.returncode == 0, done.stderr
+    borrowed = [line for line in out if line["k"] == "borrowed"]
+    assert borrowed and all(line["n"] == "state" and DOOR in json.dumps(line["a"]) for line in borrowed), borrowed
+    assert not [line for line in out if line["k"] == "miss"]
+    assert re.search(r" 0 misses, [1-9]\d* borrowed\. ", done.stderr), done.stderr
+
+
 @pytest.mark.parametrize("constant, where", [
     ("sextant.RECEIVER_DUMP_INTERVAL", "cycle"),   # raised out of the tick
     ("sextant.STALE_POSITION_SECS", "cycle"),      # caught by the engine, and logged as an error
@@ -194,7 +206,7 @@ def test_the_output_is_private_and_the_screen_gets_numbers_only(recorded, played
     # Every name of the house is in the output, and none is on the screen.
     assert "Kitchen" in path.read_text() and "robin" in path.read_text()
     kinds = ", ".join(f"{count} {kind}" for kind, count in sorted(Counter(line["k"] for line in out).items()))
-    assert re.fullmatch(rf"{_ticks(recorded[0])} ticks, \d+ s, 0 misses\. Lines: {kinds}\n"
+    assert re.fullmatch(rf"{_ticks(recorded[0])} ticks, \d+ s, 0 misses, 0 borrowed\. Lines: {kinds}\n"
                         r"Seconds: ([a-z_.]+ \d+ in [\d.]+(, |\. ))+Most memory: \d+ MB\n", done.stderr), done.stderr
 
 
@@ -291,6 +303,13 @@ def test_the_engine_reads_back_what_this_run_wrote_as_home_assistant_would_show_
 
     hass.states.async_remove(LOCATION)   # and what the run removed is gone, whatever the house still had
     assert world.state(hass, LOCATION) is None and len(hass.recorded.asked) == 1
+
+
+def test_the_state_of_no_entity_fails_as_it_does_in_the_house(replaying):
+    hass = replaying({})
+    with pytest.raises(AttributeError):   # Home Assistant's states.get(None): the engine catches it, a recording holds nothing of it
+        world.state(hass, None)
+    assert hass.recorded.asked == [], "the recording is not asked, so it counts no miss"
 
 
 def test_an_entity_this_run_has_not_written_is_answered_from_the_recording(replaying):
