@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 import sextant
+from homeassistant.core import CoreState
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange, ConfigEntryState
 from sextant.const import ADDON_CALIBRATION, ADDON_NAMES, ADDON_TOYBOX, FAMILY
 
@@ -98,7 +99,7 @@ def test_one_that_waited_for_the_core_gets_its_next_try(toybox):
 def test_one_not_loaded_once_home_assistant_has_started(toybox, components, raised):
     toybox.addons[0].state = ConfigEntryState.NOT_LOADED
     toybox.hass.config.components = components
-    toybox.hass.is_running = False
+    toybox.hass.state = CoreState.starting   # is_running is true already
     assert _start(toybox) is None, "not during the start"
     assert _to(toybox, "NOT_LOADED") is None, "nor while it is being added"
     if started := toybox.listeners.get("homeassistant_started"):
@@ -111,14 +112,14 @@ def test_a_core_set_up_after_home_assistant_started_says_at_once_that_the_code_d
     """A reload of Sextant: no start is coming to say it, and the add-on's entry changes no state."""
     toybox.addons[0].state = ConfigEntryState.NOT_LOADED
     toybox.hass.config.components = set()
-    assert toybox.hass.is_running
+    assert toybox.hass.state is CoreState.running
     assert _start(toybox)["translation_key"] == "addon_not_running"
 
 
 def test_one_waiting_to_retry_is_still_left_to_its_next_try_after_the_start(toybox):
     toybox.addons[0].state = ConfigEntryState.SETUP_RETRY
     toybox.hass.config.components = set()
-    assert toybox.hass.is_running and _start(toybox) is None
+    assert toybox.hass.state is CoreState.running and _start(toybox) is None
 
 
 def test_one_that_waits_during_the_start_gets_its_next_try(toybox):

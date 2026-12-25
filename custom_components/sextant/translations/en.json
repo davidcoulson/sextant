@@ -49,7 +49,7 @@
     },
     "moved_pets_toybox": {
       "title": "The cat board and the holiday pictures moved to Sextant Pets Toybox",
-      "description": "Sextant itself no longer has the cat board (its card and sensor.sextant_cat_activity), the holiday sensor (sensor.sextant_holiday), or the Christmas, New Year and away pictures on the where card. They are in the add-on Sextant Pets Toybox now, and your dashboards use at least one of them.\n\nInstall [Sextant Pets Toybox]({url}), restart Home Assistant, then add it under Settings > Devices & services. The cards and the two sensors then work as before, the sensors keep their history, and nothing in your dashboards needs changing.\n\nThis repair clears itself when Sextant Pets Toybox is added. If you no longer want these features, ignore it."
+      "description": "Sextant itself no longer has the cat board (its card, sensor.sextant_cat_activity and each cat's place on it in the Sextant panel), the holiday sensor (sensor.sextant_holiday), or the Christmas, New Year and away pictures on the where card. They are in the add-on Sextant Pets Toybox now, and this house used at least one of them.\n\nInstall [Sextant Pets Toybox]({url}), restart Home Assistant, then add it under Settings > Devices & services and refresh the browser. The cards and the two sensors then work as before, and the sensors keep their history. Your dashboards need no change, with one exception: if you added the resource for sextant-cat-board.js in YAML yourself, remove it, since the add-on loads the card itself.\n\nThis repair clears itself when Sextant Pets Toybox is added. If you no longer want these features, ignore it."
     },
     "dead_receiver": {
       "title": "Proxy {name} is offline",

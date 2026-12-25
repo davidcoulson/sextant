@@ -8,12 +8,14 @@ import sextant
 class _Resources:
     def __init__(self, items):
         self.items = {i["id"]: dict(i) for i in items}
+        self.loaded = False   # as Home Assistant's: nothing to list before the first async_get_info
 
     async def async_get_info(self):
+        self.loaded = True
         return {"resources": len(self.items)}
 
     def async_items(self):
-        return list(self.items.values())
+        return list(self.items.values()) if self.loaded else []
 
     async def async_update_item(self, item_id, updates):
         self.items[item_id].update(updates)

@@ -662,7 +662,9 @@ def cleanup_legacy_sextant_entities(hass):
     stale_entities = [
         entry.entity_id
         for entry in entity_registry.entities.values()
-        if is_legacy_sextant_entity_id(entry.entity_id)
+        # By its id alone it also took another integration's entity, and a kept sensor the user had renamed so.
+        if is_legacy_sextant_entity_id(entry.entity_id) and entry.platform == "sextant"
+        and f"sensor.{entry.unique_id}" not in _KEPT_ENTITY_IDS
     ]
 
     for entity_id in stale_entities:
@@ -700,6 +702,21 @@ def _rename_registry_entities(hass, expected_by_uid, what):
             except ValueError:
                 _LOGGER.info("Removing conflicting Sextant registry entity: %s", entry.entity_id)
                 entity_registry.async_remove(entry.entity_id)
+
+
+def restore_toybox_entity_ids(hass):
+    """Give a renamed registry entry the core once made for one of Pets Toybox's sensors its fixed id back, as every
+    setup did while the core made them: the add-on takes the entry over as it is, and its cards read the fixed ids.
+    Never at another entry's cost: with the fixed id taken it stays renamed."""
+    entity_registry = er.async_get(hass)
+    for fixed in TOYBOX_ENTITY_IDS:
+        entity_id = entity_registry.async_get_entity_id("sensor", "sextant", fixed.removeprefix("sensor."))
+        if entity_id and entity_id != fixed and entity_registry.async_get(fixed) is None:
+            try:
+                entity_registry.async_update_entity(entity_id, new_entity_id=fixed)
+                _LOGGER.info("Sextant entity_id %s is %s again, for Sextant Pets Toybox", entity_id, fixed)
+            except ValueError as err:   # a state of that id without a registry entry
+                _LOGGER.info("%s keeps its id, %s is not free: %s", entity_id, fixed, err)
 
 
 def normalize_sextant_registry_entity_ids(hass, entities):
@@ -752,6 +769,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         hass.data["sextant_sensors"] = {}
 
     cleanup_legacy_sextant_entities(hass)
+    restore_toybox_entity_ids(hass)
     migrate_renamed_sensor_kinds(hass)
 
     from . import robot_vacuums  # noqa: PLC0415 - sensor.py imports this package

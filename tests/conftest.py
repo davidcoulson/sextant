@@ -331,6 +331,7 @@ def _install_homeassistant_stubs():
     _module("homeassistant.helpers.service", async_register_admin_service=_register_admin_service)
     _module(
         "homeassistant.core", HomeAssistant=object, ServiceCall=object, callback=lambda f: f,
+        CoreState=types.SimpleNamespace(starting="STARTING", running="RUNNING"),
         ServiceResponse=dict, SupportsResponse=types.SimpleNamespace(NONE="none", ONLY="only", OPTIONAL="optional"),
     )
     error = _translated_error()

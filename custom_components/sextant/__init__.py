@@ -19,7 +19,7 @@ from homeassistant.components import persistent_notification
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.components import websocket_api
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
@@ -11929,8 +11929,6 @@ async def async_setup(hass, config):
                 _LOGGER.error(f"Failed to register panel: {e}")
         else:
             _LOGGER.info("Sextant sidebar panel is disabled by integration options.")
-        await _check_moved_toybox(hass)
-        await _bump_card_resources(hass)
 
         # Move any legacy www/sextant_maps flat files into the Store (once), then
         # load the layout into the in-memory cache. Store writes are atomic, so
@@ -11938,6 +11936,9 @@ async def async_setup(hass, config):
         await migrate_from_bps(hass)
         await migrate_legacy(hass)
         await _start_layout(hass)
+        # After the layout, which says which things are cats; before the resources, which lose one of the signs.
+        await _check_moved_toybox(hass)
+        await _bump_card_resources(hass)
 
         old_task = hass.data.get("sextant_update_task")
         if old_task:
@@ -12244,7 +12245,8 @@ async def async_setup_entry(hass, entry):
             waited.update(retrying)
         else:
             # Set up after Home Assistant has started (a reload): no start is coming to find code that did not load.
-            _check_addon_soon(addon, started=hass.is_running)
+            # Not is_running, which is true during the start too.
+            _check_addon_soon(addon, started=hass.state is CoreState.running)
 
     @callback
     def _on_started(event) -> None:
@@ -12359,31 +12361,43 @@ async def _bump_card_resources(hass) -> None:
 _CAT_BOARD_FILE = "sextant-cat-board.js"
 _MOVED_TOYBOX = "moved_pets_toybox"
 TOYBOX_URL = "https://github.com/davidcoulson/sextant-pets-toybox"
-# What a dashboard that used one of Pets Toybox's features names: its card, its pictures' keys on the where card, its sensors.
-_TOYBOX_SIGNS = ("sextant-cat-board", "christmas_picture", "new_year_picture", "away_picture", CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID)
+# What a dashboard that used one of Pets Toybox's features names: a picture key of the where card or the cat board,
+# the card, one of the two sensors (and not one whose id only starts the same).
+_TOYBOX_SIGNS = re.compile(r'"(?:christmas|new_year|away)_pictures?": |sextant-cat-board|sensor\.sextant_(?:cat_activity|holiday)(?![a-z0-9_])')
+
+
+def _names_toybox(config) -> bool:
+    return _TOYBOX_SIGNS.search(json.dumps(config)) is not None
 
 
 async def _used_toybox(hass) -> bool:
-    """Whether a dashboard resource names the core's old cat board file, or a storage-mode dashboard one of _TOYBOX_SIGNS.
+    """Whether this house used what moved: a cat has activity points (the panel showed its place on the board), a
+    dashboard resource names the core's old cat board file, or a storage-mode dashboard one of _TOYBOX_SIGNS.
 
-    Not the two sensors' registry entries: every house had those, used or not."""
+    Not the two sensors' registry entries: every house had those, used or not. Not seen: a YAML-mode dashboard, and
+    an automation, script or template that reads one of the two sensors."""
+    layout = get_layout(hass)
+    classes = (layout.get("thing_classes") or {}) if isinstance(layout, dict) else {}
+    if any(cls == "cat" and _cat_activity.get(slug) for slug, cls in classes.items()):
+        return True
     lovelace = hass.data.get("lovelace")
-    res = getattr(lovelace, "resources", None)
-    if res is not None:
-        if hasattr(res, "async_get_info"):
-            await res.async_get_info()   # loads the storage collection
-        if any((m := _CARD_RESOURCE.match(item.get("url") or "")) and m[1] == _CAT_BOARD_FILE for item in res.async_items()):
-            return True
+    try:
+        res = getattr(lovelace, "resources", None)
+        if res is not None:
+            if hasattr(res, "async_get_info"):
+                await res.async_get_info()   # loads the storage collection
+            if any((m := _CARD_RESOURCE.match(item.get("url") or "")) and m[1] == _CAT_BOARD_FILE for item in res.async_items()):
+                return True
+    except Exception:  # noqa: BLE001 - the dashboards may still say
+        _LOGGER.debug("The dashboard resources were not searched for what moved to Sextant Pets Toybox", exc_info=True)
     for dashboard in list((getattr(lovelace, "dashboards", None) or {}).values()):
         if getattr(dashboard, "mode", None) != "storage":   # a YAML one is the user's files, which may be many: not parsed for this
             continue
         try:
-            text = await hass.async_add_executor_job(json.dumps, await dashboard.async_load(False))
+            if await hass.async_add_executor_job(_names_toybox, await dashboard.async_load(False)):
+                return True
         except Exception:  # noqa: BLE001 - one nobody has edited has no config; one that cannot be read says nothing
             _LOGGER.debug("A dashboard was not searched for what moved to Sextant Pets Toybox", exc_info=True)
-            continue
-        if any(sign in text for sign in _TOYBOX_SIGNS):
-            return True
     return False
 
 
@@ -12395,8 +12409,10 @@ async def _check_moved_toybox(hass) -> None:
     try:
         if hass.config_entries.async_entries(ADDON_TOYBOX):
             ir.async_delete_issue(hass, DOMAIN, _MOVED_TOYBOX)
-        # Said already: the dashboards are not all loaded again at every setup.
-        elif (DOMAIN, _MOVED_TOYBOX) not in ir.async_get(hass).issues and await _used_toybox(hass):
+        # Said already: the dashboards are not all loaded again at every setup. And asked again after the search,
+        # which waits: the add-on may have been added meanwhile, and its ADDED found no notice to clear.
+        elif ((DOMAIN, _MOVED_TOYBOX) not in ir.async_get(hass).issues and await _used_toybox(hass)
+              and not hass.config_entries.async_entries(ADDON_TOYBOX)):
             ir.async_create_issue(hass, DOMAIN, _MOVED_TOYBOX, is_fixable=False, is_persistent=True, severity=ir.IssueSeverity.WARNING,
                                   learn_more_url=TOYBOX_URL, translation_key=_MOVED_TOYBOX, translation_placeholders={"url": TOYBOX_URL})
     except Exception:  # only a notice: never fail setup over it

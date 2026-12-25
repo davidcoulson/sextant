@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 import sextant
+from sextant import storage as st
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange, ConfigEntryState
 from sextant.const import ADDON_TOYBOX
 
@@ -80,6 +81,54 @@ def test_a_dashboard_that_uses_one_of_them_is_a_sign(home, config):
     assert _start(home) is not None
 
 
+@pytest.mark.parametrize("config", [
+    {"views": [{"cards": [{"type": "entity", "entity": "sensor.sextant_holiday_countdown"}]}]},     # another sensor
+    {"views": [{"cards": [{"type": "markdown", "content": "set away_picture: /x.jpg on an entry"}]}]},   # talk, not a key
+    {"views": [{"cards": [{"type": "custom:other", "far_away_picture": "/x.jpg"}]}]},
+])
+def test_a_dashboard_that_only_looks_like_it_is_no_sign(home, config):
+    home.dashboards["pets"] = _Dashboard(config)
+    assert _start(home) is None
+
+
+def test_the_cat_board_s_own_picture_keys_are_a_sign(home):
+    home.dashboards["pets"] = _Dashboard({"views": [{"cards": [{"type": "custom:renamed", "away_pictures": {"p": "/a.jpg"}}]}]})
+    assert _start(home) is not None
+
+
+def test_toybox_added_while_the_dashboards_are_read_leaves_no_notice(home):
+    """Its ADDED comes before the search ends, and finds no notice to clear."""
+    class Slow(_Dashboard):
+        async def async_load(self, force):
+            added = types.SimpleNamespace(entry_id="toy", domain=ADDON_TOYBOX, state=ConfigEntryState.NOT_LOADED, disabled_by=None)
+            home.addons.append(added)
+            sextant.async_dispatcher_send(home.hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange.ADDED, added)
+            return await super().async_load(force)
+
+    home.dashboards["pets"] = Slow(_card(away_picture="/a.jpg"))
+    assert _start(home) is None
+
+
+def test_resources_that_cannot_be_listed_do_not_hide_a_dashboard_s_sign(home):
+    async def broken():
+        raise OSError("storage")
+
+    home.resources.async_get_info = broken
+    home.dashboards["pets"] = _Dashboard(_card(away_picture="/a.jpg"))
+    assert _start(home) is not None
+
+
+@pytest.mark.parametrize("classes, points, told", [
+    ({"leela_tag": "cat"}, {"leela_tag": {"3600": 2.5}}, True),    # the panel's history showed her place on the board
+    ({"leela_tag": "cat"}, {"leela_tag": {}}, False),              # a collar that sends no motion: nothing was shown
+    ({"rex_tag": "dog"}, {"rex_tag": {"3600": 2.5}}, False),       # the board was the cats'
+])
+def test_a_cat_with_activity_points_is_a_sign_without_any_dashboard(home, monkeypatch, classes, points, told):
+    run(st.save_layout(home.hass, {"thing_classes": classes}))
+    monkeypatch.setattr(sextant, "_cat_activity", points)
+    assert (_start(home) is not None) is told
+
+
 def test_a_yaml_dashboard_is_not_read_and_a_yaml_resource_is_a_sign(home):
     home.dashboards["pets"] = yaml = _Dashboard(_card(christmas_picture="/x.jpg"), mode="yaml")
     assert _start(home) is None and yaml.loads == 0
@@ -120,5 +169,6 @@ def test_the_text():
     text = json.loads((Path(sextant.__file__).parent / "translations/en.json").read_text(encoding="utf-8"))["issues"]["moved_pets_toybox"]
     assert "Sextant Pets Toybox" in text["title"].format() and "]({url})" in text["description"]
     assert URL in text["description"].format(url=URL)
+    assert "YAML" in text["description"] and "sextant-cat-board.js" in text["description"] and "refresh" in text["description"].lower()
     assert "restart Home Assistant" in text["description"] and "receiver" not in text["description"].lower()
     assert all(entity_id in text["description"] for entity_id in ("sensor.sextant_cat_activity", "sensor.sextant_holiday"))

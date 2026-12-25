@@ -336,17 +336,39 @@ def test_the_core_no_longer_creates_either_toybox_sensor_and_never_deletes_its_r
     hass.config_entries = types.SimpleNamespace(async_entries=lambda domain: list(entries) if domain == ADDON_TOYBOX else [])
     _patch_bermuda(monkeypatch, hass)
     reg = er.async_get(hass)
-    kept = [reg.add("sensor.sextant_cat_activity", unique_id="sextant_cat_activity"),
-            reg.add("sensor.my_holiday", unique_id="sextant_holiday")]                    # one the user renamed
-    theirs = reg.add("sensor.sextant_holiday", platform=ADDON_TOYBOX, unique_id="sextant_holiday")   # taken over already
+    # Renamed since the old core last set up, which gave a renamed one its fixed id back each time: so does this one,
+    # or the add-on would take it over under a name its cards do not read.
+    renamed = reg.add("sensor.my_cats", unique_id="sextant_cat_activity")
+    renamed.name, renamed.area_id = "Mine", "den"
+    blocked = reg.add("sensor.my_holiday", unique_id="sextant_holiday")
+    theirs = reg.add("sensor.sextant_holiday", platform=ADDON_TOYBOX, unique_id="sextant_holiday")   # the fixed id is taken
     added, add = _added()
     run(sn.async_setup_entry(hass, None, add))
     made = {e.entity_id for e in added}
     assert not TOYBOX_ENTITY_IDS & made and GLOBAL_ENTITY_IDS <= made
-    assert all(reg.entities.get(e.entity_id) is e for e in (*kept, theirs)) and kept[1].entity_id == "sensor.my_holiday"
+    assert reg.async_get("sensor.sextant_cat_activity") is renamed and (renamed.name, renamed.area_id) == ("Mine", "den")
+    assert reg.async_get("sensor.my_cats") is None
+    assert reg.async_get("sensor.my_holiday") is blocked and reg.async_get("sensor.sextant_holiday") is theirs, "never deleted to make room"
     # Nor are they a thing's sensors, for the prune of things no longer tracked (asked twice: it waits for a second look).
     assert [sn.prune_sensors_for_untracked(hass, {"cat"}) for _ in range(2)] == [0, 0]
-    assert all(reg.entities.get(e.entity_id) is e for e in (*kept, theirs))
+    assert all(reg.entities.get(e.entity_id) is e for e in (renamed, blocked, theirs))
+
+
+def test_the_legacy_clean_up_takes_only_the_core_s_own_old_entries(tmp_path, monkeypatch):
+    """It goes by the entity id alone (sensor.<name>_<name>_sextant_room): one of the two sensors renamed to such an
+    id, or another integration's entity, was deleted with them."""
+    hass = _hass(tmp_path, tracked={"cat"})
+    _patch_bermuda(monkeypatch, hass)
+    reg = er.async_get(hass)
+    legacy = reg.add("sensor.cat_cat_sextant_room", unique_id="cat_cat_sextant_room")
+    ours = reg.add("sensor.den_den_sextant_room", unique_id="sextant_holiday")
+    theirs = reg.add("sensor.cats_cats_sextant_floor", platform=ADDON_TOYBOX, unique_id="sextant_cat_activity")
+    other = reg.add("sensor.a_a_sextant_zone", platform="template", unique_id="x")
+    added, add = _added()
+    run(sn.async_setup_entry(hass, None, add))
+    assert legacy not in reg.entities.values()
+    assert reg.async_get("sensor.sextant_holiday") is ours, "kept, and given its fixed id back"
+    assert reg.async_get("sensor.cats_cats_sextant_floor") is theirs and reg.async_get("sensor.a_a_sextant_zone") is other
 
 
 @pytest.mark.parametrize("tracked", [set(), {"cat"}])

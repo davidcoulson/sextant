@@ -11,6 +11,7 @@ import types
 from pathlib import Path
 
 import sextant
+from homeassistant.core import CoreState
 from sextant import ws
 from sextant import storage as st
 
@@ -55,6 +56,7 @@ class _Entry:
 def _full_hass(tmp_path, entry):
     hass = make_hass(tmp_path)
     hass.is_running = True
+    hass.state = CoreState.running
     hass.states = types.SimpleNamespace(async_all=lambda domain=None: [], async_remove=lambda eid: None, get=lambda eid: None)
     hass.http = types.SimpleNamespace(views=[], register_view=lambda v: hass.http.views.append(v))
     hass.services = types.SimpleNamespace(registered=[], async_register=lambda domain, name, *a, **k: hass.services.registered.append((domain, name)))
