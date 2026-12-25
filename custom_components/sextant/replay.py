@@ -176,7 +176,13 @@ def compare(core, layout, rows, tuning, habits=None) -> dict:
         b, t = _stats({e: base[e]}), _stats({e: trial.get(e, [])})
         if b != t:
             per[e] = {"base": b, "trial": t}
+    # The cross-over elector is gone: a log made with it on (zone_cross_secs above 0) is replayed without it.
+    crossed = (layout.get("tuning") or {}).get("zone_cross_secs")
+    note = ({"note": "This log was made with the cross-over on (zone_cross_secs), which no longer exists: it is replayed without it, "
+                     "so neither line is what was published."}
+            if isinstance(crossed, (int, float)) and not isinstance(crossed, bool) and crossed > 0 else {})
     return {
+        **note,
         "rows": len(rows), "things": len(base), "hours": round((rows[-1]["t"] - rows[0]["t"]) / 3600.0, 1),
         "logged": _stats(pub), "base": {**_stats(base), "agree": _same(base, pub)},
         "trial": {**_stats(trial), "same_as_base": _same(trial, base)},
@@ -245,7 +251,8 @@ def resolve(core, layout, row, tuning=None, refs=None):
     once corrections or the fingerprint settings change, and then up to
     SETTINGS_FP_SECS stale. Returns None for a row without replay inputs, else
     {"floors": {floor: {fix, conf, rms_m, prox, score}}, "probs", "pick" (the
-    floor election's), "floor" (the same: a cross-over floor in an older log's ``xo`` is not read)}.
+    floor election's), "floor" (the same), "xo" (the floor the cross-over elector pulled it to, in a log
+    made while it existed, else None: that pull is not replayed, so such a row's logged floor is not "floor")}.
     """
     rp = row.get("rp")
     if not rp:
@@ -315,7 +322,7 @@ def resolve(core, layout, row, tuning=None, refs=None):
               * (logged_cands.get(f) or {}).get("habit", 1.0) for f, s in prox.items()}
     out = {"floors": {f: {"fix": [float(s["fix"][0]), float(s["fix"][1])], "conf": s["conf"], "rms_m": s["rms_m"],
                           "prox": prox[f], "score": scores[f]} for f, s in solved.items()},
-           "probs": {}, "pick": None, "floor": None}
+           "probs": {}, "pick": None, "floor": None, "xo": (rp.get("el") or {}).get("xo")}
     if not el or not scores:
         return out
     now = el["now"]

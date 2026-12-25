@@ -3368,8 +3368,7 @@ def _phone_shut_in_watch_out(monkeypatch, worn=True, read_age=0.0, phone_x=200.0
                              tuning=None, cycles=25, step=10.0, phone_first=False):
     """David's phone shut in the Office (from the second cycle), its dot at ``phone_x``, his watch's at
     ``watch_x``, scale 100 px/m; the phone's filter says ``speed`` px/s. The person stage read the watch
-    ``worn`` ``read_age`` s before each cycle. The door's shutting is unseen, so the walk-out rule never
-    acts. Returns the phone's rooms [(t, room)]."""
+    ``worn`` ``read_age`` s before each cycle. The door's shutting is unseen. Returns the phone's rooms [(t, room)]."""
     import numpy as np
     sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._away_since.clear(), sextant._let_out.clear()
     worn_read = {}
@@ -3400,7 +3399,7 @@ def _phone_shut_in_watch_out(monkeypatch, worn=True, read_age=0.0, phone_x=200.0
 
 def test_a_phone_shut_in_a_room_its_worn_watch_walked_out_of_beside_it_is_let_out(monkeypatch):
     """David, 2026-12-19 23:42: he took his phone and watch out of the Office and shut its door
-    behind him. The watch was let out as it walked (the walk-out rule); the phone, read by Office
+    behind him. The watch was let out as it walked; the phone, read by Office
     proxies a few times, was not, and with its fix wandering over the Foyer, Butler Pantry, Dining
     Room and Kitchen no one room led for door_leave_secs. It was held in the Office for 12 minutes,
     and speaking for the worn watch beside it, showed David there (Shut in) from the Butler Pantry.
@@ -4251,6 +4250,9 @@ def test_a_dot_well_out_of_its_room_for_long_enough_takes_the_dots_room():
     assert run(0.0) == ("Den", "Den")                              # off
     assert run(45.0, closed={"Kitchen"}) == ("Den", "Den")         # not through a shut door
     assert run(45.0, still=True) == ("Den", "Den")                 # nor a thing its motion sensor holds still
+    sextant._shut_in.clear(), sextant._let_out.clear()
+    assert run(45.0, doors_shut={"Den": 1.0}) == ("Den", "Den")    # nor one shut in the Den: only the door rules let it out
+    assert sextant._shut_in.pop("e") == ("F", "Den", 1.0)
 
 
 def test_elect_zone_takes_no_claim():
@@ -4259,8 +4261,16 @@ def test_elect_zone_takes_no_claim():
     assert not {"claim", "proxied"} & set(inspect.signature(sextant._elect_zone).parameters)
     assert not [n for n in ("_cross_over", "_cross_still_hold", "_anchor_carry", "_cross_state", "_anchor_heard") if hasattr(sextant, n)]
     sextant._zone_state.clear()
-    rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False)]
-    sextant._elect_zone("e", "F", "Kitchen", Point(200.0, 200.0), None, rooms, 100.0, {"tuning": {"zone_cross_secs": 4}}, now=0.0)   # a stored old setting runs
+    # Shut in the Kitchen with its dot in the Den, under a stored old setting: the walk-out clock (unheard) used to run here.
+    rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False),
+             ("Den", Polygon([(400, 0), (800, 0), (800, 400), (400, 400)]), 5.0, False)]
+    lay = {"tuning": {"zone_cross_secs": 4, "zone_circle_exit_secs": 45.0}, "thing_classes": {"e": "phone"}}
+    sextant._shut_in.clear(), sextant._let_out.clear()
+    for t in range(0, 120, 5):
+        px = 200.0 if t < 20 else 650.0
+        assert sextant._elect_zone("e", "F", "Kitchen" if px < 400 else "Den", Point(px, 200.0), None, rooms, 100.0, lay, now=float(t),
+                                   doors_shut={"Kitchen": 1.0})[0] == "Kitchen"
+    assert sextant._shut_in.pop("e") == ("F", "Kitchen", 1.0)
     assert not {"stay_out", "stay_left", "unheard", "circle_left"} & set(sextant._zone_state.pop("e"))
 
 

@@ -201,3 +201,14 @@ def test_a_still_collar_holds_the_floor_like_a_shut_door_and_replays(tmp_path, m
     assert things[-1]["floor"] == "U"   # the walk upstairs is a lead over the margin: it still wins after the dwell
     for row, out in replay.resolve_rows(sextant, rows):
         assert out["floor"] == row["floor"]
+
+
+def test_a_cycle_logged_with_a_cross_over_floor_says_so(tmp_path, monkeypatch):
+    """A log made while the cross-over elector pulled floors: the pull is not replayed, and the row's own floor is handed back."""
+    _layout_, rows = _logged(tmp_path, monkeypatch)
+    for row in rows:
+        if row.get("ent"):
+            row["rp"]["el"]["xo"] = "U"
+    got = list(replay.resolve_rows(sextant, rows))
+    assert got and all(out["xo"] == "U" and out["floor"] == out["pick"] for _row, out in got)
+    assert all(out["xo"] is None for _row, out in replay.resolve_rows(sextant, _logged(tmp_path, monkeypatch)[1]))

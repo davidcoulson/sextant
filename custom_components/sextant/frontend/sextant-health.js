@@ -1067,6 +1067,7 @@ class SextantHealth extends LitElement {
         ${uiSelect({ label: "Window", value: this._replayHours, options: [1, 3, 6, 12, 24, 48].map((h) => ({ value: h, label: `${h} h` })), onChange: (v) => { this._replayHours = Number(v); }, style: "min-width: 110px" })}
         ${uiButton({ label: this._busy === "replay" ? "Replaying…" : "Replay", kind: "primary", disabled: !!this._busy, onClick: () => this._runReplay() })}
       </div>
+      ${r?.note ? html`<p class="small">${r.note}</p>` : nothing}
       ${r ? html`<div class="wrap"><table>
         <tr><th></th><th class="num">Room switches</th><th class="num">Bounces</th></tr>
         <tr><td>As it is now</td><td class="num">${r.base.switches}</td><td class="num">${r.base.bounces}</td></tr>

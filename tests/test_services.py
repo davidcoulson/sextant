@@ -259,3 +259,5 @@ def test_every_removed_setting_is_gone_from_the_spec_and_the_replay_keys():
     assert not sextant.REMOVED_TUNING & set(sextant.TUNING_SPEC) and not sextant.REMOVED_TUNING & set(replay.ROOM_KEYS)
     health = (Path(sextant.__file__).parent / "frontend" / "sextant-health.js").read_text()
     assert not [k for k in sextant.REMOVED_TUNING if k in health]   # no label, group entry or replay key left on the Tuning page
+    docs = (Path(sextant.__file__).parents[2] / "docs" / "tuning.md").read_text()
+    assert "`zone_switch_secs`" in docs and not [k for k in sextant.REMOVED_TUNING if f"`{k}`" in docs]   # nor a row in the docs

@@ -119,7 +119,9 @@ def test_a_log_from_before_the_cross_over_went_still_replays():
            "thing_classes": {"cat": "phone"}}
     rows = [{**r, "cross": ["F", "B"], "floor_cands": {"F": {"heard": [["p1", 1.0]]}}} for r in _rows()]
     assert replay.run(sextant, lay, rows) == replay.run(sextant, {**lay, "tuning": LAYOUT["tuning"]}, _rows_heard())
-    assert replay.compare(sextant, lay, rows, {"zone_switch_secs": 120})["rows"] == 120
+    out = replay.compare(sextant, lay, rows, {"zone_switch_secs": 120})
+    assert out["rows"] == 120 and "cross-over" in out["note"]      # said once, in the result: this log is replayed without it
+    assert "note" not in replay.compare(sextant, LAYOUT, _rows(), {"zone_switch_secs": 120})
 
 
 def _rows_heard():
