@@ -156,8 +156,8 @@ def _store(hass) -> Store:
 
 
 def _admit(hass, cal: dict) -> None:
-    """Asked after a wait, in which the integration can have been unloaded."""
-    if hass.data.get(DOMAIN) is not cal:
+    """Asked after a wait, in which the integration can have been unloaded: a shutdown closes the state."""
+    if hass.data.get(DOMAIN) is not cal or cal.get("closed"):
         raise ValueError("Calibration changed hands while this waited. Nothing was done.")
 
 
@@ -639,6 +639,8 @@ async def auto_solve_and_apply(hass, cal: dict) -> None:
             await _auto_floor(hass, cal, floor)
         except ValueError as err:
             _LOGGER.warning("Auto-calibration could not apply for %s: %s", floor, err)
+            cal["auto_decisions"][floor] = {"action": "hold", "reason": str(err),
+                                            "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
 async def _auto_floor(hass, cal: dict, floor: str) -> None:
@@ -688,13 +690,11 @@ async def _auto_floor(hass, cal: dict, floor: str) -> None:
         action, reason = auto_decision(verdict, result)
         reason += _truth_note(verdict)
 
-    def decide(action, reason):
-        decisions[floor] = {"action": action, "reason": reason, "at": now_iso, **({"selftest": result.get("selftest")} if result.get("selftest") else {})}
-
-    decide(action, reason)   # before the write, which can be refused
     if action == "apply":
         if (await _write(hass, cal, floor, result, auto=True, if_version=proxies["version"]))["stale"]:
             action, reason = "hold", "the layout changed during the solve"
+    elif action == "revert" and not any(p["calibrate"] and p["correction"] is not None for p in stored.values()):
+        action, reason = "hold", "only proxies left out of calibration have corrections"   # the user's own
     elif action == "revert":
         removed = await _api(hass).revert_corrections(floor, reason=reason, selftest=result.get("selftest"),
                                                       if_version=proxies["version"])
@@ -704,7 +704,8 @@ async def _auto_floor(hass, cal: dict, floor: str) -> None:
             moved_on = _api(hass).proxies()["version"] != proxies["version"]
             action, reason = "hold", ("the layout changed during the solve" if moved_on
                                       else "the corrections in place are not automatic ones")
-    decide(action, reason)
+    # Only now, as the write can be refused, which is a ValueError.
+    decisions[floor] = {"action": action, "reason": reason, "at": now_iso, **({"selftest": result.get("selftest")} if result.get("selftest") else {})}
     if action == "apply":
         _LOGGER.info("Auto-calibration applied on %s: %s", floor, reason)
     elif action == "hold":   # a removal is in the core's log
@@ -858,14 +859,14 @@ def _run(hass, cal: dict, loop) -> None:
 
 
 async def _stop_task(cal: dict) -> None:
-    task = cal.get("task")
-    cal["task"] = None
-    if task and not task.done():
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
+    """End the run. None is left after it, also when another call started one while this waited."""
+    while task := cal["task"]:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait([task])   # it raises nothing of the run's
+        # It stays in the state until it has ended, so an overlapping call waits for it too.
+        if cal["task"] is task:
+            cal["task"] = None
 
 
 async def cancel(hass) -> None:
@@ -941,6 +942,7 @@ async def shutdown(hass) -> None:
     """Stop any running calibration task (integration unload/shutdown)."""
     cal = hass.data.get(DOMAIN)
     if cal:
+        cal["closed"] = True   # for good: a call still waiting must not start a run after this
         await _stop_task(cal)
         cal["state"] = "idle"
         cal["mode"] = "off"

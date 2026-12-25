@@ -265,6 +265,42 @@ def test_auto_goes_on_with_the_next_floor_after_a_refusal(tmp_path, monkeypatch,
     monkeypatch.setattr(api, "apply_corrections", refuses_f)
     run(calibration.auto_solve_and_apply(hass, cal))
     assert set(cal["applied"]) == {"G"} and "Auto-calibration could not apply for F: not this one" in caplog.text
+    assert (cal["auto_decisions"]["F"]["action"], cal["auto_decisions"]["F"]["reason"]) == ("hold", "not this one")
+    assert cal["auto_decisions"]["G"]["action"] == "apply"
+
+
+@pytest.mark.parametrize("refusal", ["not this one", "Sextant is not running. Try again in a moment."])
+def test_a_refused_revert_is_a_hold(tmp_path, monkeypatch, refusal):
+    hass, cal = sampled(tmp_path, monkeypatch)
+    _applied_by_auto(hass, cal, monkeypatch)
+    if refusal == "not this one":
+        async def refuses(floor, **kw):
+            raise ValueError(refusal)
+        monkeypatch.setattr(sextant.api.get(hass), "revert_corrections", refuses)
+    else:
+        verdict = calibration.judge
+
+        async def and_the_core_leaves(*args):
+            hass.data["sextant"].pop("api")
+            return await verdict(*args)
+        monkeypatch.setattr(calibration, "judge", and_the_core_leaves)
+    run(calibration.auto_solve_and_apply(hass, cal))
+    assert (cal["auto_decisions"]["F"]["action"], cal["auto_decisions"]["F"]["reason"]) == ("hold", refusal)
+    assert _corrections(hass)["r2"] < 0.9 and "F" in cal["applied"]
+
+
+def test_auto_leaves_the_corrections_of_proxies_out_of_calibration(tmp_path, monkeypatch):
+    hass, cal = sampled(tmp_path, monkeypatch)
+
+    def only_r4s(layout):
+        layout["floor"][0]["receivers"][4].update(correction=0.7, calibrate=False)
+        layout["floor"][0]["calibration"] = {"auto": True}
+    _change(hass, only_r4s)
+    _says(monkeypatch, {"none_m": 1.2, "current_m": 1.5, "new_m": 1.6, "solved": 5, "current_auto": True})
+    run(calibration.auto_solve_and_apply(hass, cal))
+    decision = cal["auto_decisions"]["F"]
+    assert (decision["action"], decision["reason"]) == ("hold", "only proxies left out of calibration have corrections")
+    assert _corrections(hass)["r4"] == 0.7 and _floor(hass)["calibration"] == {"auto": True}
 
 
 def test_auto_does_nothing_while_the_core_is_away_and_solves_after_a_failed_round(tmp_path, monkeypatch):
@@ -545,6 +581,64 @@ def test_auto_starts_a_run_keeps_the_window_and_stops_it(tmp_path, monkeypatch):
     assert names == ["sextant_calibration run"] * 2
     assert st.get_layout(hass)["auto_calibration"] is True   # a shutdown is not a change of the setting
     assert len(hass._store_backing["sextant_calibration_state"]["samples"]) == 20
+
+
+def _runs():
+    return [t for t in asyncio.all_tasks() if t.get_coro().__name__ in ("_auto_loop", "_sample_loop")]
+
+
+def test_overlapping_auto_ons_leave_one_run(tmp_path, monkeypatch):
+    hass, cal = sampled(tmp_path, monkeypatch)
+    _background(hass)
+
+    async def scenario():
+        await calibration.set_auto(hass, True)
+        await asyncio.sleep(0)
+        await asyncio.gather(*[calibration.set_auto(hass, True) for _ in range(3)])
+        assert _runs() == [cal["task"]] and cal["mode"] == "auto"
+        await calibration.cancel(hass)
+        assert _runs() == [] and cal["mode"] == "off"
+    run(scenario())
+
+
+@pytest.mark.parametrize("shutdown_first", [False, True])
+def test_a_shutdown_overlapping_an_auto_on_leaves_no_run(tmp_path, monkeypatch, shutdown_first):
+    hass, cal = sampled(tmp_path, monkeypatch)
+    _background(hass)
+
+    async def scenario():
+        await calibration.set_auto(hass, True)
+        await asyncio.sleep(0)
+        calls = [calibration.set_auto(hass, True), calibration.shutdown(hass)]
+        await asyncio.gather(*(reversed(calls) if shutdown_first else calls), return_exceptions=True)
+        assert _runs() == [] and (cal["state"], cal["mode"]) == ("idle", "off")
+        # One that comes only now, before the state is dropped, starts nothing either.
+        with pytest.raises(ValueError, match="Calibration changed hands"):
+            await calibration.set_auto(hass, True)
+        with pytest.raises(ValueError, match="Calibration changed hands"):
+            await calibration.start(hass, "F", 60)
+        assert _runs() == []
+    run(scenario())
+
+
+def test_a_shutdown_during_an_auto_on_s_save_leaves_no_run(tmp_path, monkeypatch):
+    hass, cal = sampled(tmp_path, monkeypatch)
+    _background(hass)
+
+    async def scenario():
+        written = asyncio.Event()
+
+        async def slow(enabled):
+            await written.wait()
+        monkeypatch.setattr(sextant.api.get(hass), "set_auto_flag", slow)
+        turning_on = asyncio.create_task(calibration.set_auto(hass, True))
+        await asyncio.sleep(0)
+        await calibration.shutdown(hass)
+        written.set()
+        with pytest.raises(ValueError, match="Calibration changed hands"):
+            await turning_on
+        assert _runs() == [] and cal["mode"] == "off"
+    run(scenario())
 
 
 def test_a_core_that_goes_away_leaves_the_old_run_going(tmp_path, monkeypatch):
