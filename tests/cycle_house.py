@@ -123,13 +123,44 @@ async def start(hass):
 # --- the same house on the runner's stand-in Home Assistant, for a process of its own --- #
 
 DOOR = "binary_sensor.dining_door"
+VACUUM = "vacuum.robo"
+GUEST, GUEST_WIFI, ACCESS_POINT = "person.sam", "device_tracker.sams_phone_wifi", "02:00:00:00:02:02"
+
+
+class _Registry:
+    """One of the stand-in's registries, with something in it: `found` holds the answers of its methods and its tables."""
+
+    def __init__(self, nothing, **found):
+        self._nothing = nothing
+        self.__dict__.update(found)
+
+    def __getattr__(self, name):
+        return getattr(self._nothing, name)
+
+
+def _device(device_id, **more):
+    return types.SimpleNamespace(**{"id": device_id, "name": None, "name_by_user": None, "area_id": None, "connections": (), **more})
+
+
+def _fill_registries(hass, monkeypatch):
+    """What the four readers of the registries look for, each found. Returns the devices, for the house to change."""
+    devices = {"d1": _device("d1"), "d2": _device("d2", name="Attic AP", connections={("mac", ACCESS_POINT)})}
+    entities = {"sensor.phone_area": types.SimpleNamespace(entity_id="sensor.phone_area", platform="bermuda", device_id="d1"),
+                VACUUM: types.SimpleNamespace(entity_id=VACUUM, platform="roborock", device_id=None)}
+    batteries = {("sensor", "sextant", f"sextant_battery_{TAG}"): f"sensor.{TAG}_sextant_battery"}
+    hass.data["_test_entity_registry"] = _Registry(
+        hass.data["_test_entity_registry"], async_get=entities.get, async_get_entity_id=lambda *asked: batteries.get(asked))
+    hass.data["_test_device_registry"] = _Registry(hass.data["_test_device_registry"], async_get=devices.get, devices=devices)
+    # Not in conftest, and without it no access point is looked up. This one's device is in no area.
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.area_registry", types.SimpleNamespace(async_get=lambda hass: None))
+    return devices
 
 
 async def house(config_dir, monkeypatch, write):
     """(hass, drive): the house on tools/cycle_standin.py with a recording open and the engine started, step by step in
     the order Home Assistant starts it. `write` gets each line it publishes, numbered as the tick that published it.
     `await drive(ticks)` walks the phone from the Kitchen into the Dining room, whose door then shuts, and on the way
-    the plan is saved from the panel: a cycle every five seconds of a clock that stands still inside each."""
+    the plan is saved from the panel, the phone's device is given a name, and an access point's another: a cycle every five seconds of a clock that stands still inside each."""
     import cycle_standin  # noqa: PLC0415 - tools/ is on the path of whoever calls this
     hass = cycle_standin.build(config_dir, lambda line: write({"i": world._newest, **line}))
     cycle_standin.install(hass)
@@ -141,7 +172,9 @@ async def house(config_dir, monkeypatch, write):
         _state(PERSON, "home"), _state("zone.home", "zoning", friendly_name="Home"),
         _state(GPS, "home", source_type="gps", latitude=1.0, longitude=2.0, gps_accuracy=10),
         _state(PHONE_WIFI, "home", source_type="router", mac="02:00:00:00:01:01", ap_mac="02:00:00:00:02:01", friendly_name="Robin's phone"),
+        _state(GUEST, "home"), _state(GUEST_WIFI, "home", source_type="router", mac="02:00:00:00:01:02", ap_mac=ACCESS_POINT),
         _state(DOOR, "on"))}
+    devices = _fill_registries(hass, monkeypatch)
     # What the house holds, and beside it what the engine's own entities have written: at once, as in Home Assistant.
     machine = hass.states
 
@@ -157,6 +190,8 @@ async def house(config_dir, monkeypatch, write):
 
     layout = _layout()
     layout["floor"][0]["zones"][1]["door"] = DOOR
+    layout["robots"] = {VACUUM: {"floor": "F", "fit": {"transform": {"scale": 1.0}}}}
+    layout["thing_owners"]["sams_phone"], layout["person_wifi"] = GUEST, {GUEST: [GUEST_WIFI]}   # known by Wi-Fi alone
     hass._store_backing[storage.STORAGE_KEY_LAYOUT] = layout
     hass._store_backing[_WINDOW] = {"until": hass.clock.t + 3600, "max_mb": 100}
     set_bermuda(hass, monkeypatch, True, stamp=hass.clock.m)
@@ -180,6 +215,9 @@ async def house(config_dir, monkeypatch, write):
                 edited["tuning"]["zone_switch_secs"] = 40.0
                 storage._bucket(hass)["layout"] = edited   # what storage.save_layout leaves in memory
                 storage._bump_layout_version(hass)
+            if n == ticks // 2:   # with a device more, which is what tells the engine to look the access points up again
+                devices["d1"].name_by_user, devices["d2"].name_by_user = "Robin's new phone", "Loft AP"
+                devices["d3"] = _device("d3")
             if n == ticks * 3 // 4:
                 by_id[DOOR] = _state(DOOR, "off")   # shut. A new state, as Home Assistant makes one for every change
             await step("cycle", sextant._cycle_once)

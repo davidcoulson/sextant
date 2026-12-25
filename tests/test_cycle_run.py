@@ -102,6 +102,39 @@ def test_the_runner_repeats_what_the_recorded_house_published(recorded, played):
     assert _published(out) == _published(live), "record then replay must be exact in a house we control"
 
 
+def _follows_the_registries(lines):
+    """What the four readers of the registries lead to: the names the phone was shown under, whether the robot and the
+    tag's battery have their sensors, and (in the order of their first ticks) the names of the guest's access point."""
+    states = {}
+    for line in lines:
+        if line["k"] == "state":
+            states.setdefault(line["e"], []).append(line)
+    names = {name for e in ("binary_sensor.kitchen_sextant_occupancy", "binary_sensor.dining_sextant_occupancy")
+             for line in states[e] for name, thing in line["extra_state_attributes"].get("ids", {}).items() if thing == "phone"}
+    points = {}
+    for line in states["sensor.sam_sextant_person_location"]:
+        points.setdefault(line["extra_state_attributes"].get("access_point"), line["i"])
+    points.pop(None, None)
+    return names, "sensor.vacuum_robo_sextant_room" in states, "sensor.tag_sextant_battery" in states, points
+
+
+def test_a_changed_answer_of_each_reader_of_the_registries_is_played_back(recorded, played, tmp_path):
+    recording, live = recorded
+    names, robot, battery, points = _follows_the_registries(live)
+    assert names == {"phone", "Robin's new phone"} and robot and battery and list(points) == ["Attic AP", "Loft AP"]
+    assert _follows_the_registries(played[1]) == (names, robot, battery, points)
+
+    answers = {"registry.device_name": "Zed", "registry.has": False, "registry.battery": None, "registry.device_count": 2}
+
+    def another(line):
+        return {**line, "v": answers[line["n"]]} if line["k"] == "read" and line["n"] in answers else line
+    done, out = run_recording(_rewritten(recording, tmp_path / "rec", another), tmp_path / "out.jsonl")
+    assert done.returncode == 0, done.stderr
+    names, robot, battery, later = _follows_the_registries(out)
+    assert names == {"Zed"} and not robot and not battery
+    assert later["Loft AP"] > points["Loft AP"], "no change in their number: the access points are looked up again after a minute"
+
+
 def test_a_thing_named_after_an_old_beacon_id_replays_under_its_stand_in(tmp_path):
     slug = "".join(f"{n:02x}" for n in range(0xC0, 0xD0)) + "_101_20202"   # made up; Bermuda's id for the tag now is a MAC
     done = _python(ROOT / "tests" / "cycle_house.py", tmp_path, 20, slug)
