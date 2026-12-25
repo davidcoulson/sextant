@@ -706,93 +706,110 @@ def test_diagnostics_never_mention_the_recordings(tmp_path, bermuda):
     asyncio.run(scenario())
 
 
-# --- written between cycles, not during one ----------------------------------- #
+# --- one write per cycle, at its end ------------------------------------------ #
 
 
 _ask = bermuda_source.async_get_tracked_devices
 
 
-def _read_sensors(hass, *notes):
-    hass.found = [_state("sensor.new", note=note) for note in notes]
+def _tick(name, work):
+    return world._numbered(work, lambda sink, i, args, t, m: sink.tick(i, name, t, m))
+
+
+def _read_sensors(hass, note):
+    hass.found = [_state("sensor.new", note=note)]
     world.states(hass, "sensor")
 
 
-@pytest.mark.parametrize("form", [_cycle, _push], ids=["tick", "push"])
-def test_the_job_waits_for_the_end_of_the_tick_and_writes_up_to_the_read(tmp_path, bermuda, form):
-    async def scenario():
-        hass = await _open(tmp_path)
-        hass.held = []
-        recording, at_read = hass.data[cycle_recorder.DATA].recording, []
+def _bermuda_stops_answering(monkeypatch, how):
+    if how != "raises":
+        return _bermuda_that_teaches_nothing(monkeypatch, how)
+    api = _install_bermuda_api(monkeypatch, {"version": 1, "devices": {}})
+    api.SNAPSHOT_FEATURES = ("tracked_devices",)
 
-        def work(hass):
-            _ask(hass)
-            at_read.append(recording.queued)
-            _read_sensors(hass, "after")
-            assert hass.held == []
+    def boom(hass):
+        raise RuntimeError("not now")
 
-        form(work)(hass)
-        assert [args for _fn, args in hass.held] == [(at_read[0],)] and recording.queued == at_read[0] + 1
-        _run_held(hass)
-        assert len(_lines(tmp_path)) == at_read[0] and "sensor.new" not in _text(tmp_path)
-
-    asyncio.run(scenario())
+    api.async_get_tracked_devices = boom
 
 
-def test_an_id_queued_after_the_read_waits_for_the_next_answer_though_the_job_is_sent_later(tmp_path, bermuda):
+_SILENT = pytest.mark.parametrize("how", ["API absent", "answers None", "no feature", "raises"])
+
+
+def test_a_cycles_job_writes_all_it_queued_when_bermuda_answers_at_its_end(tmp_path, bermuda):
     async def scenario():
         hass = await _open(tmp_path)
         hass.held = []
 
         def work(hass):
             _ask(hass)
-            _read_sensors(hass, f"heard {_ID.upper()}_area today")
+            _read_sensors(hass, f"heard {_ID.upper()}_area today")   # no read of the engine's has taught this id
+            bermuda[_ID] = {"slug": "new", "unique_id": _ID}
             assert hass.held == []
 
         _cycle(work)(hass)
-        assert _run_held(hass) == 1
-        assert _lines(tmp_path) and "heard" not in _text(tmp_path) and _absent(tmp_path, _ID)
-        bermuda[_ID] = {"slug": "new", "unique_id": _ID}
-        _cycle(_ask)(hass)
-        assert _run_held(hass) == 1
-        assert "heard h_" in _text(tmp_path) and _absent(tmp_path, _ID)
+        queued = hass.data[cycle_recorder.DATA].recording.queued
+        assert [args for _fn, args in hass.held] == [(queued,)]
+        _run_held(hass)
+        assert len(_lines(tmp_path)) == queued and "heard h_" in _text(tmp_path) and _absent(tmp_path, _ID)
 
     asyncio.run(scenario())
 
 
-def test_two_reads_in_one_tick_make_one_job_up_to_the_second(tmp_path, bermuda):
+@_SILENT
+def test_a_cycles_job_stops_at_the_last_read_when_bermuda_does_not_answer_at_its_end(tmp_path, bermuda, monkeypatch, how):
     async def scenario():
         hass = await _open(tmp_path)
         hass.held = []
-        at_read = []
+        recorder, at_read = hass.data[cycle_recorder.DATA], []
 
         def work(hass):
             _ask(hass)
             _read_sensors(hass, "between")
-            _ask(hass)
-            at_read.append(hass.data[cycle_recorder.DATA].recording.queued)
-            world.entity_ids(hass, "sensor")
+            _push(_ask)(hass)
+            at_read.append(recorder.recording.queued)
+            assert hass.held == []
+            world.states(hass, "sensor", _ID)
+            _bermuda_stops_answering(monkeypatch, how)
 
         _cycle(work)(hass)
-        assert [args for _fn, args in hass.held] == [(at_read[0],)]
+        assert [args for _fn, args in hass.held] == [(at_read[0],)]   # the later of the two reads, though a push made it
         _run_held(hass)
-        assert "between" in _text(tmp_path) and "entity_ids" not in _text(tmp_path)
+        assert "between" in _text(tmp_path) and _lines(tmp_path)[-1]["k"] == ("push" if cycle_log.zstd else "read")   # in format 2 the same answer has no line
+        assert _absent(tmp_path, _ID) and recorder.recording.closed is None
+
+        # Nothing safe is left, so the next ends send nothing, and do not keep the fallback from its turn.
+        flushed = recorder._flushed
+        _cycle(lambda hass: None)(hass)
+        assert hass.held == [] and recorder._flushed == flushed
 
     asyncio.run(scenario())
 
 
-def test_a_tick_without_the_read_sends_no_job_and_a_read_outside_every_tick_does_at_once(tmp_path, bermuda):
+@_SILENT
+def test_a_cycle_that_bermuda_never_answered_sends_no_job(tmp_path, bermuda, monkeypatch, how):
     async def scenario():
         hass = await _open(tmp_path)
         hass.held = []
-        _cycle(lambda hass: _read_sensors(hass, "x"))(hass)
-        assert hass.held == []
-        _ask(hass)
-        assert [args for _fn, args in hass.held] == [(hass.data[cycle_recorder.DATA].recording.queued,)]
+        _bermuda_stops_answering(monkeypatch, how)
+        _cycle(lambda hass: _read_sensors(hass, _ID))(hass)
+        assert hass.held == [] and hass.data[cycle_recorder.DATA].recording.closed is None
 
     asyncio.run(scenario())
 
 
-def test_what_ends_inside_a_cycle_does_not_send_the_cycles_job(tmp_path, bermuda):
+def test_a_quiet_cycle_sends_its_job_too(tmp_path, bermuda):
+    """It reads no tracked devices of its own."""
+    async def scenario():
+        hass = await _open(tmp_path)
+        hass.held = []
+        _cycle(lambda hass: _read_sensors(hass, "quiet"))(hass)
+        assert _run_held(hass) == 1 and "quiet" in _text(tmp_path)
+
+    asyncio.run(scenario())
+
+
+def test_a_push_inside_a_cycle_sends_no_job(tmp_path, bermuda):
     async def scenario():
         hass = await _open(tmp_path)
         hass.held = []
@@ -805,67 +822,53 @@ def test_what_ends_inside_a_cycle_does_not_send_the_cycles_job(tmp_path, bermuda
 
         cycle = asyncio.create_task(_cycle(work)(hass))
         await read.wait()
-        at_read = hass.data[cycle_recorder.DATA].recording.queued
-        _push(lambda hass: _read_sensors(hass, _ID))(hass)
-        _cycle(lambda hass: None)(hass)
+        _push(_ask)(hass)
         assert hass.held == []
         go_on.set()
         await cycle
-        assert [args for _fn, args in hass.held] == [(at_read,)]
-        _run_held(hass)
-        assert len(_lines(tmp_path)) == at_read and _absent(tmp_path, _ID)
+        assert [args for _fn, args in hass.held] == [(hass.data[cycle_recorder.DATA].recording.queued,)]
 
     asyncio.run(scenario())
 
 
-def test_a_task_that_outlives_its_tick_sends_its_job_at_once(tmp_path, bermuda):
-    """It still carries the tick's number, but that tick's end has been."""
+@pytest.mark.parametrize("asker", [_push(_ask), _tick("radar", _ask), _tick("robot", _ask), _ask], ids=["push", "radar", "robot", "outside"])
+def test_what_is_read_between_cycles_waits_for_the_next_cycles_end(tmp_path, bermuda, asker):
     async def scenario():
         hass = await _open(tmp_path)
         hass.held = []
-
-        async def later():
-            _ask(hass)
-
-        task = _cycle(lambda hass: asyncio.ensure_future(later()))(hass)
+        asker(hass)
         assert hass.held == []
-        await task
-        assert len(hass.held) == 1
+        _cycle(lambda hass: None)(hass)
+        assert _run_held(hass) == 1 and "tracked_devices" in _text(tmp_path)
 
     asyncio.run(scenario())
 
 
-def test_a_read_of_a_forgotten_tick_still_waits_for_that_ticks_end(tmp_path, bermuda):
-    """world.py gives its number apart, with None for `i`."""
+@pytest.mark.parametrize("asked", [False, True])
+def test_with_no_cycle_the_fallback_writes_after_30_seconds(tmp_path, bermuda, asked):
     async def scenario():
         hass = await _open(tmp_path)
         hass.held = []
-
-        def work(hass):
-            for _ in range(70):
-                _push(lambda hass: _read_sensors(hass, "x"))(hass)
-            _ask(hass)
-            assert hass.held == []
-
-        _cycle(work)(hass)
-        assert len(hass.held) == 1
-        await hass.data[cycle_recorder.DATA].async_close()
-        _run_held(hass)
-        assert '"late"' in _text(tmp_path)   # else this test shows nothing
+        recorder = hass.data[cycle_recorder.DATA]
+        _push(_ask if asked else lambda hass: _read_sensors(hass, "x"))(hass)
+        queued = recorder.recording.queued
+        recorder.tick(98, "radar", time.time(), recorder._flushed + 29)
+        assert hass.held == []
+        recorder.tick(99, "radar", time.time(), recorder._flushed + 30)
+        assert [args for _fn, args in hass.held] == [(queued + 1,)]
 
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("how", ["raises", "is cancelled"])
-def test_a_tick_that_does_not_end_well_still_sends_its_job(tmp_path, bermuda, how):
+def test_a_cycle_that_does_not_end_well_still_sends_its_job(tmp_path, bermuda, how):
     async def scenario():
         hass = await _open(tmp_path)
         hass.held = []
         error = ValueError("the engine's own")
 
         async def work(hass):
-            _ask(hass)
-            assert hass.held == []
+            _read_sensors(hass, "x")
             if how == "raises":
                 raise error
             await asyncio.Event().wait()
@@ -884,7 +887,7 @@ def test_a_tick_that_does_not_end_well_still_sends_its_job(tmp_path, bermuda, ho
 
 
 @pytest.mark.parametrize("how", ["stop", "time", "overload", "error"])
-def test_a_recording_that_closes_during_the_tick_sends_no_job_at_its_end(tmp_path, bermuda, notes, caplog, how):
+def test_a_recording_that_closes_during_the_cycle_sends_no_job_at_its_end(tmp_path, bermuda, notes, caplog, how):
     async def scenario():
         hass = await _open(tmp_path)
         recorder = hass.data[cycle_recorder.DATA]
@@ -912,21 +915,11 @@ def test_a_job_due_while_one_is_running_is_skipped_and_the_next_takes_its_lines(
     async def scenario():
         hass = await _open(tmp_path)
         hass.held = []
-
-        def work(note):
-            def reads(hass):
-                _read_sensors(hass, note)
-                _ask(hass)
-                sent.append(len(hass.held))
-            return reads
-
-        sent = []
         for note in ("first", "second"):
-            _cycle(work(note))(hass)
-        assert sent == [0, 1] and len(hass.held) == 1
-        _run_held(hass)
+            _cycle(lambda hass, note=note: _read_sensors(hass, note))(hass)
+        assert _run_held(hass) == 1
         assert "first" in _text(tmp_path) and "second" not in _text(tmp_path)
-        _cycle(work("third"))(hass)
+        _cycle(lambda hass: _read_sensors(hass, "third"))(hass)
         assert _run_held(hass) == 1 and "second" in _text(tmp_path) and "third" in _text(tmp_path)
 
     asyncio.run(scenario())
@@ -985,6 +978,8 @@ def test_a_layout_saved_before_the_cycles_read_is_known_to_its_flush(tmp_path, b
             bermuda_source.async_get_tracked_devices(hass)
 
         (_cycle(work) if inside else work)(hass)
+        if not inside:
+            _cycle(lambda hass: None)(hass)   # nothing is sent before a cycle's end
         assert "sextant_layout_changed" in _text(tmp_path) and "added h_" in _text(tmp_path) and _absent(tmp_path, _ID)
 
     asyncio.run(scenario())

@@ -102,7 +102,8 @@ class Recorder:
         self._layout_version = 0     # of the last one written; 0 = none is loaded yet
         self._flushed = time.monotonic()
         self._flushing = False
-        self._running: dict = {}     # the ticks and pushes that have not ended -> up to where to write when they do, or None
+        self._cycles: set = set()    # the numbers of the cycles that have not ended
+        self._safe: int | None = None   # `queued` when the engine last had Bermuda's devices, until a job is sent
         self.folder = ""
         self.recording: cycle_log.Recording | None = None
 
@@ -168,14 +169,14 @@ class Recorder:
     @_guarded
     def tick(self, i, name, t, m) -> None:
         self._fall_back(m)
-        self._running[i] = None
+        if name == "cycle":
+            self._cycles.add(i)
         self.recording.tick(i, name, t, m)
         self._layout(i)
 
     @_guarded
     def push(self, i, name, args, t, m) -> None:
         self._fall_back(m)
-        self._running[i] = None
         self.recording.push(i, name, args, t, m)
         self._layout(i)
 
@@ -184,16 +185,23 @@ class Recorder:
         self.recording.read(i, name, args, value, late)
         if name == TEACHES and value is not None:   # None: Bermuda is not ready, or too old to say
             self._learn_layout()
-            asker = i if late is None else late
-            if asker in self._running:   # the writer would slow the rest of the cycle down: it waits for done()
-                self._running[asker] = self.recording.queued
-            else:   # outside every tick, or in a task that outlived its own
-                self._flush()
+            self._safe = self.recording.queued
 
     @_guarded
     def done(self, i) -> None:
-        if (upto := self._running.pop(i, None)) is not None:
-            self._flush(upto)
+        """A cycle has ended, and the loop now sleeps: the writer's thread would slow a cycle down."""
+        if i not in self._cycles:
+            return
+        self._cycles.remove(i)
+        self._learn_layout()
+        try:
+            answered = self._ask_bermuda()
+        except Exception:  # noqa: BLE001 - as good as no answer; the engine's own read of it says what is wrong
+            answered = False
+        if answered:
+            self._flush()
+        elif self._safe is not None:
+            self._flush(self._safe)
 
     def _layout(self, i) -> None:
         version = get_layout_version(self.hass)
@@ -206,11 +214,11 @@ class Recorder:
     def _flush(self, upto: int | None = None) -> None:
         """Write the lines queued so far, in an executor thread. Only for right after Bermuda was asked for its
         devices: an answer from before that may hold the id of a new one. A line queued later waits for the next.
-        Any later than that, `upto` must be what `queued` was right after Bermuda was asked."""
+        When Bermuda does not answer, `upto` is what `queued` was right after it last did."""
         self._flushed = time.monotonic()
         if self._flushing:   # a slow disk must not collect Home Assistant's threads; the next flush takes these lines
             return
-        self._flushing = True
+        self._flushing, self._safe = True, None   # used twice it would write nothing, and put the fallback off
         self.hass.async_add_executor_job(self._write, self.recording.queued if upto is None else upto)
 
     def _write(self, upto: int) -> None:
@@ -233,9 +241,16 @@ class Recorder:
         the reader would record the answer, and it remembers slugs for the engine. A Bermuda that cannot
         answer teaches nothing here; the ids of its devices then come from the entity registry (_meet)."""
         self._learn_layout()
+        self._ask_bermuda()
+
+    def _ask_bermuda(self) -> bool:
+        """Whether it answered: None is no answer, an empty one is."""
         api = bermuda_source._bermuda_api()
-        if api is not None and "tracked_devices" in bermuda_source._features(api):
-            self._scrubber.add(cycle_log._tracked_ids(api.async_get_tracked_devices(self.hass)))
+        if api is None or "tracked_devices" not in bermuda_source._features(api):
+            return False
+        devices = api.async_get_tracked_devices(self.hass)
+        self._scrubber.add(cycle_log._tracked_ids(devices))
+        return devices is not None
 
     def _learn_last(self) -> None:
         """Before the last flush. Without the ids its lines are not written: it then only ends the file."""
