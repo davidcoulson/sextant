@@ -249,6 +249,18 @@ def test_a_changed_target_of_a_call_fails_the_gate(versions, recorded):  # noqa:
     assert sorted(line for line in done.stdout.splitlines() if " x " in line) == ["  60 x + call light", "  60 x - call light"]
 
 
+def test_a_tracker_s_coordinates_read_back_as_a_state_fail_the_gate(versions, recorded):  # noqa: F811
+    def publishes(latitude):
+        return _each_cycle(f"""tracker = hass.data["sextant_trackers"]["robin"]
+    tracker._attr_location_name, tracker._attr_latitude, tracker._attr_longitude = None, {latitude}, 2.0
+    tracker.async_write_ha_state()
+    hass.bus.async_fire("sextant_test", {{"state": world.state(hass, tracker.entity_id).state}})""")
+    # The tracker's own line differs either way: it is what the engine makes of the state that is looked at.
+    done = versions(publishes(None), publishes(1.0))(recorded[0], "--allow", "state device_tracker.robin_sextant")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert sorted(line for line in done.stdout.splitlines() if " x " in line) == ["  60 x + event sextant_test", "  60 x - event sextant_test"]
+
+
 @pytest.mark.parametrize("base, args, why", [
     ("\n__import__('os').kill(__import__('os').getpid(), 9)\n", (), "the base run was killed by signal 9"),
     ("\nraise SystemExit(7)\n", (), "the base run failed (exit 7)"),

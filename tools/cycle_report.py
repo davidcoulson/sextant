@@ -79,8 +79,8 @@ def _cut(path: str) -> bool:
 
 def _state(line: dict):
     """The state Home Assistant would show for a `state` line of the run (as cycle_standin._States.write has it). Of a
-    tracker with coordinates and no name Home Assistant makes it from its zones, which the run does not know: such a
-    fix is given back as it is, (latitude, longitude, accuracy)."""
+    tracker with coordinates and no name Home Assistant makes it from its zones, which the run does not know (the stand-in
+    takes it for not_home, and the house may have said Work): such a fix is given back as it is, (latitude, longitude, accuracy)."""
     if line.get("location_name") is None and line.get("latitude") is not None and line.get("longitude") is not None:
         return line["latitude"], line["longitude"], line.get("location_accuracy")
     value = next((line[key] for key in ("state", "native_value", "is_on", "location_name") if line.get(key) is not None), None)

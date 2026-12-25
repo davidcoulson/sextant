@@ -221,6 +221,10 @@ class _States:
         # shortcut: its attributes are the entity's own; those Home Assistant adds (friendly_name, icon, a tracker's
         # source_type and coordinates) are left out. Add them when the engine comes to read one back.
         value = next((said[key] for key in ("state", "native_value", "is_on", "location_name") if said.get(key) is not None), None)
+        if value is None and said.get("latitude") is not None and said.get("longitude") is not None:
+            # shortcut: Home Assistant names the zone a tracker's coordinates are in, home too. A recording holds no zone's
+            # place, so here they are in none. Work it out once the engine reads its own tracker back and zones are recorded.
+            value = "not_home"
         state = "unknown" if value is None else ("on" if value else "off") if isinstance(value, bool) else str(value)
         attributes = dict(said.get("extra_state_attributes") or {})
         # Stamped as Home Assistant stamps a state: changed is when its value last changed.

@@ -428,6 +428,14 @@ def test_the_engine_reads_back_what_this_run_wrote_as_home_assistant_would_show_
     assert world.state(hass, LOCATION) is None and len(hass.recorded.asked) == 1
 
 
+@pytest.mark.parametrize("name, latitude, longitude, state", [
+    (None, 1.0, 2.0, "not_home"), (None, 0.0, 0.0, "not_home"), ("Work", 1.0, 2.0, "Work"), (None, None, None, "unknown"), (None, 1.0, None, "unknown")])
+def test_a_tracker_with_coordinates_and_no_zone_is_not_home(replaying, name, latitude, longitude, state):
+    hass, tracker = replaying({}), "device_tracker.robin_sextant"
+    hass.states.write(types.SimpleNamespace(entity_id=tracker, _attr_location_name=name, _attr_latitude=latitude, _attr_longitude=longitude))
+    assert world.state(hass, tracker).state == state
+
+
 def test_a_readings_question_is_counted_each_time_though_the_recording_is_asked_once_a_tick():
     name, borrowed_name = cycle_run.Source.ONCE
     recorded = _Recorded({(borrowed_name, ()): {}})
