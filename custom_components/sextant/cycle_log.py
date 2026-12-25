@@ -15,6 +15,7 @@ import functools
 import gzip
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -129,7 +130,9 @@ def _entries(name: str, ready: Ready) -> list:
 # --- the scrubber ------------------------------------------------------------ #
 
 _MIN_ID = 8   # shorter than this is a word, not an id
-_BETWEEN = r'[^0-9a-zA-Z"\\]{0,3}'   # what may stand between two characters of an id; never what ends or escapes a JSON string
+# What may stand between two characters of an id, as JSON writes it; never what ends a string, nor an escape of another kind.
+_BETWEEN = r'(?:[^0-9a-zA-Z"\\]|\\u[0-9a-fA-F]{4}){0,3}'
+_ESCAPED = re.compile(r"(\\\\)|\\u[0-9a-f]{4}")   # an escaped backslash first: the u after one is a letter like any other
 _NO_SEPARATORS = {n: None for n in range(0x20, 0x7F) if not chr(n).isalnum() and chr(n) not in '"\\'}
 # Bermuda's own prefix on an address. The id is what follows: an accessory without a name is called by it alone.
 _PREFIX = re.compile(r"^(?:findmy|tile)_")
@@ -137,6 +140,12 @@ _PREFIX = re.compile(r"^(?:findmy|tile)_")
 _PLACEHOLDER = re.compile(r"bermuda_((?:_?[0-9a-f]){12,})")
 # An iBeacon's UUID or a Private BLE key inside a name, with or without separators, and after a UUID its major and minor.
 _NAMED_AFTER = re.compile(r"(?<![0-9a-f])((?:[0-9a-f][-_: ]?){31}[0-9a-f])(?![0-9a-f])(?:[-_: ]\d{1,5}[-_: ]\d{1,5}(?!\d))?", re.IGNORECASE)
+# The major and minor of a complete iBeacon id, and the UUID that ends where they start. Looked for from the few separators
+# with hex digits before them, and one separator at a time, which Python finds twice as fast: every line goes through here.
+_MAJOR_MINOR = [re.compile(rf"{sep}(?<=[0-9a-fA-F]{{12}}.)\d{{1,5}}[-_: ]\d{{1,5}}(?!\d)") for sep in "-_: "]
+_UUID_BEFORE = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{8}([-_])(?:[0-9a-f]{4}\1){3}[0-9a-f]{12})\Z", re.IGNORECASE)
+# const.PROBE_BEACON_UUID: every calibration probe sends it, it follows nobody, and the engine knows a probe by it.
+_PROBE_BEACON = "fde3b1502f6443baaee9867f75ee4a6f"
 
 
 def _bare(text: str) -> str:
@@ -183,6 +192,17 @@ def _placeholder_ids(text: str) -> set:
     return out
 
 
+def _beacon_ids(text: str) -> set:
+    """The complete beacon ids in a line, and their UUIDs: a thing's old id may stand in an attribute long after every
+    answer that would teach it is gone. As many hex digits without major and minor may be Home Assistant's own id."""
+    out = set()
+    for found in itertools.chain.from_iterable(after.finditer(text) for after in _MAJOR_MINOR):
+        uuid = _UUID_BEFORE.search(text, max(0, found.start() - 36), found.start())
+        if uuid and _bare(uuid[0].lower()) != _PROBE_BEACON:
+            out |= {uuid[0], uuid[0] + found[0]}
+    return out
+
+
 def _texts(value):
     """Every text in an answer long enough to hold such an id, the keys too."""
     if isinstance(value, str):
@@ -208,8 +228,8 @@ class Scrubber:
 
     The names are keyed with random bytes that are never written down, so a recording
     cannot be searched for a known id, and two recordings cannot be matched by them.
-    It knows only the ids it is given, and those of a UUID's shape in the names of things (_ids_in_names): a FindMy
-    accessory someone named after its serial number keeps that name.
+    It knows only the ids it is given, those of a UUID's shape in the names of things (_ids_in_names) and complete
+    beacon ids anywhere (_beacon_ids): a FindMy accessory someone named after its serial number keeps that name.
     """
 
     def __init__(self, secrets=()):
@@ -241,7 +261,8 @@ class Scrubber:
     def scrub(self, line: str) -> str:
         """The line of JSON with every known id replaced, in keys and values alike."""
         # A plain search per id, some 100 times faster than its pattern; most lines hold no id.
-        squeezed = line.lower().translate(_NO_SEPARATORS)
+        low = line.lower()
+        squeezed = (_ESCAPED.sub(r"\1", low) if "\\u" in low else low).translate(_NO_SEPARATORS)
         found = [(pattern, name) for probe, pattern, name in self._longest_first if probe in squeezed]
 
         def sub(text: str) -> str:
@@ -565,7 +586,7 @@ class Recording:
             if isinstance(line[-1], Ready):
                 line[-1] = _entries(json.loads(line[-3]), line[-1])
             for text in (*line[:-1], *line[-1]) if isinstance(line[-1], list) else line:
-                if isinstance(text, str) and (ids := _placeholder_ids(text)):
+                if isinstance(text, str) and (ids := _placeholder_ids(text) | _beacon_ids(text)):
                     self._scrubber.add(ids)
             batch.append(line)
         last: dict = {}
@@ -715,11 +736,20 @@ class Reader:
         self._reach: dict = {}    # tick -> the count of the last line that holds an answer under its number
         self._late: dict = {}     # (tick, name and arguments) -> the hashes of the answers it had after the recorder had forgotten what it had read
         self._layouts: list | None = None
-        self._cut: set = set()    # the files already said to be cut short
+        # What is known to be lost, once the lines have been walked: file -> the lines read of it before the damage. A
+        # file that was never ended, as after a crash, is whole.
+        self.damaged: dict[str, int] = {}
         self._ahead: deque = deque()   # the lines read for the answers of a tick, and not yet come to
 
     def _segments(self) -> list:
         return sorted(n for n in os.listdir(self._folder) if n.endswith((".jsonl.gz", ".jsonl.zst")))
+
+    @property
+    def missing(self) -> list:
+        """The numbers of the hours before the last file that have none: the engine writes every minute of an hour.
+        A last file that is gone cannot be seen: nothing in a recording says how many there were."""
+        numbers = {int(name.partition(".")[0]) for name in self._segments()}
+        return sorted(set(range(max(numbers, default=0))) - numbers)
 
     def _file(self, name: str):
         """The lines of one file, as far as it goes."""
@@ -738,9 +768,12 @@ class Reader:
                     line = _line(text)
                     count += 1
                     yield line
+            if not count:   # emptied: the recorder never leaves a file like that behind
+                raise EOFError
         except _CUT_SHORT as err:
-            if name not in self._cut and (packed is gzip or not isinstance(err, EOFError) or not _lost_nothing(path)):
-                self._cut.add(name)   # every pass comes by here
+            if name not in self.damaged and (packed is gzip or not isinstance(err, EOFError) or name != self._segments()[-1] or not _lost_nothing(path)):
+                # Only the last file may be one that was never ended: the recorder ends each before it begins the next.
+                self.damaged[name] = count   # every pass comes by here
                 _LOGGER.warning("%s was cut short: read up to the cut (%d lines)", name, count)
 
     def _lines(self):

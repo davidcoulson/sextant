@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 import sextant  # noqa: F401 - its import registers the readers
-from sextant import bermuda_source, cycle_log, world
+from sextant import bermuda_source, const, cycle_log, world
 
 import test_bermuda_source as fake_bermuda
 
@@ -879,7 +879,40 @@ def test_a_segment_cut_short_gives_what_came_before_the_cut(tmp_path, format_1):
     rec.flush()
     path = tmp_path / "rec" / "0000.jsonl.gz"
     path.write_bytes(path.read_bytes() + gzip.compress(b'{"k":"tick","i":2}\n')[:-12])
-    assert [line["i"] for line in reader(tmp_path).ticks()] == [1]
+    r = reader(tmp_path)
+    assert [line["i"] for line in r.ticks()] == [1]
+    assert r.damaged == {"0000.jsonl.gz": 1} and r.missing == []
+
+
+def test_the_reader_keeps_which_hours_are_not_there(tmp_path):
+    rec = recording(tmp_path)
+    for hour in range(5):
+        rec.tick(hour + 1, "cycle", _START + 3600 * hour, 0.0)
+        rec.flush()   # never closed, as after a crash
+    r = reader(tmp_path)
+    assert len(list(r.ticks())) == 5 and r.damaged == {} and r.missing == []
+    for hour in (0, 2, 3):
+        (tmp_path / "rec" / f"{hour:04d}.jsonl.{_SUFFIX}").unlink()
+    assert reader(tmp_path).missing == [0, 2, 3]
+
+
+@needs_zstd
+def test_only_the_last_file_may_be_one_that_was_never_ended(tmp_path):
+    rec = recording(tmp_path)
+    first = tmp_path / "rec" / "0000.jsonl.zst"
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.flush()
+    open_still = first.read_bytes()
+    rec.tick(2, "cycle", _START + 1, 0.0)
+    rec.flush()
+    rec.tick(3, "cycle", _START + 3600, 0.0)
+    rec.flush()
+    first.write_bytes(open_still)   # cut between two flushes: all it holds can be read
+    r = reader(tmp_path)
+    assert [line["i"] for line in r.ticks()] == [1, 3] and r.damaged == {first.name: 1}
+    first.write_bytes(b"")
+    r = reader(tmp_path)
+    assert [line["i"] for line in r.ticks()] == [3] and r.damaged == {first.name: 0}
 
 
 def test_the_folders_size(tmp_path):
@@ -923,6 +956,17 @@ def test_an_id_is_found_with_any_few_separators(written, taught):
     assert re.sub(r"[^0-9a-z]", "", _DEVICE_ID.lower()) not in re.sub(r"[^0-9a-z]", "", json.dumps(out, ensure_ascii=False).lower())
 
 
+@pytest.mark.parametrize("between", ["\u2013", "\u00a0", "\u200b\u00b7", "\U0001f436", " \u2013 "])
+def test_a_character_json_escapes_between_two_of_an_id_is_a_separator(between):
+    out = cycle_log.Scrubber([_DEVICE_ID]).scrub(json.dumps({"note": between.join(_PAIRS)}))
+    assert re.fullmatch(r"h_[0-9a-f]{16}", json.loads(out)["note"])
+
+
+def test_an_id_after_a_backslash_and_a_u_is_no_escape():
+    scrubber = cycle_log.Scrubber(["1234" + _DEVICE_ID])
+    assert "1234a0" not in scrubber.scrub(json.dumps({"note": f"x\\u1234{_DEVICE_ID.lower()}"}))
+
+
 def test_an_id_is_not_put_together_from_two_values():
     line = json.dumps([_DEVICE_ID[:16], _DEVICE_ID[16:]])
     assert cycle_log.Scrubber([_DEVICE_ID]).scrub(line) == line
@@ -938,6 +982,53 @@ def test_an_id_in_a_name_bermuda_made_is_learned_from_the_line(tmp_path, name):
     rec.read(1, "entity_ids", ("sensor",), [name])
     rec.flush()
     assert_absent(tmp_path, _OTHER_ID)
+
+
+_OLD_BEACONS = [_BEACON, f"{_DASHED}_101_20202", f"{_DASHED} 101 20202", f"{_DASHED}:101:20202", f"{_DASHED.lower().replace('-', '_')}_101_20202",
+                f"aabbccddeeff {_DASHED}_101_20202", f"\u00e9{_BEACON}"]   # the last two: hex digits stand before it, in the line of JSON too
+
+
+@pytest.mark.parametrize("form", _OLD_BEACONS)
+@pytest.mark.parametrize("put", [
+    lambda rec, form: rec.published({"t": _START, "e": "sensor.x", "s": "on", "a": {"was": form}}),
+    lambda rec, form: rec.read(1, "state", (f"sensor.{form}_area",), {"s": "on"}),
+    lambda rec, form: rec.read(1, "tags.levels_now", (), cycle_log.Ready({form: 80})),
+])
+def test_an_old_beacon_id_that_no_answer_teaches_is_learned_from_the_line(tmp_path, put, form):
+    rec = recording(tmp_path)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.read(1, "state", ("sensor.first",), {"s": f"near {_DASHED}"})   # queued before the line that teaches it
+    put(rec, form)
+    rec.flush()
+    assert_absent(tmp_path, _OTHER_ID)
+
+
+@pytest.mark.parametrize("text", [_OTHER_ID, _DASHED, f"{_OTHER_ID}_101", f"sensor.{_OTHER_ID}_3_battery", f"{_OTHER_ID}_101_202020"])
+def test_as_many_hex_digits_without_major_and_minor_stay(tmp_path, text):
+    """Home Assistant's own ids look the same."""
+    rec = recording(tmp_path)
+    rec.read(1, "state", ("sensor.x",), {"s": text})
+    rec.flush()
+    assert text in all_text(tmp_path)
+
+
+def test_the_probes_beacon_is_not_taken_for_a_things(tmp_path):
+    """The engine knows it by its UUID (ws.py), and it follows nobody."""
+    assert cycle_log._PROBE_BEACON == const.PROBE_BEACON_UUID
+    uuid = const.PROBE_BEACON_UUID
+    forms = [f"{uuid}_1_2", f"{uuid[:8]}-{uuid[8:12]}-{uuid[12:16]}-{uuid[16:20]}-{uuid[20:]}_1_2".upper()]
+    rec = recording(tmp_path)
+    rec.read(1, "state", ("sensor.x",), {"s": "on", "a": {"seen": forms}})
+    rec.flush()
+    assert lines(tmp_path)[0]["v"]["a"]["seen"] == forms
+
+
+def test_an_error_while_looking_for_a_beacon_does_not_reach_the_engine(tmp_path, monkeypatch):
+    rec = recording(tmp_path)
+    monkeypatch.setattr(cycle_log, "_beacon_ids", lambda _text: 1 / 0)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.flush()
+    assert rec.closed == "error"
 
 
 def test_an_answer_is_recorded_once_a_tick(tmp_path, format_1):
