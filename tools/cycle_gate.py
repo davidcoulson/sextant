@@ -11,6 +11,11 @@ This checkout is played as it stands on the disk, uncommitted changes too, and b
 --restart-at N compares what the two make of a restart instead: the base plays the recording up to the one before tick N, and then both
 sides start again at tick N from what the base had saved by then (cycle_run.py says how, and what of a real restart is
 missing). N counts the recording's ticks and pushes from 1, and so does --ticks. Nothing before tick N is compared.
+There is no verdict when the base had saved nothing of any thing, or does not itself get back all it had saved, as when
+the save is older at tick N than it allows. How much was saved is said with the verdict, group by group; an empty group
+is NOT TESTED, and neither is one that is not named: the engine leaves most empty ones out of the file.
+The engine saves its state once a minute. When the runs end less than a minute after tick N no such save is compared, and
+only what is published by then can show that something was lost: choose an N well before the end.
 
 What is published are the lines of every kind but `unknown` and `miss`, `borrowed` and `untapped`, the questions a run asked
 and got no answer to, or only one that another tick read later (`borrowed`). Published lines have to be the same, in the
@@ -65,6 +70,8 @@ from cycle_run import HERE, STORES, Refused, untapped_kind
 SIDES = ("base", "head")   # the head is this checkout
 QUESTIONS = ("miss", "borrowed", "untapped")
 UNEXCUSED = ("error", "unknown")   # no pattern is of these
+# The groups of the saved state that are tables under names of their own. Any other is by entity or person, which is not said.
+TABLES = ("wifi", "sensors", "doors")
 # Kind -> where a line of it says what it is about. A `call`, a `miss` and a `borrowed` say it in two fields (_key).
 SUBJECT = {"state": "e", "entity": "e", "event": "ev", "issue": "id", "signal": "n", "save": "key",
            "untapped": "what", "unknown": "n", "error": "where", "absent": "where", "call": None, "miss": None, "borrowed": None}
@@ -259,7 +266,7 @@ def _base_code(ref: str, to: str) -> str:
 
 def _run(runs, work: str) -> list:
     """Play `runs` at once, each (its name on the screen, its code, its output, the runner's other arguments), and give back how
-    many ticks each played. As soon as one has failed the others are stopped: a real recording takes an hour."""
+    many ticks each played and its exit code. As soon as one has failed the others are stopped: a real recording takes an hour."""
     screens = [f"{out}.screen" for _side, _code, out, _args in runs]
     started = []
     try:
@@ -288,31 +295,61 @@ def _run(runs, work: str) -> list:
                           f"the {side} run was refused" if code == 2 else f"the {side} run failed (exit {code})")
         # Its exit code alone is no proof: whatever ends the process from inside a tick may say 0.
         if code is not None:
-            played += [ended_at[1] for line in said if (ended_at := FINISHED.fullmatch(line))] or [None]
-    for (side, *_), ticks in zip(runs, played):
+            played += [(ended_at[1], code) for line in said if (ended_at := FINISHED.fullmatch(line))] or [(None, code)]
+    for (side, *_), (ticks, _code) in zip(runs, played):
         if ticks is None:
             raise Refused(f"the {side} run did not reach the end of the recording")
     return played
 
 
-def _saved_by(recording: str, code, restart: int, work: str) -> str:
-    """The folder of what the base has saved before tick `restart`. In `work`, wherever the outputs go: nobody asked to keep it."""
+def _groups(saved: dict) -> dict:
+    """How many entries each group of the saved state holds. Only the groups' names are the code's; what is under them is the house's."""
+    groups = Counter()
+    for of_thing in saved["things"].values():
+        for name, value in of_thing.items():
+            groups[f"things.{name}"] += bool(value)
+    for name, group in saved.items():
+        if name == "things" or not isinstance(group, (dict, list)):
+            continue
+        for table, entries in ({f"{name}.{table}": entries for table, entries in group.items()} if name in TABLES else {name: group}).items():
+            groups[table] += sum(map(bool, entries.values() if isinstance(entries, dict) else entries))
+    return dict(groups)
+
+
+def _saved_by(recording: str, code, restart: int, work: str) -> tuple:
+    """What the base has saved before tick `restart`: its folder, and what to say of it with the verdict. The folder is in
+    `work`, wherever the outputs go: nobody asked to keep it."""
     folder = tempfile.mkdtemp(prefix="restart_", dir=work)
     stores = os.path.join(folder, "stores")
-    (played,) = _run([("base up to the restart", code, os.path.join(folder, "before.jsonl"),
-                       [recording, "--ticks", str(restart - 1), "--dump-stores", stores])], work)
+    ((played, ended),) = _run([("base up to the restart", code, os.path.join(folder, "before.jsonl"),
+                                [recording, "--ticks", str(restart - 1), "--dump-stores", stores])], work)
     if int(played) < restart - 1:
         raise Refused(f"--restart-at {restart}: the recording ends before that")
-    if not os.path.exists(os.path.join(stores, f"{STORES['store.runtime']}.json")):
+    state = Path(stores, f"{STORES['store.runtime']}.json")
+    if not state.exists():
         raise Refused(f"--restart-at {restart}: the base had saved no state by then, so there is nothing to restore")
-    return stores
+    saved = json.loads(state.read_text(encoding="utf-8"))
+    if not saved["things"]:
+        raise Refused(f"--restart-at {restart}: what the base had saved by then holds no things, so there is nothing to restore")
+    groups = sorted(_groups(saved).items())
+    said = [f"SAVED by the base before tick {restart}, entries by group: " + ", ".join(f"{name} {n}" for name, n in groups if n)
+            + ". Any other group is not tested."]
+    if empty := [name for name, n in groups if not n]:
+        said.append(f"NOT TESTED: the base had saved nothing in {', '.join(empty)}")
+    if ended == 3:
+        said.append(f"ENGINE ERRORS in the base's run up to tick {restart}, or ticks its code does not have: "
+                    "it may have saved less than it should, and both sides restored that.")
+    return stores, said
 
 
 def _run_both(recording: str, codes, options, folder: str, work: str) -> list:
     """Play the recording on both sides, and give back the two outputs."""
     name = Path(recording).resolve().name
     outputs = [os.path.join(folder, f"{name}-{side}.jsonl") for side in SIDES]
-    if len(set(_run([(side, code, out, [recording, *options]) for side, code, out in zip(SIDES, codes, outputs)], work))) > 1:
+    # Only the base has to get back all that was saved: a head that does not is what the comparison is to find.
+    must = {"base": ["--must-restore"]} if "--stores" in options else {}
+    played = _run([(side, code, out, [recording, *options, *must.get(side, [])]) for side, code, out in zip(SIDES, codes, outputs)], work)
+    if len({ticks for ticks, _code in played}) > 1:
         raise Refused("the two runs played different numbers of ticks")
     return outputs
 
@@ -327,9 +364,10 @@ def gate(args, work: str) -> int:
     results, excused, left_out, beside = set(), Counter(), 0, []
     for recording in args.recordings:
         print(f"== {recording}", flush=True)
-        restart = []
+        restart, saved = [], []
         if args.restart_at is not None:
-            restart = ["--stores", _saved_by(recording, codes[0], args.restart_at, work), "--from", str(args.restart_at)]
+            stores, saved = _saved_by(recording, codes[0], args.restart_at, work)
+            restart = ["--stores", stores, "--from", str(args.restart_at)]
         found = Comparison(_run_both(recording, codes, [*options, *restart], folder, work), args.allow, strict=args.self)
         if not (found.kinds.keys() | found.left_out.keys()) - {*QUESTIONS, "unknown"}:
             raise Refused("neither run published anything: nothing was compared")
@@ -337,7 +375,7 @@ def gate(args, work: str) -> int:
         excused.update({name: sum(counts) for name, counts in found.excused.items()})
         left_out += found.left_out.total()
         results.add(found.code())
-        beside += [f"{Path(recording).resolve().name}: {said}" if len(args.recordings) > 1 else said for said in found.beside()]
+        beside += [f"{Path(recording).resolve().name}: {said}" if len(args.recordings) > 1 else said for said in (*saved, *found.beside())]
     unused = [name for name, _regex in args.allow if not excused[name]]
     for name in unused:
         print(f"UNUSED: --allow {name!r} excused nothing")

@@ -1,7 +1,7 @@
 """Play a cycle recording through the whole engine, on a stand-in Home Assistant, and write down all it publishes.
 
     cycle_run.py <recording> --out <file> [--code <custom_components dir>] [--ticks N] [--set module.NAME=json] [--keep]
-                 [--dump-stores <new folder>] [--stores <folder> --from N]
+                 [--dump-stores <new folder>] [--stores <folder> --from N [--must-restore]]
 
 Every tick and push of the recording is run again, by its name and in its order, with the clock standing at the
 moment it was recorded. What the engine reads through world.py's door is answered from the recording, but for the
@@ -20,6 +20,7 @@ and goes on with tick N. N counts the ticks and pushes of the recording from 1, 
 before N are read all the same, so from tick N on a question gets the answer it gets in a full run, and one of the start
 gets what the house had by then. But a store there is a file for is the run's own from the start on, whenever it is read:
 what was saved, by the first run or since, and never what the recording says. Any other store is as the recording has it.
+With --must-restore the run is refused when the engine did not get back all of its saved state (_watch_restore).
 A real restart does more than this one:
 - Home Assistant's clean stop saves the state once more. Here the last save is up to a minute old, as after a crash.
 - It is down for a while. Here tick N comes at its own time.
@@ -126,11 +127,19 @@ def dump_stores(folder, stores) -> None:
     """A file for each store, `folder` and all in it for their owner only."""
     os.makedirs(folder, exist_ok=True)
     os.chmod(folder, 0o700)
-    for key, data in stores.items():
-        # Quoted, a key is one file's name whatever is in it, and can be read back from it.
-        fd = os.open(os.path.join(folder, f"{quote(key, safe='')}.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+    written = []
+    try:
+        for key, data in stores.items():
+            # Quoted, a key is one file's name whatever is in it, and can be read back from it.
+            path = os.path.join(folder, f"{quote(key, safe='')}.json")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            written.append(path)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+    except BaseException:
+        for path in written:   # half of the stores would be restored as if they were all
+            os.unlink(path)
+        raise
 
 
 def saved_stores(folder) -> dict:
@@ -248,6 +257,27 @@ def _set(settings) -> None:
             raise Refused(f"--set {path}: its value is not JSON") from None
 
 
+def _watch_restore():
+    """Watch what the engine gets back of its saved state. Returns a function that refuses when it was not all of it.
+
+    How old a save may be is the engine's to say, and is not repeated here: its own runtime.restore is asked again as of
+    the moment of the save, and has to give the same."""
+    # shortcut: a restore whose answer moves with the clock is always refused; compare what it holds when one does.
+    runtime = sys.modules["sextant.runtime"]
+    restore, whole = runtime.restore, []
+
+    def watched(data, now, *args, **named):
+        back = restore(data, now, *args, **named)
+        whole.append({**back, "age": None} == {**restore(data, data["saved_at"], *args, **named), "age": None})
+        return back
+
+    def check():
+        if not whole or not all(whole):
+            raise Refused("the engine did not get back all it had saved: the save was too old for it at the restart, or was not read")
+    runtime.restore = watched
+    return check
+
+
 def _schedule(reader, limit, restart):
     """Each line to play, and the line at whose moment that is: itself, but for the start that a restart plays again."""
     opening, opened, n = [], False, 0
@@ -270,13 +300,17 @@ def _schedule(reader, limit, restart):
         raise Refused(f"--from {restart}: the recording ends before that")
 
 
-async def _play(reader, source, hass, lines, step, limit, restart=None) -> dict:
-    """Every tick and push in the recording's order. Returns, by name, how many were played and the seconds they took."""
+async def _play(reader, source, hass, lines, step, limit, restart=None, restored=None) -> dict:
+    """Every tick and push in the recording's order. Returns, by name, how many were played and the seconds they took.
+    `restored` is called once the start of a restart was played."""
     world, storage = sys.modules["sextant.world"], sys.modules["sextant.storage"]
     world.replay(source)
     recorded_layout, unknown, done, started, took = None, set(), 0, time.monotonic(), {}
     asked = {"miss": Counter(), "borrowed": Counter()}   # as the reader's counters stood at the end of the last tick
     for line, at in _schedule(reader, limit, restart):
+        if restored and line is at:
+            restored()
+            restored = None
         began = time.perf_counter()
         lines.i = line["i"]
         world.current.set(at["i"])
@@ -327,6 +361,8 @@ def _run(args) -> tuple:
         raise Refused("--stores and --from go together")
     if None not in (args.restart, args.ticks) and args.ticks < args.restart:
         raise Refused("--ticks ends the run before --from begins it")
+    if args.must_restore and args.restart is None:
+        raise Refused("--must-restore goes with --stores and --from")
     stores = saved_stores(args.stores) if args.stores else {}
     if args.stores and not stores:
         raise Refused("--stores: no saved store there")
@@ -347,7 +383,8 @@ def _run(args) -> tuple:
         _set(args.set)
         hass._store_backing.update(stores)
         source = Source(reader, log, hass.states, hass._store_backing if stores else None)
-        took = asyncio.run(_play(reader, source, hass, lines, cycle_standin.step, args.ticks, args.restart))
+        took = asyncio.run(_play(reader, source, hass, lines, cycle_standin.step, args.ticks, args.restart,
+                                 _watch_restore() if args.must_restore else None))
         if args.dump_stores:
             dump_stores(args.dump_stores, hass._store_backing)
     except Refused:
@@ -375,6 +412,7 @@ def main() -> int:
     parser.add_argument("--dump-stores", metavar="folder", help="write what the engine had last saved under each store key here, at the end; private to its owner")
     parser.add_argument("--stores", metavar="folder", help="restart from these saved stores (with --from)")
     parser.add_argument("--from", type=int, dest="restart", metavar="N", help="where in the recording to restart (with --stores)")
+    parser.add_argument("--must-restore", action="store_true", help="refuse a restart that did not get back all of the saved state")
     args = parser.parse_args()
 
     started = time.monotonic()

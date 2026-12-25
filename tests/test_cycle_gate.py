@@ -340,14 +340,19 @@ def test_both_runs_go_at_once_and_one_that_fails_stops_the_other(versions, recor
     assert time.monotonic() - began < 60
 
 
-@pytest.mark.parametrize("how", [signal.SIGTERM, signal.SIGHUP])
-def test_a_gate_that_is_stopped_takes_its_runs_and_their_files_with_it(versions, recorded, how):  # noqa: F811
+@pytest.mark.parametrize("how, args, running_when", [
+    (signal.SIGTERM, (), "*/*-head.jsonl"),
+    (signal.SIGHUP, (), "*/*-head.jsonl"),
+    (signal.SIGTERM, ("--restart-at", "40"), "*/restart_*/before.jsonl"),
+])
+def test_a_gate_that_is_stopped_takes_its_runs_and_their_files_with_it(versions, recorded, how, args, running_when):  # noqa: F811
     gate = versions(base="\n__import__('time').sleep(100)\n")
-    running = subprocess.Popen([sys.executable, gate.repo / "tools" / "cycle_gate.py", "--base", "HEAD", recorded[0]],
+    running = subprocess.Popen([sys.executable, gate.repo / "tools" / "cycle_gate.py", "--base", "HEAD", recorded[0], *args],
                                env={**os.environ, "TMPDIR": str(gate.work)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ended = time.monotonic() + 60
-    while not list(gate.work.glob("*/*-head.jsonl")) and time.monotonic() < ended:
+    while not list(gate.work.glob(running_when)) and time.monotonic() < ended:
         time.sleep(0.05)
+    assert list(gate.work.glob(running_when))
     running.send_signal(how)
     assert running.wait(30) == 128 + how and not list(gate.work.iterdir())
 
@@ -561,3 +566,69 @@ def test_a_restart_that_was_not_played_gives_no_verdict(versions, recorded, base
 def test_a_restart_after_the_last_tick_played_is_a_wrong_command(versions, recorded):  # noqa: F811
     done = versions()(recorded[0], "--restart-at", 40, "--ticks", 39)
     assert done.returncode == 4 and "--ticks" in done.stderr
+
+
+NO_WINDOW = "\nTUNING_SPEC['restore_state_secs'] = (0.0, float, 0.0, 86400.0)\n"
+
+
+def test_a_save_too_old_for_the_base_s_own_window_gives_no_verdict(versions, recorded):  # noqa: F811
+    done = versions(base=NO_WINDOW, head=NO_WINDOW)(recorded[0], "--restart-at", 40, "--ticks", 50)
+    assert done.returncode == 4 and "did not get back all" in done.stdout and "NO VERDICT" in done.stderr, done.stdout + done.stderr
+
+
+def test_a_recording_that_stood_still_before_the_restart_gives_no_verdict(versions, recorded, tmp_path):  # noqa: F811
+    ticks = 0
+
+    def an_hour_later(line):
+        nonlocal ticks
+        ticks += line["k"] in ("tick", "push")
+        return {**line, "t": line["t"] + 3600, "m": line["m"] + 3600} if line["k"] in ("tick", "push") and ticks >= 40 else line
+    done = versions()(_rewritten(recorded[0], tmp_path / "gap", an_hour_later), "--restart-at", 40, "--ticks", 50)
+    assert done.returncode == 4 and "did not get back all" in done.stdout, done.stdout + done.stderr
+
+
+def test_a_head_whose_window_is_shorter_fails(versions, recorded):  # noqa: F811
+    done = versions(head=NO_WINDOW)(recorded[0], "--restart-at", 40)
+    assert done.returncode == 1, done.stdout + done.stderr
+
+
+def _saves(change):
+    """The engine's snapshot, with `change` made to what it is about to save."""
+    return f"""
+_snapshot = snapshot
+def snapshot(*args, **named):
+    out = _snapshot(*args, **named)
+    {change}
+    return out
+"""
+
+
+def test_a_save_without_things_gives_no_verdict(versions, recorded):  # noqa: F811
+    done = versions(base=_saves("out['things'] = {}"), module="runtime")(recorded[0], "--restart-at", 40, "--ticks", 50)
+    assert done.returncode == 4 and "holds no things" in done.stderr, done.stdout + done.stderr
+
+
+def test_what_was_saved_is_counted_by_group_and_an_empty_one_is_said(versions, recorded):  # noqa: F811
+    same = _saves("out.update(new_group={}, doors={'seen': {'binary_sensor.secret_door': ['on', 1.0, False]}, 'in': {}, 'out': {}})")
+    done = versions(base=same, head=same, module="runtime")(recorded[0], "--restart-at", 40, "--ticks", 50)
+    assert done.returncode == 0, done.stdout + done.stderr
+    (saved,) = [line for line in done.stdout.splitlines() if line.startswith("SAVED")]
+    (untested,) = [line for line in done.stdout.splitlines() if line.startswith("NOT TESTED")]
+    assert "doors.seen 1" in saved and "things.zone " in saved and "things.kf " in saved
+    assert all(name in untested for name in ("new_group", "doors.in", "doors.out")) and "doors.seen" not in untested
+    assert "secret_door" not in done.stdout + done.stderr and "phone" not in saved + untested
+
+
+def test_the_groups_of_a_save_never_say_whose_they_are():
+    groups = cycle_gate._groups({"saved_at": 1.0, "things": {"robin": {"kf": {"x": 1}, "zone": {}}, "alex": {"kf": {"x": 1}}},
+                                 "people": {"robin": {"arrived": 1.0}}, "sensors": {"bad": {}, "on": {"binary_sensor.den": 1.0}},
+                                 "later": {"robin": {}}})
+    assert groups == {"things.kf": 2, "things.zone": 0, "people": 1, "sensors.bad": 0, "sensors.on": 1, "later": 0}
+
+
+def test_an_engine_error_before_the_restart_is_said_with_the_verdict(versions, recorded):  # noqa: F811
+    early = _each_cycle("""_more.n = getattr(_more, 'n', 0) + 1
+    if _more.n == 5: raise ValueError('Robin')""")
+    done = versions(base=early)(recorded[0], "--restart-at", 40, "--ticks", 41)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "ENGINE ERRORS in the base's run up to tick 40" in done.stdout and "Robin" not in done.stdout + done.stderr

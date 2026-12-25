@@ -637,6 +637,12 @@ def test_a_store_key_that_is_no_file_name_stays_in_the_folder(tmp_path):
     assert cycle_run.saved_stores(tmp_path / "stores") == stores
 
 
+def test_a_dump_that_fails_midway_leaves_no_file(tmp_path):
+    with pytest.raises(TypeError):
+        cycle_run.dump_stores(tmp_path / "stores", {"first": {"room": "Den"}, "second": {"x": object()}})
+    assert not list((tmp_path / "stores").iterdir())
+
+
 def test_every_reader_of_a_store_is_known_to_the_runner():
     from sextant import storage
     keys = {value for name, value in vars(storage).items() if name.startswith("STORAGE_KEY_")}
