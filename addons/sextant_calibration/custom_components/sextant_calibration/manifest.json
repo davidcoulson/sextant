@@ -1,0 +1,15 @@
+{
+  "domain": "sextant_calibration",
+  "name": "Sextant Calibration",
+  "after_dependencies": ["sextant"],
+  "codeowners": ["@davidcoulson"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http"],
+  "documentation": "https://github.com/davidcoulson/sextant",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/davidcoulson/sextant/issues",
+  "requirements": ["numpy>=1.26.4"],
+  "single_config_entry": true,
+  "version": "0.0.0"
+}
