@@ -550,6 +550,7 @@ def test_a_read_only_an_earlier_tick_still_at_work_answers_is_borrowed(tmp_path)
     rec.read(None, "state", y, "outside every tick")
     rec.tick(3, "radar", _START + 2, 2.0)
     rec.read(3, "state", y, "from a tick that began later")
+    rec.read(1, "state", ("sensor.z",), "on")   # so that tick 3's line has been read when the first two ask for y
     rec.close()
     rec.flush()
     r = reader(tmp_path)
