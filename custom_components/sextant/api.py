@@ -4,9 +4,10 @@ An add-on imports nothing from this package and fetches the object each time it 
 sextant.reload_code never leaves it holding old code. INTERFACE goes up when something here changes meaning.
 """
 import asyncio
+import json
 import logging
 import math
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from importlib import import_module
 
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -23,6 +24,9 @@ INTERFACE = 1
 AFTER_CYCLE = "sextant_after_cycle"
 # {"commands": {name: (key, handler)}, "services": the same, "window": {key: snapshot}}, on that keep list too.
 REGISTERED = "sextant_registered"
+# What an add-on may put in a floor's stamp, which goes with the layout to every browser.
+REASON_MAX = 500     # characters of a revert's reason
+SELFTEST_MAX = 4096  # characters of a revert's verdict as JSON; the core's own is under 400
 # The keys of the callbacks that failed on their last call, each warned about already.
 _failing = set()
 
@@ -151,10 +155,22 @@ class SextantApi:
         ``stats`` is {"pairs_used", "error_factor_before", "error_factor_after"}. Answers {"updated": int,
         "restart": [slug, ...], "stale": bool}. ``restart`` names the proxies whose offsets in Bermuda changed:
         drop the ranges they heard before. Stale: the layout is no longer ``if_version``, and nothing was written.
-        A factor that is not a finite number above zero is a ValueError, and nothing is written either."""
+        A factor that is not a number above zero and at most calibration.CORRECTION_MAX, the most a solve of the
+        core's gives, is a ValueError, and so is an ``auto`` or a ``stats`` of another shape: nothing is written."""
+        factors = dict(factors)   # ours from here: the caller's may change while this waits for the lock
         for slug, factor in factors.items():
-            if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor) or factor <= 0:
-                raise ValueError(f"The correction for proxy {slug} is not a number above zero: {factor!r}")
+            # Written so that a NaN fails it, and an int too large for a float is never converted.
+            if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not 0 < factor <= calibration.CORRECTION_MAX:
+                raise ValueError(f"The correction for proxy {slug} is not a number above zero and at most "
+                                 f"{calibration.CORRECTION_MAX}: {factor!r}")
+        if not isinstance(auto, bool):
+            raise ValueError(f"auto is not true or false: {auto!r}")
+        if not isinstance(stats, Mapping) or set(stats) != set(_STATS):
+            raise ValueError(f"stats is not the three of {', '.join(_STATS)}")
+        pairs = stats["pairs_used"]
+        if isinstance(pairs, bool) or not isinstance(pairs, int) or pairs < 0:
+            raise ValueError(f"pairs_used is not a count: {pairs!r}")
+        stats = {"pairs_used": int(pairs), **{key: _finite(stats[key], key) for key in _STATS[1:]}}
         async with LAYOUT_LOCK:
             if if_version is not None and if_version != get_layout_version(self._hass):
                 return {"updated": 0, "restart": [], "stale": True}
@@ -168,15 +184,31 @@ class SextantApi:
                 self._hass, layout, stored, {**stats, "receivers": factors}, auto=auto)
             return {"updated": updated, "restart": restart, "stale": False}
 
-    async def revert_corrections(self, floor: str, *, reason: str, selftest: dict | None = None) -> dict[str, float]:
+    async def revert_corrections(self, floor: str, *, reason: str, selftest: dict | None = None,
+                                 if_version: int | None = None) -> dict[str, float]:
         """Take out the factors an automatic run stored on this floor, and keep why with it: what was removed.
 
-        A proxy left out of calibration keeps its own."""
-        return await calibration.revert_floor_corrections(self._hass, floor, reason, selftest)
+        A proxy left out of calibration keeps its own. Nothing is removed or written, and the answer is {}, when the
+        floor's corrections are not an automatic run's (set by hand since, or taken out already) or the layout is no
+        longer ``if_version``. ``reason`` is at most REASON_MAX characters, and ``selftest`` plain JSON values of at
+        most SELFTEST_MAX characters: anything else is a ValueError."""
+        if not isinstance(reason, str) or len(reason) > REASON_MAX:
+            raise ValueError(f"reason is not a text of at most {REASON_MAX} characters")
+        if selftest is not None:
+            try:
+                if not isinstance(selftest, dict):
+                    raise TypeError
+                text = json.dumps(selftest, allow_nan=False)
+                if len(text) > SELFTEST_MAX:
+                    raise ValueError
+                selftest = json.loads(text)   # the copy that is stored
+            except (TypeError, ValueError, RecursionError):
+                raise ValueError(f"selftest is not plain JSON values of at most {SELFTEST_MAX} characters") from None
+        return await calibration.revert_floor_corrections(self._hass, floor, reason, selftest, if_version)
 
     async def reset_corrections(self, floor: str) -> int:
         """Remove every correction on this floor, the offsets Sextant wrote into Bermuda too: how many."""
-        return await calibration.reset_corrections(self._hass, {"applied": {}}, floor)
+        return await calibration.reset_corrections(self._hass, None, floor)
 
     async def set_auto_flag(self, enabled: bool) -> None:
         """Store whether calibration runs by itself. It starts and stops nothing."""
@@ -208,6 +240,7 @@ class SextantApi:
 
         With the calibrating sensor goes the core's calibration: before it is unloaded the run is ended and its
         window of samples saved, in the store the add-on reads. A window that was not saved is an error like the rest.
+        Only Sextant Calibration gets it, by having a config entry: without one it is a ValueError, and nothing changes.
 
         Each is tried; then the first error is raised. A second call tries the ones that failed again, but Home
         Assistant raises a failed removal's first error on every later call, so that may take a restart."""
@@ -215,6 +248,10 @@ class SextantApi:
         binary = self._hass.data.get("sextant_binary_sensors") or {}
         error = None
         for entity_id in entity_ids:
+            if entity_id == CALIBRATING_ENTITY_ID and not calibration_yielded(self._hass):
+                error = error or ValueError("Sextant Calibration has no config entry: the calibrating sensor and "
+                                            "calibration stay Sextant's, and nothing was changed")
+                continue
             sensors = binary if entity_id in binary else plain
             entity = sensors.pop(entity_id, None)
             try:
@@ -229,6 +266,19 @@ class SextantApi:
                 error = error or err
         if error is not None:
             raise error
+
+
+_STATS = ("pairs_used", "error_factor_before", "error_factor_after")
+
+
+def _finite(value, what: str) -> float:
+    """This number as a float of our own, or a ValueError naming it."""
+    try:
+        if not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(number := float(value)):
+            return number
+    except OverflowError:   # an int too large for a float
+        pass
+    raise ValueError(f"{what} is not a finite number: {value!r}")
 
 
 def _proxy(receiver: dict) -> dict:
@@ -260,15 +310,23 @@ def service(hass, name: str) -> Callable | None:
 
 
 def range_window(hass) -> dict[str, list[float]] | None:
-    """The newest source's samples: none when it fails, and None when no add-on gives any."""
+    """The newest source's samples, checked and as copies: none when it fails or answers anything but
+    {"tx|rx": [finite number, ...]}, and None when no add-on gives any."""
     sources = _registered(hass, "window")
     if not sources:
         return None
     key, snapshot = list(sources.items())[-1]
     try:
         samples = snapshot()
+        if not isinstance(samples, Mapping):
+            raise TypeError("not a mapping")
+        checked = {}
+        for pair, ranges in samples.items():
+            if not isinstance(pair, str) or isinstance(ranges, str) or not isinstance(ranges, Sequence):
+                raise TypeError("not a text to a sequence")
+            checked[pair] = [_finite(metres, "a range") for metres in ranges]
         _failing.discard(key)
-        return samples
+        return checked
     except (Exception, asyncio.CancelledError):  # noqa: BLE001 - as in run_after_cycle
         _say_failed(key, snapshot, "range window source")
         return {}

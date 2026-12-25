@@ -471,3 +471,16 @@ def make_hass(config_dir=None):
 @pytest.fixture
 def hass(tmp_path):
     return make_hass(tmp_path)
+
+
+@pytest.fixture
+def layout_lock(monkeypatch):
+    """A layout lock of the test's own: asyncio ties one that was waited for to that test's event loop."""
+    import asyncio  # noqa: PLC0415
+
+    from sextant import api, calibration, storage  # noqa: PLC0415
+
+    lock = asyncio.Lock()
+    for module in (storage, calibration, api):
+        monkeypatch.setattr(module, "LAYOUT_LOCK", lock)
+    return lock

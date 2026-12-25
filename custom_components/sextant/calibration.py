@@ -27,7 +27,6 @@ hard way: zones all went "unknown" the moment the first corrections landed).
 
 from .const import DOMAIN, INVALID_RANGE_M
 import asyncio
-import copy
 import json
 import logging
 import math
@@ -50,6 +49,7 @@ from .storage import (
     LAYOUT_LOCK,
     get_layout,
     get_layout_for_edit,
+    get_layout_version,
     save_layout,
     load_calib_state,
     load_truth,
@@ -182,14 +182,19 @@ def _token_matches_address(token, address):
         return False
 
 
-async def save_calibration_state(hass) -> None:
+async def save_calibration_state(hass, held: dict | None = None) -> None:
     """Persist the latest solves and the sample window across restarts.
 
     The applied corrections live in bpsdata.txt and always survive; this file
     only keeps the panel's matrix and the rolling window warm so a reboot does
     not blank the display and restart the window from zero.
+
+    ``held`` is the state the caller took before it waited: nothing is written when that is no longer the core's.
     """
-    cal = get_calibration_state(hass)
+    cal = hass.data.get(DOMAIN, {}).get("calibration")
+    # Not a new, empty one: after the hand-over the saved window is the add-on's.
+    if cal is None or (held is not None and not _still_ours(hass, held)):
+        return
     payload = {
         "saved_at": time.time(),
         "results": cal["results"],
@@ -252,6 +257,19 @@ def _find_floor(coords, floor_name):
         if _normalize(floor.get("name")) == _normalize(floor_name):
             return floor
     return None
+
+
+def _still_ours(hass, cal: dict) -> bool:
+    """Whether this state is still the one the core runs on: asked after a wait, which the hand-over to Sextant
+    Calibration (or a reload) can have come in."""
+    from .api import calibration_yielded  # noqa: PLC0415 - it imports us
+
+    return hass.data.get(DOMAIN, {}).get("calibration") is cal and not calibration_yielded(hass)
+
+
+def _admit(hass, cal: dict) -> None:
+    if not _still_ours(hass, cal):
+        raise ValueError("Calibration changed hands while this waited. Nothing was done.")
 
 
 def get_calibration_state(hass) -> dict:
@@ -900,7 +918,7 @@ async def _auto_loop(hass, cal: dict) -> None:
                 last_solve = now
                 try:
                     await _auto_solve_and_apply(hass, cal)
-                    await save_calibration_state(hass)
+                    await save_calibration_state(hass, cal)
                 except Exception as e:
                     _LOGGER.exception("Auto-calibration solve failed")
                     cal["error"] = str(e)
@@ -1114,6 +1132,7 @@ async def start_calibration(hass, floor_name: str, duration: int) -> dict:
     # A finished task object may still be mid-teardown; make sure it is gone
     # before its state fields are reused.
     await _stop_task(cal)
+    _admit(hass, cal)
 
     coords = await _read_coords(hass)
     if not coords:
@@ -1187,12 +1206,15 @@ async def set_auto_calibration(hass, enabled: bool) -> None:
 
     if bool(coords.get("auto_calibration")) != bool(enabled):
         async with LAYOUT_LOCK:
+            _admit(hass, cal)
             # Re-read inside the lock so a concurrent writer is not clobbered.
             coords = await _read_coords(hass) or coords
             coords["auto_calibration"] = bool(enabled)
             await save_layout(hass, coords)
 
+    _admit(hass, cal)
     await _stop_task(cal)
+    _admit(hass, cal)
     if enabled:
         # Deliberately keeps cal["samples"]: a restored or still-warm window
         # means the first solve after enabling has history to work with.
@@ -1419,6 +1441,7 @@ async def apply_corrections(hass, cal: dict, floor_name: str) -> int:
     if not result:
         raise ValueError("No calibration result to apply for this floor.")
     async with LAYOUT_LOCK:
+        _admit(hass, cal)
         return await _apply_result_locked(hass, cal, result)
 
 
@@ -1435,8 +1458,11 @@ async def _apply_result_locked(hass, cal: dict, result: dict) -> int:
     return updated
 
 
-async def reset_corrections(hass, cal: dict, floor_name: str) -> int:
+async def reset_corrections(hass, cal: dict | None, floor_name: str) -> int:
+    """Remove a floor's corrections. ``cal`` is the core's state, or None for an add-on's call."""
     async with LAYOUT_LOCK:
+        if cal is not None:
+            _admit(hass, cal)
         coords = await _read_coords(hass)
         if not coords:
             raise ValueError("No Sextant data saved.")
@@ -1465,15 +1491,21 @@ async def reset_corrections(hass, cal: dict, floor_name: str) -> int:
             if not base:
                 coords.pop("bermuda_offset_base", None)
         floor.pop("calibration", None)
-        cal["applied"].pop(floor.get("name"), None)
+        if cal is not None:
+            cal["applied"].pop(floor.get("name"), None)
 
         await save_layout(hass, coords)
         return removed
 
 
-async def revert_floor_corrections(hass, floor_name: str, reason: str, selftest: dict | None) -> dict[str, float]:
-    """Take out the corrections auto wrote on one floor and save. Returns what was removed."""
+async def revert_floor_corrections(hass, floor_name: str, reason: str, selftest: dict | None,
+                                   if_version: int | None = None) -> dict[str, float]:
+    """Take out the corrections auto wrote on one floor and save. Returns what was removed: nothing, and nothing is
+    written, when the layout is no longer ``if_version`` or the floor's corrections are not auto's to take out.
+    ``selftest`` is kept as it is: the caller's own copy."""
     async with LAYOUT_LOCK:
+        if if_version is not None and if_version != get_layout_version(hass):
+            return {}
         coords = await _read_coords(hass)
         if not coords:
             raise ValueError("No Sextant data saved.")
@@ -1481,8 +1513,10 @@ async def revert_floor_corrections(hass, floor_name: str, reason: str, selftest:
         if floor is None:
             raise ValueError(f'No floor named "{floor_name}".')
 
-        removed = _take_out_corrections(floor, reason, copy.deepcopy(selftest),
-                                        datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        stamp = floor.get("calibration") or {}
+        if stamp.get("auto") is not True or stamp.get("reverted"):
+            return {}   # set by hand since, or taken out already
+        removed = _take_out_corrections(floor, reason, selftest, datetime.now(timezone.utc).isoformat(timespec="seconds"))
         await save_layout(hass, coords)
         _LOGGER.warning("Auto-calibration removed its %d corrections on %s: %s", len(removed), floor.get("name"), reason)
         return dict(removed)   # the stamp keeps the other one
@@ -1556,11 +1590,11 @@ async def async_calibration_action(hass, data: dict) -> dict:
         cal["error"] = None
     elif action == "apply":
         updated = await apply_corrections(hass, cal, data.get("floor") or cal.get("floor"))
-        await save_calibration_state(hass)
+        await save_calibration_state(hass, cal)
         return {"applied": updated, **_status_payload(cal)}
     elif action == "reset":
         removed = await reset_corrections(hass, cal, data.get("floor") or cal.get("floor"))
-        await save_calibration_state(hass)
+        await save_calibration_state(hass, cal)
         return {"reset": removed, **_status_payload(cal)}
     else:
         raise ValueError(f"Unknown action {action!r}")

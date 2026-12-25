@@ -100,7 +100,7 @@ from .storage import (
     save_layout,
 )
 from .const import BERMUDA_FEATURES, BERMUDA_URL, MIN_BERMUDA_FORK
-from .const import ACCURACY_ENTITY_ID, ADDON_CALIBRATION, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
+from .const import ACCURACY_ENTITY_ID, ADDON_CALIBRATION, ADDON_TOYBOX, CALIBRATING_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
 from . import history as history_mod
 from . import habits as habits_mod
 from . import bermuda_source
@@ -10719,7 +10719,7 @@ def _register_calibration_services(hass) -> None:
             await apply_corrections(hass, cal, floor)
         except ValueError as err:
             raise HomeAssistantError(str(err)) from err
-        await save_calibration_state(hass)
+        await save_calibration_state(hass, cal)
 
     async def _reset(call: ServiceCall) -> None:
         if await _yielded(call, "reset_corrections"):
@@ -10730,7 +10730,7 @@ def _register_calibration_services(hass) -> None:
             await reset_corrections(hass, cal, floor)
         except ValueError as err:
             raise HomeAssistantError(str(err)) from err
-        await save_calibration_state(hass)
+        await save_calibration_state(hass, cal)
 
     async def _auto(call: ServiceCall) -> None:
         if await _yielded(call, "set_auto_calibration"):
@@ -11365,7 +11365,7 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
     also drops the loaded modules and returns them. An add-on stays loaded,
     so what it keeps under its own domain is left to it.
     """
-    from .storage import LAYOUT_LOCK  # noqa: PLC0415
+    from .storage import LAYOUT_LOCK, LAYOUT_VERSION  # noqa: PLC0415
     await cycle_recorder.async_close(hass)   # a setup that failed was never unloaded, and its recording is still open
     # Under the layout lock, and with no await inside: a layout save still
     # in flight finishes first, instead of landing on the new code's state.
@@ -11374,6 +11374,7 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
                     and k not in ("sextant_views_registered", "sextant_stop_listeners", "sextant_reloading",
                                   "sextant_reload_blocked", cycle_recorder.LOCK, cycle_recorder.STOPS,
                                   api_mod.AFTER_CYCLE, api_mod.REGISTERED,  # the add-ons stay loaded and register once
+                                  LAYOUT_VERSION,  # and may hold a version from before
                                   "sextant_started_requirements")  # installed only at a restart
                     and not any(k == addon or str(k).startswith(f"{addon}_") for addon in FAMILY[1:])]:
             hass.data.pop(key, None)
@@ -11968,7 +11969,11 @@ async def async_setup(hass, config):
 
         if not api_mod.calibration_yielded(hass):
             await async_restore_calibration_state(hass)
+        if not api_mod.calibration_yielded(hass):
             await async_start_auto_if_enabled(hass)
+        else:
+            # The entry can have come during the restore: what was read is in the store, and is the add-on's.
+            hass.data.get(DOMAIN, {}).pop("calibration", None)
 
         _LOGGER.info("The Sextant integration is fully initialized")
 
@@ -12181,6 +12186,8 @@ async def async_setup_entry(hass, entry):
     async def _hand_over_calibration() -> None:
         try:
             await async_hand_over_calibration(hass)
+            # Its sensor too, as the add-on's release would take it: left loaded, its timer makes the core a state again.
+            await api_mod.SextantApi(hass).release_entities([CALIBRATING_ENTITY_ID])
         except Exception as e:  # noqa: BLE001 - the run has ended; the add-on's release tries the save again
             _LOGGER.warning("Sextant Calibration was added: %s", e)
 
@@ -12214,6 +12221,8 @@ async def async_setup_entry(hass, entry):
 
     # Before the platforms: the sensor platform asks what the add-ons own, and must hear of one removed after that.
     entry.async_on_unload(async_dispatcher_connect(hass, config_entries.SIGNAL_CONFIG_ENTRY_CHANGED, _on_entry_change))
+    if api_mod.calibration_yielded(hass):   # added before this listened: the first set-up may have started a run
+        await _hand_over_calibration()
     # (the sensor platform removes legacy duplicated-name entities as it sets up)
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_update_options))

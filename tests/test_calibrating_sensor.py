@@ -47,7 +47,7 @@ def test_calibrating_pushes_changes_on_its_own_timer(monkeypatch):
     assert writes == [True, False]
 
 
-def _set_up(tmp_path, monkeypatch, *addon):
+def _set_up(tmp_path, monkeypatch, *addon, during_restore=None):
     """What the core makes and starts with these config entries of Sextant Calibration."""
     async def register_panel(_hass, **_kw):
         pass
@@ -55,8 +55,10 @@ def _set_up(tmp_path, monkeypatch, *addon):
     did = []
 
     def noted(name):
-        async def call(_hass):
+        async def call(hass):
             did.append(name)
+            if during_restore and name == "async_restore_calibration_state":
+                during_restore(hass, entries)
         return call
 
     monkeypatch.setattr(sextant.panel_custom, "async_register_panel", register_panel)
@@ -96,3 +98,39 @@ def test_without_a_calibration_entry_the_core_makes_the_sensor_and_resumes(tmp_p
     assert did == ["async_restore_calibration_state", "async_start_auto_if_enabled"]
     asyncio.run(sextant.async_unload_entry(hass, _Entry()))
     assert "sextant_binary_sensors" not in hass.data
+
+
+def test_an_entry_added_during_the_restore_keeps_the_core_from_resuming(tmp_path, monkeypatch):
+    def added(hass, entries):
+        cal_mod.get_calibration_state(hass)["samples"] = {"r0|r1": [8.0]}   # restored so far
+        entries["sextant_calibration"].append(types.SimpleNamespace(entry_id="cal", disabled_by=None))
+
+    hass, _sensors, did = _set_up(tmp_path, monkeypatch, during_restore=added)
+    assert did == ["async_restore_calibration_state"]
+    assert "calibration" not in hass.data["sextant"], "nothing left for an unload to save over the add-on's window"
+    assert "sextant_calibration_state" not in hass._store_backing
+
+
+def test_a_run_started_before_the_core_listened_for_the_entry_is_handed_over(tmp_path, monkeypatch):
+    async def nothing(*_args, **_kw):
+        pass
+
+    monkeypatch.setattr(sextant.panel_custom, "async_register_panel", nothing)
+    entry = _Entry()
+    hass = _full_hass(tmp_path, entry)
+    hass.data["sextant"] = {}
+    entries = hass.config_entries.async_entries
+    hass.config_entries.async_entries = lambda domain, **_kw: (
+        [types.SimpleNamespace(entry_id="cal", state=None, disabled_by=None)] if domain == "sextant_calibration" else entries(domain))
+
+    async def scenario():
+        cal = cal_mod.get_calibration_state(hass)   # as the first set-up left it, the entry added since
+        task = asyncio.create_task(asyncio.sleep(3600))
+        cal.update({"state": "sampling", "mode": "auto", "samples": {"r0|r1": [8.0]}, "task": task})
+        assert await sextant.async_setup_entry(hass, entry) is True
+        assert task.cancelled() and "calibration" not in hass.data["sextant"]
+        assert hass._store_backing["sextant_calibration_state"]["samples"] == {"r0|r1": [8.0]}
+        for running in hass.tasks:
+            running.cancel()
+
+    asyncio.run(scenario())
