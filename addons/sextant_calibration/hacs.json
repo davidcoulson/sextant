@@ -1,0 +1,6 @@
+{
+  "name": "Sextant Calibration",
+  "zip_release": true,
+  "filename": "sextant_calibration.zip",
+  "homeassistant": "2026.10.0"
+}
