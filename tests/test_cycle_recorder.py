@@ -1706,3 +1706,19 @@ def test_an_id_the_recorder_learns_has_an_unchanged_state_recorded_again(tmp_pat
         await recorder.async_close()
 
     asyncio.run(go())
+
+
+def test_the_readers_are_imported_off_the_loop(tmp_path, bermuda, monkeypatch):
+    """Their modules may be read from disk then: in Home Assistant's own start the platforms are not loaded yet."""
+    asked, readers = [], cycle_recorder._readers
+    monkeypatch.setattr(cycle_recorder, "_readers", lambda: asked.append(threading.current_thread()) or readers())
+
+    async def main():
+        hass = _wire(make_hass(tmp_path))
+        hass.async_add_executor_job = lambda fn, *args: hass.loop.run_in_executor(None, fn, *args)
+        hass._store_backing[_WINDOW] = {"until": time.time() + 3600, "max_mb": 100}
+        await cycle_recorder.async_open(hass, "1.2.3")
+        assert len(asked) == 1 and asked[0] is not threading.main_thread()
+        await cycle_recorder.async_close(hass)
+
+    asyncio.run(main())

@@ -7,6 +7,7 @@ import copy
 import gzip
 import json
 import os
+import py_compile
 import re
 import shutil
 import stat
@@ -918,3 +919,17 @@ def test_a_restarted_run_says_where_it_began(recorded, dumped, played, tmp_path)
     _done, out = run_recording(recorded[0], tmp_path / "out.jsonl", "--stores", dumped, "--from", RESTART)
     assert [(line["i"], line["n"]) for line in out if line["k"] == "from"] == [(None, RESTART)]
     assert not [line for line in played[1] if line["k"] == "from"]
+
+
+def test_bytecode_of_an_earlier_edit_is_not_run(recorded, tmp_path):
+    # An edit of the same size in the same second: Python takes the bytecode of the one before for its own.
+    code = _engine_copy(tmp_path)
+    world = code / "sextant" / "world.py"
+    plain = world.read_text()
+    world.write_text(plain + "\nCONTRACT = 98\n")
+    then = world.stat()
+    py_compile.compile(str(world))
+    world.write_text(plain + "\nCONTRACT = 99\n")
+    os.utime(world, ns=(then.st_atime_ns, then.st_mtime_ns))
+    done, _out = run_recording(recorded[0], tmp_path / "out.jsonl", "--code", code)
+    assert "this code reads contract 99" in done.stderr, done.stderr

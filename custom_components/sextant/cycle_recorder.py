@@ -131,12 +131,13 @@ class Recorder:
         # start reads other stores before the layout.
         layout = get_layout(hass) or await storage._layout_store(hass).async_load()
         self._scrubber.add(cycle_log._layout_ids(layout))
+        readers = await hass.async_add_executor_job(_readers)   # it imports modules, which reads files
         started = time.time()
         header = {
             "contract": world.CONTRACT, "sextant": version, "python": platform.python_version(),
             "numpy": np.__version__, "shapely": shapely.__version__, "homeassistant": getattr(ha_const, "__version__", None),
             "tz": hass.config.time_zone, "lat": hass.config.latitude, "lon": hass.config.longitude,
-            "started": started, "until": self.until, "max_mb": self._max_mb, "readers": _readers(),
+            "started": started, "until": self.until, "max_mb": self._max_mb, "readers": readers,
         }
         self.recording = await hass.async_add_executor_job(self._create, hass.config.path(FOLDER), header)
         # No await from here on: nothing can be registered or read between the seeds and the listeners.

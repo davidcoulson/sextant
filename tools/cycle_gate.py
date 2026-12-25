@@ -63,6 +63,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -337,14 +338,17 @@ def _groups(saved: dict) -> dict:
 
 
 def _saved_by(recording: str, code, restart: int, work: str) -> tuple:
-    """What the base has saved before tick `restart`: its folder, and what to say of it with the verdict. The folder is in
-    `work`, wherever the outputs go: nobody asked to keep it."""
+    """What the base has saved before tick `restart`: its folder, what to say of it with the verdict, and its `damage` lines,
+    for an answer that is damaged shows only to a run that asks for it. The folder is in `work`, wherever the outputs go:
+    nobody asked to keep it."""
     folder = tempfile.mkdtemp(prefix="restart_", dir=work)
     stores = os.path.join(folder, "stores")
     ((played, ended),) = _run([("base up to the restart", code, os.path.join(folder, "before.jsonl"),
                                 [recording, "--ticks", str(restart - 1), "--dump-stores", stores])], work)
     if int(played) < restart - 1:
         raise Refused(f"--restart-at {restart}: the recording ends before that")
+    with open(os.path.join(folder, "before.jsonl"), encoding="utf-8") as f:
+        damage = [line for line in map(json.loads, f) if line["k"] == "damage"]
     state = Path(stores, f"{STORES['store.runtime']}.json")
     if not state.exists():
         raise Refused(f"--restart-at {restart}: the base had saved no state by then, so there is nothing to restore")
@@ -359,13 +363,31 @@ def _saved_by(recording: str, code, restart: int, work: str) -> tuple:
     if ended == 3:
         said.append(f"ENGINE ERRORS in the base's run up to tick {restart}, or ticks its code does not have: "
                     "it may have saved less than it should, and both sides restored that.")
-    return stores, said
+    return stores, said, damage
 
 
-def _run_both(recording: str, codes, options, folder: str, work: str) -> list:
-    """Play the recording on both sides, and give back the two outputs."""
+def _export(paths, folder: str) -> None:
+    """Copy those of `paths` that are there into `folder`, each in its place whole: another gate may be writing to it too."""
+    for path in paths:
+        if os.path.exists(path):
+            fd, new = tempfile.mkstemp(dir=folder, suffix=".new")   # its owner's alone, and a name of its own
+            try:
+                with os.fdopen(fd, "wb") as to, open(path, "rb") as f:
+                    shutil.copyfileobj(f, to)
+                os.replace(new, os.path.join(folder, os.path.basename(path)))
+            finally:
+                if os.path.exists(new):
+                    os.unlink(new)
+
+
+def _outputs(recording: str, folder: str) -> list:
     name = Path(recording).resolve().name
-    outputs = [os.path.join(folder, f"{name}-{side}.jsonl") for side in SIDES]
+    return [os.path.join(folder, f"{name}-{side}.jsonl") for side in SIDES]
+
+
+def _run_both(recording: str, codes, options, work: str) -> list:
+    """Play the recording on both sides, and give back the two outputs."""
+    outputs = _outputs(recording, work)
     # Only the base has to get back all that was saved: a head that does not is what the comparison is to find.
     must = {"base": ["--must-restore"]} if "--stores" in options else {}
     played = _run([(side, code, out, [recording, *options, *must.get(side, [])]) for side, code, out in zip(SIDES, codes, outputs)], work)
@@ -379,18 +401,24 @@ def gate(args, work: str) -> int:
         raise Refused("--out: two recordings have the same name, and so would their outputs")
     if args.out and any(Path(args.out).resolve().is_relative_to(Path(recording).resolve()) for recording in args.recordings):
         raise Refused("--out is inside a recording")
-    folder = args.out or work
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    if args.out:
+        os.makedirs(args.out, mode=0o700, exist_ok=True)
     codes = [None if args.self else _base_code(args.base, work), None]
     options = [] if args.ticks is None else ["--ticks", str(args.ticks)]
     results, excused, left_out, beside = set(), Counter(), 0, []
     for recording in args.recordings:
         print(f"== {recording}", flush=True)
-        restart, saved = [], []
+        restart, saved, damage = [], [], []
         if args.restart_at is not None:
-            stores, saved = _saved_by(recording, codes[0], args.restart_at, work)
+            stores, saved, damage = _saved_by(recording, codes[0], args.restart_at, work)
             restart = ["--stores", stores, "--from", str(args.restart_at)]
-        found = Comparison(_run_both(recording, codes, [*options, *restart], folder, work), args.allow, strict=args.self)
+        try:
+            outputs = _run_both(recording, codes, [*options, *restart], work)
+        finally:   # also with no verdict, or when stopped: they are what one looks at then
+            if args.out:
+                _export([path for out in _outputs(recording, work) for path in (out, f"{out}.screen")], args.out)
+        found = Comparison(outputs, args.allow, strict=args.self)
+        found.damage.update((line["what"], line) for line in damage)
         if lost := [line for line in found.damage.values() if not line["last"]]:
             raise Refused("the recording is " + " ".join(map(damaged, lost)))
         if not (found.kinds.keys() | found.left_out.keys()) - {*QUESTIONS, "unknown"}:

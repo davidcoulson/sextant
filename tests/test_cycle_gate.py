@@ -358,11 +358,14 @@ def test_only_the_runner_s_own_line_is_an_absent_tick(tmp_path):
         assert found.code() == 1 and found.excused == {"absent *": [0, 0]} and found.errors
 
 
-def test_both_runs_go_at_once_and_one_that_fails_stops_the_other(versions, recorded):  # noqa: F811
-    began = time.monotonic()
-    done = versions(base="\n__import__('time').sleep(100)\n", head="\nraise SystemExit(7)\n")(recorded[0])
+def test_both_runs_go_at_once_and_one_that_fails_stops_the_other(versions, recorded, tmp_path):  # noqa: F811
+    # The head fails only once the base is under way, and the base never ends by itself: were they not at once, or the
+    # base not stopped, the gate would not come back (_python's timeout is against that alone).
+    under_way = str(tmp_path / "under_way")
+    base = f"\nopen({under_way!r}, 'w').close()\nwhile True: __import__('time').sleep(1)\n"
+    head = f"\nwhile not __import__('os').path.exists({under_way!r}): __import__('time').sleep(0.05)\nraise SystemExit(7)\n"
+    done = versions(base=base, head=head)(recorded[0])
     assert done.returncode == 4 and "the head run failed (exit 7)" in done.stderr, done.stdout + done.stderr
-    assert time.monotonic() - began < 60
 
 
 @pytest.mark.parametrize("how, args, running_when", [
@@ -380,6 +383,22 @@ def test_a_gate_that_is_stopped_takes_its_runs_and_their_files_with_it(versions,
     assert list(gate.work.glob(running_when))
     running.send_signal(how)
     assert running.wait(30) == 128 + how and not list(gate.work.iterdir())
+
+
+def test_out_gets_the_outputs_only_from_the_gate_s_own_folder_also_when_it_is_stopped(versions, recorded, tmp_path):  # noqa: F811
+    # Two gates may have one --out: what a run writes and what is compared are each gate's own.
+    gate, kept = versions(base="\n__import__('time').sleep(100)\n"), tmp_path / "kept"
+    running = subprocess.Popen([sys.executable, gate.repo / "tools" / "cycle_gate.py", "--base", "HEAD", recorded[0], "--out", kept],
+                               env={**os.environ, "TMPDIR": str(gate.work)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ended = time.monotonic() + 60
+    while not list(gate.work.glob("*/*-head.jsonl")) and time.monotonic() < ended:
+        time.sleep(0.05)
+    assert list(gate.work.glob("*/*-head.jsonl")) and not list(kept.iterdir())
+    running.send_signal(signal.SIGTERM)
+    assert running.wait(30) == 128 + signal.SIGTERM and not list(gate.work.iterdir())
+    name = recorded[0].name
+    assert {f"{name}-head.jsonl", f"{name}-head.jsonl.screen", f"{name}-base.jsonl.screen"} <= {path.name for path in kept.iterdir()}
+    assert not list(kept.glob("*.new")) and {stat.S_IMODE(path.stat().st_mode) for path in kept.iterdir()} == {0o600}
 
 
 def test_two_recordings_in_one_command(versions, recorded, tmp_path):  # noqa: F811
@@ -681,3 +700,21 @@ def test_an_engine_error_before_the_restart_is_said_with_the_verdict(versions, r
     done = versions(base=early)(recorded[0], "--restart-at", 40, "--ticks", 41)
     assert done.returncode == 0, done.stdout + done.stderr
     assert "ENGINE ERRORS in the base's run up to tick 40" in done.stdout and "Robin" not in done.stdout + done.stderr
+
+
+def test_damage_only_the_base_s_run_up_to_the_restart_comes_by_gives_no_verdict(versions, recorded, tmp_path):  # noqa: F811
+    recording = shutil.copytree(recorded[0], tmp_path / "rec")
+    (path,) = recording.glob("*.jsonl.*")
+    texts = unpacked(path).splitlines(keepends=True)
+    lines = [json.loads(text) for text in texts]
+    reads = {}   # name and arguments -> where its answers are
+    for at, line in enumerate(lines):
+        if line["k"] == "read":
+            reads.setdefault((line["n"], json.dumps(line["a"])), []).append(at)
+    # An answer of the first cycles that a later one takes the place of long before the restart.
+    broken = next(at for of_one in reads.values() for at, after in zip(of_one, of_one[1:])
+                  if lines[at]["n"] == "bermuda.async_get_readings" and 4 < (lines[at]["i"] or 0) < 20 and lines[after]["v"] != {"same": True})
+    texts[broken] = texts[broken].replace('"v":{', '"v":{{', 1)
+    path.write_bytes((cycle_log.zstd if path.suffix == ".zst" else gzip).compress("".join(texts).encode()))
+    done = versions()(recording, "--restart-at", 40, "--ticks", 50)
+    assert done.returncode == 4 and "an answer of bermuda.async_get_readings" in done.stderr, done.stdout + done.stderr

@@ -1019,6 +1019,7 @@ def test_whether_an_id_is_taken_is_read_through_the_door(monkeypatch):
 
 
 def test_the_number_of_devices_is_read_through_the_door(monkeypatch):
+    monkeypatch.setattr(sextant.time, "monotonic", lambda: 1000.0)   # the cache is kept for a minute, however long this takes
     calls = []
     monkeypatch.setattr(sextant, "_wifi_access_points_uncached", lambda *a: calls.append(1) or {})
     monkeypatch.setattr(sextant, "get_layout_version", lambda hass: 1)
