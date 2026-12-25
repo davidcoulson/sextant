@@ -173,7 +173,7 @@ def test_an_old_or_unreadable_file_and_a_failed_save_do_no_harm(tmp_path, monkey
     hass._store_raise_on_load.add("sextant_calibration_state")
     run(calibration.restore(hass))
     assert "starting cold" in caplog.text
-    calibration.get_state(hass)["results"] = {"F": object()}   # not JSON
+    calibration.get_state(hass)["results"] = {"F": {"matrix": object()}}   # not JSON
     run(calibration.save(hass))
     assert "Could not persist calibration state" in caplog.text
 

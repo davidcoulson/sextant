@@ -53,6 +53,13 @@ def _drop(house):
         house.entry.on_unload.pop()()
 
 
+def _solved(house, cal):
+    """A result for F that can be applied: r2 reads long."""
+    cal["results"]["F"] = {"floor": "F", "receivers": {"r2": 0.8}, "pairs_used": 20,
+                           "error_factor_before": 1.3, "error_factor_after": 1.1}
+    cal["appliable"] = {"F": house.api.proxies()["version"]}
+
+
 def _registered(hass):
     return [name for name in COMMANDS if api.command(hass, name)] + [name for name in SERVICES if api.service(hass, name)]
 
@@ -82,8 +89,7 @@ def test_setup_answers_both_commands_all_five_services_and_the_window(tmp_path):
         assert cal["mode"] == "auto"
         await _call(hass, "set_auto_calibration", enabled=False)
         assert cal["mode"] == "off"
-        cal["results"]["F"] = {"floor": "F", "receivers": {"r2": 0.8}, "pairs_used": 20,
-                               "error_factor_before": 1.3, "error_factor_after": 1.1}
+        _solved(house, cal)
         await _call(hass, "apply_corrections", floor="F")
         assert house.api.proxies()["floors"]["F"]["proxies"]["r2"]["correction"] == 0.8
         await _call(hass, "reset_corrections", floor="F")
@@ -114,8 +120,11 @@ def test_unload_stops_the_run_saves_the_window_and_takes_every_registration_back
         cal = await _set_up(house)
         cal["samples"].update(SAMPLES)
         assert _runs() == [cal["task"]]
+        task = cal["task"]
         await _unload(house)
-        assert steps == [([], None, [], "off")]   # all of it before the platform goes
+        # Nothing before the platform has gone: one that cannot be unloaded leaves the add-on at work.
+        assert steps == [([*COMMANDS, *SERVICES], SAMPLES, [task], "auto")]
+        assert _registered(hass) == [] and api.range_window(hass) is None and _runs() == []
         assert hass._store_backing[STORE_KEY]["samples"] == SAMPLES
         assert DOMAIN not in hass.data and house.listeners == {}
         assert house.api.proxies()["auto_calibration"] is True   # still the user's setting
@@ -135,7 +144,11 @@ def test_a_setup_that_fails_at_the_platform_leaves_no_run_and_no_registration(tm
 
     async def fail(entry, platforms):
         house.platforms.extend(platforms)
-        await _call(hass, "set_auto_calibration", enabled=True)   # one that comes meanwhile
+        for name, data in (("set_auto_calibration", {"enabled": True}), ("start_calibration", {"floor": "F"})):
+            with pytest.raises(HomeAssistantError, match="starting or stopping"):   # one that comes meanwhile
+                await _call(hass, name, **data)
+        with pytest.raises(ValueError, match="starting or stopping"):
+            await api.command(hass, COMMANDS[1])(hass, {"action": "solve", "floor": "F"})
         await asyncio.sleep(0)
 
     async def scenario():
@@ -146,21 +159,159 @@ def test_a_setup_that_fails_at_the_platform_leaves_no_run_and_no_registration(tm
         _drop(house)
         assert house.listeners == {}
         hass.config_entries.async_forward_entry_setups = forward
-        assert (await _set_up(house))["mode"] == "auto"
+        assert house.api.proxies()["auto_calibration"] is False   # the refused call changed nothing
+        assert (await _set_up(house))["mode"] == "off"
         await _unload(house)
     run(scenario())
 
 
-def test_a_core_that_goes_away_during_setup_is_waited_for(tmp_path, monkeypatch):
+@pytest.mark.parametrize("meanwhile", ["gone", "another interface"])
+def test_a_core_that_goes_away_during_setup_is_waited_for_and_nothing_is_left(tmp_path, monkeypatch, meanwhile):
     house = _placed(tmp_path)
+    hass, restore = house.hass, calibration.restore
+    hass._store_backing[STORE_KEY] = {"saved_at": calibration.time.time(), "samples": SAMPLES}
 
-    async def goes(hass):
-        hass.data["sextant"].pop("api")
+    async def changes(hass):
+        await restore(hass)
+        if meanwhile == "gone":
+            hass.data["sextant"].pop("api")
+        else:
+            house.api.interface = 2
 
-    monkeypatch.setattr(calibration, "restore", goes)
-    with pytest.raises(ConfigEntryNotReady):
+    with monkeypatch.context() as patch:
+        patch.setattr(calibration, "restore", changes)
+        with pytest.raises(ConfigEntryNotReady):
+            run(_set_up(house))
+    # No state either: the next try would read the saved window into the one from this try.
+    assert house.platforms == _registered(hass) == [] and DOMAIN not in hass.data
+
+
+def test_a_setup_that_is_cancelled_leaves_nothing_behind(tmp_path):
+    house = _placed(tmp_path, auto=True)
+    hass = house.hass
+
+    async def never(entry, platforms):
+        house.platforms.extend(platforms)
+        entry.runtime_data = "ready"
+        await asyncio.Event().wait()
+
+    async def scenario():
+        hass.config_entries.async_forward_entry_setups = never
+        setting_up = asyncio.create_task(addon.async_setup_entry(hass, house.entry))
+        await asyncio.sleep(0.01)
+        assert len(_registered(hass)) == 7 and DOMAIN in hass.data
+        setting_up.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await setting_up
+        assert _runs() == _registered(hass) == house.platforms == [] and DOMAIN not in hass.data
+        assert api.range_window(hass) is None
+    run(scenario())
+
+
+def test_a_registration_the_core_refuses_takes_the_earlier_ones_back(tmp_path):
+    house = _placed(tmp_path)
+    register = house.api.register_service
+
+    def refuse(name, handler):
+        if name == "reset_corrections":
+            raise ValueError("not yours")
+        return register(name, handler)
+
+    house.api.register_service = refuse
+    with pytest.raises(ValueError, match="not yours"):
         run(_set_up(house))
-    assert house.platforms == []
+    assert _registered(house.hass) == house.platforms == [] and DOMAIN not in house.hass.data
+
+
+def test_a_call_during_or_after_an_unload_is_refused_and_changes_nothing(tmp_path):
+    house = _placed(tmp_path)
+    hass, during = house.hass, []
+
+    async def scenario():
+        cal = await _set_up(house)
+        cal["samples"].update(SAMPLES)
+        _solved(house, cal)
+        act, before = api.command(hass, COMMANDS[1]), house.api.proxies()
+        held = {name: api.service(hass, name) for name in SERVICES}   # as a call that is on its way holds them
+
+        async def refused():
+            for name, data in (("set_auto_calibration", {"enabled": True}), ("apply_corrections", {"floor": "F"}),
+                               ("reset_corrections", {"floor": "F"}), ("start_calibration", {"floor": "F"})):
+                with pytest.raises(HomeAssistantError, match="starting or stopping"):
+                    await held[name](types.SimpleNamespace(data=data))
+            with pytest.raises(ValueError, match="starting or stopping"):
+                await act(hass, {"action": "auto", "enabled": True})
+
+        store = calibration._store(hass)
+        save = store.async_save
+
+        async def slow(payload):
+            during.append(_registered(hass))
+            await refused()
+            await save(payload)
+
+        store.async_save = slow
+        await _unload(house)
+        assert during == [[]]   # taken out of the core before the shutdown waits and saves
+        await refused()
+        assert house.api.proxies() == before and _runs() == [] and DOMAIN not in hass.data
+    run(scenario())
+
+
+def test_an_apply_in_flight_at_an_unload_is_finished_and_its_window_is_the_one_saved(tmp_path):
+    house = _placed(tmp_path)
+    hass = house.hass
+
+    async def scenario():
+        cal = await _set_up(house)
+        cal["samples"].update(SAMPLES)
+        _solved(house, cal)
+        pushed = asyncio.Event()
+
+        async def to_bermuda(floor, factors, **kw):
+            await pushed.wait()   # as behind the core's layout lock
+            return {"updated": 1, "restart": ["r2"], "stale": False}
+
+        house.api.apply_corrections = to_bermuda
+        applying = asyncio.create_task(_call(hass, "apply_corrections", floor="F"))
+        await asyncio.sleep(0)
+        unloading = asyncio.create_task(_unload(house))
+        await asyncio.sleep(0.01)
+        assert not unloading.done()
+        pushed.set()
+        await applying
+        await unloading
+        saved = hass._store_backing[STORE_KEY]
+        assert len(saved["samples"]) == 16 and not [pair for pair in saved["samples"] if pair.endswith("|r2")]
+        assert saved["applied"] == {"F": {"r2": 0.8}} and DOMAIN not in hass.data
+    run(scenario())
+
+
+@pytest.mark.parametrize("how", ["refuses", "raises"])
+def test_a_platform_that_will_not_unload_leaves_the_add_on_at_work(tmp_path, how):
+    house = _placed(tmp_path, auto=True)
+    hass = house.hass
+
+    async def stuck(entry, platforms):
+        if how == "raises":
+            raise RuntimeError("stuck")
+        return False
+
+    async def scenario():
+        cal = await _set_up(house)
+        task = cal["task"]
+        unload_platforms, hass.config_entries.async_unload_platforms = hass.config_entries.async_unload_platforms, stuck
+        if how == "raises":
+            with pytest.raises(RuntimeError):
+                await addon.async_unload_entry(hass, house.entry)
+        else:
+            assert await addon.async_unload_entry(hass, house.entry) is False
+        assert len(_registered(hass)) == 7 and _runs() == [task] and hass.data[DOMAIN] is cal
+        await _call(hass, "set_auto_calibration", enabled=False)   # and it still answers
+        assert cal["mode"] == "off" and house.api.proxies()["auto_calibration"] is False
+        hass.config_entries.async_unload_platforms = unload_platforms
+        await _unload(house)
+    run(scenario())
 
 
 def test_auto_starts_at_setup_when_the_layout_says_so_and_a_failure_there_does_not_fail_setup(tmp_path, caplog):
@@ -196,7 +347,7 @@ def _restarted(tmp_path, *, saved=True):
 async def _cycle(house):
     api.run_after_cycle(house.hass)
     await asyncio.sleep(0.01)
-    return len(house.hass.data[api.AFTER_CYCLE])
+    return len(house.hass.data.get(api.AFTER_CYCLE, ()))
 
 
 def test_after_a_restart_auto_starts_once_when_the_core_has_read_its_layout(tmp_path):
@@ -237,7 +388,7 @@ def test_an_unload_while_it_waits_for_the_layout_ends_the_wait(tmp_path, caplog)
     hass, unload_platforms = house.hass, house.hass.config_entries.async_unload_platforms
 
     async def unload(entry, platforms):
-        assert await _cycle(house) == 0   # gone before the platform is
+        assert await _cycle(house) == 0   # a cycle that comes meanwhile ends the wait: auto starts, and the unload stops it
         return await unload_platforms(entry, platforms)
 
     hass.config_entries.async_unload_platforms = unload
@@ -264,6 +415,41 @@ def test_a_resume_after_a_restart_that_fails_is_only_logged(tmp_path, caplog):
         assert await _cycle(house) == 0 and cal["mode"] == "off"
     run(scenario())
     assert [r.levelname for r in caplog.records] == ["WARNING"] and "disk full" in caplog.text
+
+
+@pytest.mark.parametrize("asked_again_by", ["the next cycle", "the core's next load"])
+def test_a_core_that_goes_away_before_the_resume_reads_it_is_asked_again_and_auto_starts_once(tmp_path, caplog, asked_again_by):
+    house, tasks = _restarted(tmp_path), []
+    hass = house.hass
+    house.entry.async_create_background_task = lambda hass, coro, name: tasks.append(asyncio.ensure_future(coro))
+
+    async def scenario():
+        cal = await _set_up(house)
+        await st.load_layout(hass)
+        api.run_after_cycle(hass)                 # the first cycle with the layout: the resume is on its way,
+        core = hass.data["sextant"].pop("api")    # and the core goes away before it has read anything
+        await asyncio.gather(*tasks)
+        assert cal["mode"] == "off"
+        hass.data["sextant"]["api"] = core
+        if asked_again_by == "the next cycle":
+            api.run_after_cycle(hass)
+        else:
+            hass.data.pop(api.AFTER_CYCLE)        # a reload of the core forgets who waited
+            house.listeners["hot_reload"](types.SimpleNamespace(data={"domain": "sextant"}))
+        await asyncio.gather(*tasks)
+        assert cal["mode"] == "auto" and _runs() == [cal["task"]]
+        task = cal["task"]
+        # Once: the user's cancel is not undone by a later cycle or load.
+        await _call(hass, "cancel_calibration")
+        await _call(hass, "set_auto_calibration", enabled=True)
+        task = cal["task"]
+        house.listeners["hot_reload"](types.SimpleNamespace(data={"domain": "sextant"}))
+        assert await _cycle(house) == 0
+        await asyncio.gather(*tasks)
+        assert cal["task"] is task and _runs() == [task] and house.reloads == []
+        await _unload(house)
+    run(scenario())
+    assert caplog.records == []
 
 
 def test_a_manual_run_started_before_the_first_cycle_is_left_alone(tmp_path):

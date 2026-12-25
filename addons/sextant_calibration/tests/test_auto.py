@@ -1,5 +1,6 @@
 """Judging a solve, auto mode and the actions (calibration.py), on the core's real interface."""
 import asyncio
+import copy
 import types
 
 import pytest
@@ -64,8 +65,83 @@ def _clock(monkeypatch, module=calibration):
         now[0] += seconds
         await real_sleep(0)
     monkeypatch.setattr(module, "time", types.SimpleNamespace(time=lambda: now[0]))
-    monkeypatch.setattr(module, "asyncio", types.SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError))
+    monkeypatch.setattr(module, "asyncio", types.SimpleNamespace(**{**vars(asyncio), "sleep": sleep}))
     return slept
+
+
+def _appliable(cal):
+    return calibration.status(cal)["appliable"]
+
+
+def _bermuda(monkeypatch):
+    """Offsets go to a Bermuda that takes them: each push."""
+    pushes = []
+    monkeypatch.setattr(sextant.bermuda_source, "async_get_rssi_offsets", lambda hass: {"attenuation": 3.0, "offsets": {}})
+    monkeypatch.setattr(sextant.bermuda_source, "async_get_scanner_addresses_by_slug", lambda hass: ADDR)
+    monkeypatch.setattr(sextant.bermuda_source, "async_set_rssi_offsets", lambda hass, offsets: pushes.append(dict(offsets)))
+    return pushes
+
+
+SOLVE = {"action": "solve", "floor": "F"}
+
+
+# --- a result is applied once ---------------------------------------------------
+
+def test_a_result_is_pushed_to_bermuda_once(tmp_path, monkeypatch):
+    hass, cal = sampled(tmp_path, monkeypatch, target="bermuda")
+    pushes = _bermuda(monkeypatch)
+    run(calibration.action(hass, SOLVE))
+    assert _appliable(cal) == ["F"]
+
+    async def two_clicks():
+        return await asyncio.gather(calibration.apply(hass, "F"), calibration.apply(hass, " f "), return_exceptions=True)
+    first, second = run(two_clicks())
+    assert first > 0 and "solve again" in str(second)
+    with pytest.raises(ValueError, match="applied already.*solve again"):
+        run(calibration.action(hass, {"action": "apply", "floor": "F"}))
+    assert len(pushes) == 1 and _appliable(cal) == [] and "F" in cal["results"]   # still shown
+
+
+def test_what_auto_applied_is_not_offered_again_and_what_it_held_back_is(tmp_path, monkeypatch):
+    hass, cal = sampled(tmp_path, monkeypatch)
+    _says(monkeypatch, {**NONE_IN_PLACE, "new_m": 2.4})
+    run(calibration.auto_solve_and_apply(hass, cal))
+    assert cal["auto_decisions"]["F"]["action"] == "hold" and _appliable(cal) == ["F"]   # "Apply anyway" is the user's
+    _says(monkeypatch, NONE_IN_PLACE)
+    run(calibration.auto_solve_and_apply(hass, cal))
+    assert cal["auto_decisions"]["F"]["action"] == "apply" and _appliable(cal) == []
+    before = _floor(hass)["calibration"]["applied_at"]
+    with pytest.raises(ValueError, match="solve again"):
+        run(calibration.apply(hass, "F"))
+    assert _floor(hass)["calibration"]["applied_at"] == before
+
+
+def test_a_manual_apply_is_refused_when_the_layout_moved_on_when_it_was_refused_and_after_a_restart(tmp_path, monkeypatch):
+    hass, cal = sampled(tmp_path, monkeypatch)
+    run(calibration.action(hass, SOLVE))
+    _change(hass, lambda layout: layout["floor"][0]["receivers"][0]["cords"].update(x=150))
+    with pytest.raises(ValueError, match="layout changed.*solve again"):
+        run(calibration.apply(hass, "F"))
+    assert set(_corrections(hass).values()) == {None} and cal["applied"] == {} and _appliable(cal) == []
+
+    run(calibration.action(hass, SOLVE))
+    with monkeypatch.context() as patch:
+        async def refuse(floor, factors, **kw):
+            raise ValueError("not these")
+        patch.setattr(sextant.api.get(hass), "apply_corrections", refuse)
+        with pytest.raises(ValueError, match="not these"):
+            run(calibration.apply(hass, "F"))
+    assert _appliable(cal) == []
+
+    run(calibration.action(hass, SOLVE))
+    run(calibration.save(hass))
+    hass.data.pop("sextant_calibration")
+    again = calibration.get_state(hass)
+    run(calibration.restore(hass))
+    assert "F" in again["results"] and _appliable(again) == []
+    with pytest.raises(ValueError, match="solve again"):
+        run(calibration.apply(hass, "F"))
+    assert set(_corrections(hass).values()) == {None}
 
 
 # --- auto ---------------------------------------------------------------------
@@ -83,7 +159,7 @@ def test_auto_holds_when_the_layout_moved_on_during_the_solve(tmp_path, monkeypa
     run(calibration.auto_solve_and_apply(hass, cal))
     assert cal["auto_decisions"]["F"]["action"] == "hold" and "layout changed" in cal["auto_decisions"]["F"]["reason"]
     assert all("correction" not in r for r in st.get_layout(hass)["floor"][0]["receivers"])
-    assert cal["applied"] == {}
+    assert cal["applied"] == {} and _appliable(cal) == []   # nor by hand: it was solved for a layout that is gone
 
 
 def test_windows_of_proxies_pushed_to_bermuda_start_over(tmp_path, monkeypatch):
@@ -385,6 +461,7 @@ def test_a_manual_run_samples_solves_and_saves(tmp_path, monkeypatch):
     run(scenario())
     assert names == ["sextant_calibration run"] and slept == [40, 40]   # stock Bermuda's dump: four times further apart
     assert (cal["state"], cal["mode"], cal["error"]) == ("done", "off", None) and "F" in cal["results"]
+    assert _appliable(cal) == ["F"]
     assert "F" in hass._store_backing["sextant_calibration_state"]["results"]
 
 
@@ -428,8 +505,7 @@ def test_auto_waits_for_its_window_and_for_the_core(tmp_path, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         run(calibration._auto_loop(hass, cal))
     assert errors[:4] == [None, "Bermuda sampling failing: no answer", "Bermuda sampling failing: no answer", None]
-    assert solved == [360, 1260]
-    assert "sextant_calibration_state" in hass._store_backing
+    assert solved == [360, 1260]   # each floor's solve saves (auto_solve_and_apply)
 
 
 def test_auto_goes_on_after_a_failed_solve(tmp_path, monkeypatch):
@@ -475,6 +551,8 @@ def test_every_action_answers_as_the_core_s_does(tmp_path, monkeypatch):
     for hass in (mine, theirs):
         _no_tasks(hass)
 
+    offered = []
+
     def both(**msg):
         answers = []
         for act, hass in ((calibration.action, mine), (core_cal.async_calibration_action, theirs)):
@@ -482,6 +560,8 @@ def test_every_action_answers_as_the_core_s_does(tmp_path, monkeypatch):
                 answers.append(_without_times(run(act(hass, dict(msg)))))
             except ValueError as err:
                 answers.append(str(err))
+        # The add-on's own: which results can still be applied. The core applies any result, any number of times.
+        offered.append(answers[0].pop("appliable") if isinstance(answers[0], dict) else None)
         assert answers[0] == answers[1], msg
         layouts = [st.get_layout_for_edit(hass) for hass in (mine, theirs)]
         for floor in (f for lay in layouts for f in lay["floor"] if "calibration" in f):
@@ -492,6 +572,7 @@ def test_every_action_answers_as_the_core_s_does(tmp_path, monkeypatch):
     assert both(action="apply", floor="F") == "No calibration result to apply for this floor."
     assert both(action="solve", floor="F")["results"]["F"]["selftest"]["solved"] == 5
     assert both(action="apply", floor=" f ")["applied"] == 5
+    assert offered == [None, ["F"], []]
     assert my_cal["applied"] == their_cal["applied"] and set(my_cal["applied"]) == {"F"}
     assert both(action="solve", floor=" f ")["results"][" f "]["selftest"]["current_m"] is not None
     assert both(action="reset", floor=" f ")["reset"] == 5
@@ -519,6 +600,7 @@ def test_every_action_answers_as_the_core_s_does(tmp_path, monkeypatch):
     assert both(action="start", floor="F") == "The floor has no scale; set it before calibrating."
     my_cal["results"]["Old"] = {**my_cal["results"]["F"], "floor": "Old"}
     their_cal["results"]["Old"] = {**their_cal["results"]["F"], "floor": "Old"}
+    my_cal["appliable"]["Old"] = sextant.api.get(mine).proxies()["version"]   # the add-on applies only a result it solved
     assert both(action="apply", floor="Old") == 'Floor "Old" no longer exists.'
 
 
@@ -537,26 +619,21 @@ def test_the_actions_refuse_without_a_layout_or_the_core(tmp_path):
             run(calibration.action(hass, msg))
 
 
-def test_an_action_that_outlives_its_state_starts_nothing(tmp_path, monkeypatch):
-    """The add-on is unloaded while a click still waits for the old run to end or for the layout."""
+def test_an_action_after_a_shutdown_or_on_another_state_does_nothing(tmp_path, monkeypatch):
+    """The add-on was unloaded, and a call still comes."""
     hass, cal = sampled(tmp_path, monkeypatch)
     names = _background(hass)
-    api = sextant.api.get(hass)
-
-    async def unloaded_meanwhile(enabled):
-        hass.data.pop("sextant_calibration", None)
-    monkeypatch.setattr(api, "set_auto_flag", unloaded_meanwhile)
-    with pytest.raises(ValueError, match="Calibration changed hands"):
-        run(calibration.set_auto(hass, True))
-    hass.data["sextant_calibration"] = cal
-
-    async def gone(cal):
-        hass.data.pop("sextant_calibration", None)
-    monkeypatch.setattr(calibration, "_stop_task", gone)
-    with pytest.raises(ValueError, match="Calibration changed hands"):
-        run(calibration.start(hass, "F", 60))
-    assert names == [] and cal["state"] == "idle"
+    cal["results"]["F"], cal["appliable"] = {"floor": "F", "receivers": {"r2": 0.8}}, {"F": sextant.api.get(hass).proxies()["version"]}
+    run(calibration.shutdown(hass))
+    before = copy.deepcopy(st.get_layout(hass))
+    for msg in ({"action": "start", "floor": "F"}, {"action": "auto", "enabled": True}, {"action": "cancel"},
+                {"action": "apply", "floor": "F"}, {"action": "reset", "floor": "F"}):
+        with pytest.raises(ValueError, match="starting or stopping"):
+            run(calibration.action(hass, msg))
+    assert names == [] and cal["state"] == "idle" and st.get_layout(hass) == before   # the saved auto flag too
     # Nor does it write over the window of the state that came after it.
+    hass._store_backing.clear()
+    hass.data.pop("sextant_calibration")
     calibration.get_state(hass)
     run(calibration.save(hass, cal))
     assert "sextant_calibration_state" not in hass._store_backing
@@ -613,49 +690,142 @@ def test_a_shutdown_overlapping_an_auto_on_leaves_no_run(tmp_path, monkeypatch, 
         await asyncio.gather(*(reversed(calls) if shutdown_first else calls), return_exceptions=True)
         assert _runs() == [] and (cal["state"], cal["mode"]) == ("idle", "off")
         # One that comes only now, before the state is dropped, starts nothing either.
-        with pytest.raises(ValueError, match="Calibration changed hands"):
+        with pytest.raises(ValueError, match="starting or stopping"):
             await calibration.set_auto(hass, True)
-        with pytest.raises(ValueError, match="Calibration changed hands"):
+        with pytest.raises(ValueError, match="starting or stopping"):
             await calibration.start(hass, "F", 60)
         assert _runs() == []
     run(scenario())
 
 
-def test_a_shutdown_during_an_auto_on_s_save_leaves_no_run(tmp_path, monkeypatch):
+def test_a_shutdown_during_an_auto_on_s_save_lets_it_finish_and_leaves_no_run(tmp_path, monkeypatch):
     hass, cal = sampled(tmp_path, monkeypatch)
     _background(hass)
+    api = sextant.api.get(hass)
+    write = api.set_auto_flag
 
     async def scenario():
         written = asyncio.Event()
 
         async def slow(enabled):
             await written.wait()
-        monkeypatch.setattr(sextant.api.get(hass), "set_auto_flag", slow)
+            await write(enabled)
+        monkeypatch.setattr(api, "set_auto_flag", slow)
         turning_on = asyncio.create_task(calibration.set_auto(hass, True))
         await asyncio.sleep(0)
-        await calibration.shutdown(hass)
+        shutting_down = asyncio.create_task(calibration.shutdown(hass))
+        await asyncio.sleep(0.01)
+        assert not shutting_down.done()   # it waits: what was let in is not refused halfway, with the flag written
         written.set()
-        with pytest.raises(ValueError, match="Calibration changed hands"):
-            await turning_on
-        assert _runs() == [] and cal["mode"] == "off"
+        await turning_on
+        await shutting_down
+        assert _runs() == [] and cal["mode"] == "off" and st.get_layout(hass)["auto_calibration"] is True
     run(scenario())
 
 
-def test_a_core_that_goes_away_leaves_the_old_run_going(tmp_path, monkeypatch):
+def test_a_core_that_cannot_answer_leaves_the_flag_and_the_old_run(tmp_path, monkeypatch):
     hass, cal = sampled(tmp_path, monkeypatch)
     _background(hass)
     api = sextant.api.get(hass)
 
-    async def reloads_meanwhile(enabled):
-        hass.data["sextant"].pop("api")
+    def away():
+        raise ValueError("Sextant is not running. Try again in a moment.")
 
     async def scenario():
         await calibration.set_auto(hass, True)
-        monkeypatch.setattr(api, "set_auto_flag", reloads_meanwhile)
+        task = cal["task"]
+        monkeypatch.setattr(api, "proxies", away)
         with pytest.raises(ValueError, match="Sextant is not running"):
             await calibration.set_auto(hass, True)
-        assert cal["mode"] == "auto" and not cal["task"].done()
+        assert cal["mode"] == "auto" and cal["task"] is task and not task.done()
+        await calibration.cancel(hass)
+        with pytest.raises(ValueError, match="Sextant is not running"):
+            await calibration.set_auto(hass, True)
+        assert st.get_layout(hass)["auto_calibration"] is False and cal["mode"] == "off" and _runs() == []   # they agree
     run(scenario())
+
+
+@pytest.mark.parametrize("first", ["auto on", "cancel"])
+def test_a_cancel_overlapping_an_auto_on_leaves_the_flag_and_the_run_agreeing(tmp_path, monkeypatch, first):
+    hass, cal = sampled(tmp_path, monkeypatch)
+    _background(hass)
+
+    async def scenario():
+        await calibration.start(hass, "F", 600)
+        await asyncio.sleep(0)
+        calls = [calibration.set_auto(hass, True), calibration.cancel(hass)]
+        await asyncio.gather(*[asyncio.create_task(call) for call in (calls if first == "auto on" else reversed(calls))])
+        flag = st.get_layout(hass)["auto_calibration"]
+        assert flag is (first == "cancel") and cal["mode"] == ("auto" if flag else "off")
+        assert _runs() == ([cal["task"]] if flag else []) and (cal["task"] is None) is not flag
+        await calibration.shutdown(hass)
+    run(scenario())
+
+
+def test_a_solve_that_ends_after_a_newer_run_started_publishes_nothing(tmp_path, monkeypatch):
+    hass, cal = sampled(tmp_path, monkeypatch)
+    _no_tasks(hass)
+    solve = calibration.async_solve
+
+    async def scenario():
+        entered, go_on = asyncio.Event(), asyncio.Event()
+
+        async def slow(hass, cal, floor, snap=None):
+            result = await solve(hass, cal, floor, snap)
+            entered.set()
+            await go_on.wait()
+            return result
+        monkeypatch.setattr(calibration, "async_solve", slow)
+        old = asyncio.create_task(calibration.action(hass, SOLVE))
+        await entered.wait()
+        await calibration.start(hass, "F", 60)
+        cal["error"] = "the new run's"
+        go_on.set()
+        with pytest.raises(ValueError, match="dropped"):
+            await old
+        assert cal["results"] == {} and cal["error"] == "the new run's" and _appliable(cal) == []
+    run(scenario())
+
+
+def test_a_save_writes_the_state_as_it_was_when_it_was_asked(tmp_path, monkeypatch):
+    hass, cal = sampled(tmp_path, monkeypatch)
+    cal["results"]["F"], cal["applied"]["F"] = {"floor": "F", "receivers": {"r2": 0.8}}, {"r2": 0.8}
+    written = []
+
+    async def behind_another(payload):
+        await asyncio.sleep(0)
+        written.append(copy.deepcopy(payload))
+    calibration._store(hass).async_save = behind_another
+
+    async def scenario():
+        saving = asyncio.create_task(calibration.save(hass))
+        await asyncio.sleep(0)
+        cal["results"]["F"]["selftest"] = {"new_m": 1.0}   # a verdict, and a push, that came after
+        cal["results"]["G"] = {}
+        cal["applied"]["F"]["r2"] = 0.5
+        del cal["samples"]["r0|r2"]
+        await saving
+    run(scenario())
+    [payload] = written
+    assert payload["results"] == {"F": {"floor": "F", "receivers": {"r2": 0.8}}} and payload["applied"] == {"F": {"r2": 0.8}}
+    assert len(payload["samples"]) == 20
+
+
+def test_a_failure_on_a_later_floor_does_not_lose_what_the_earlier_one_saved(tmp_path, monkeypatch):
+    hass, cal = sampled(tmp_path, monkeypatch, target="bermuda")
+    _two_floors(hass, cal)
+    run(calibration.save(hass))   # the store from before: every window
+
+    async def pushed(floor, factors, **kw):
+        if floor == "G":
+            raise OSError("the layout could not be read back")
+        return {"updated": 1, "restart": ["r2"], "stale": False}
+    monkeypatch.setattr(sextant.api.get(hass), "apply_corrections", pushed)
+    with pytest.raises(OSError):
+        run(calibration.auto_solve_and_apply(hass, cal))
+    saved = hass._store_backing["sextant_calibration_state"]
+    assert len(saved["samples"]) == 36 and not [pair for pair in saved["samples"] if pair.endswith("|r2")]
+    assert set(saved["applied"]) == {"F"} and set(saved["results"]) == {"F"}
 
 
 def test_a_shutdown_with_nothing_to_keep_writes_nothing(tmp_path):

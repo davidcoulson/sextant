@@ -155,10 +155,33 @@ def _store(hass) -> Store:
     return hass.data[key]
 
 
-def _admit(hass, cal: dict) -> None:
-    """Asked after a wait, in which the integration can have been unloaded: a shutdown closes the state."""
+def admit(hass, cal: dict) -> None:
+    """Refuse an action before it does anything: the state is closed until setup has finished, and for good once an
+    unload or a stop has begun. Nor is a state acted on that is no longer the one in use."""
     if hass.data.get(DOMAIN) is not cal or cal.get("closed"):
-        raise ValueError("Calibration changed hands while this waited. Nothing was done.")
+        raise ValueError("Calibration is starting or stopping. Nothing was done.")
+
+
+def _lock(cal: dict) -> asyncio.Lock:
+    """One action at a time: it decides the mode, stores the auto flag and changes the run alone, and a shutdown
+    waits for the one that was let in before it."""
+    return cal.setdefault("lock", asyncio.Lock())
+
+
+def _next_run(cal: dict) -> int:
+    """A new run or solve has begun: a solve still at work from before it publishes nothing."""
+    cal["epoch"] = cal.get("epoch", 0) + 1
+    return cal["epoch"]
+
+
+def _solved(cal: dict, result: dict, version: int | None) -> None:
+    """Show a solve's result. It can be applied once, to the layout version it was solved for; None: only shown."""
+    floor = result["floor"]
+    cal["results"][floor] = result
+    cal["last_solved_at"] = result["solved_at"]
+    cal.setdefault("appliable", {}).pop(floor, None)
+    if version:
+        cal["appliable"][floor] = version
 
 
 def window(hass) -> dict[str, list[float]]:
@@ -179,10 +202,11 @@ async def save(hass, held: dict | None = None) -> None:
     # Never a new, empty one over the saved window.
     if cal is None or (held is not None and cal is not held):
         return
+    # Copies, taken together: the store writes later, behind an earlier save, and the state goes on changing.
     payload = {
         "saved_at": time.time(),
-        "results": cal["results"],
-        "applied": cal["applied"],
+        "results": {floor: dict(result) for floor, result in cal["results"].items()},
+        "applied": {floor: dict(factors) for floor, factors in cal["applied"].items()},
         # To the millimetre: the readings are RSSI-derived and good to decimetres
         # at best, and 17-digit floats made this file 5 MB for a 58-proxy house.
         "samples": {
@@ -564,9 +588,9 @@ async def _sample_loop(hass, cal: dict) -> None:
         except Exception as e:
             _LOGGER.debug("Final calibration sample round failed: %s", e)
 
-        result = await async_solve(hass, cal, cal["floor"])
-        cal["results"][result["floor"]] = result
-        cal["last_solved_at"] = result["solved_at"]
+        api = core(hass)
+        version = api.proxies()["version"] if api is not None else None
+        _solved(cal, await async_solve(hass, cal, cal["floor"]), version)
         cal["state"] = "done"
         cal["mode"] = "off"
         await save(hass, cal)
@@ -605,7 +629,6 @@ async def _auto_loop(hass, cal: dict) -> None:
                 last_solve = now
                 try:
                     await auto_solve_and_apply(hass, cal)
-                    await save(hass, cal)
                 except Exception as e:
                     _LOGGER.exception("Auto-calibration solve failed")
                     cal["error"] = str(e)
@@ -641,6 +664,8 @@ async def auto_solve_and_apply(hass, cal: dict) -> None:
             _LOGGER.warning("Auto-calibration could not apply for %s: %s", floor, err)
             cal["auto_decisions"][floor] = {"action": "hold", "reason": str(err),
                                             "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        # After each floor: a failure on a later one must not lose the windows this one started over.
+        await save(hass, cal)
 
 
 async def _auto_floor(hass, cal: dict, floor: str) -> None:
@@ -659,8 +684,7 @@ async def _auto_floor(hass, cal: dict, floor: str) -> None:
         result, held = (await async_solve(hass, cal, floor), None) if to_bermuda else await _solve_judged(hass, cal, floor)
     except ValueError:
         return  # not enough pairs on this floor yet
-    cal["results"][floor] = result
-    cal["last_solved_at"] = result["solved_at"]
+    _solved(cal, result, proxies["version"])
 
     previous = cal["applied"].get(floor, {})
     decisions = cal.setdefault("auto_decisions", {})
@@ -691,6 +715,7 @@ async def _auto_floor(hass, cal: dict, floor: str) -> None:
         reason += _truth_note(verdict)
 
     if action == "apply":
+        cal["appliable"].pop(floor, None)   # whatever comes of it: never a second time, by hand either
         if (await _write(hass, cal, floor, result, auto=True, if_version=proxies["version"]))["stale"]:
             action, reason = "hold", "the layout changed during the solve"
     elif action == "revert" and not any(p["calibrate"] and p["correction"] is not None for p in stored.values()):
@@ -811,46 +836,48 @@ def auto_decision(judge, result) -> tuple[str, str]:
 async def start(hass, floor: str, duration: int | None) -> dict:
     """A manual run on one floor, for so many seconds."""
     cal = get_state(hass)
-    if cal["mode"] == "auto":
-        raise ValueError("Auto calibration is running; turn it off for a manual run.")
-    if cal["state"] == "sampling":
-        raise ValueError("A calibration is already running.")
-    # A finished task object may still be mid-teardown; make sure it is gone
-    # before its state fields are reused.
-    await _stop_task(cal)
-    _admit(hass, cal)
+    async with _lock(cal):
+        admit(hass, cal)
+        if cal["mode"] == "auto":
+            raise ValueError("Auto calibration is running; turn it off for a manual run.")
+        if cal["state"] == "sampling":
+            raise ValueError("A calibration is already running.")
+        # A finished task object may still be mid-teardown; make sure it is gone
+        # before its state fields are reused.
+        await _stop_task(cal)
 
-    proxies = _api(hass).proxies()
-    if not proxies["floors"]:
-        raise ValueError("No Sextant data saved yet.")
-    name = _find_floor(proxies, floor)
-    if name is None:
-        raise ValueError(f'No floor named "{floor}".')
-    if not proxies["floors"][name]["scale"]:
-        raise ValueError("The floor has no scale; set it before calibrating.")
+        proxies = _api(hass).proxies()
+        if not proxies["floors"]:
+            raise ValueError("No Sextant data saved yet.")
+        name = _find_floor(proxies, floor)
+        if name is None:
+            raise ValueError(f'No floor named "{floor}".')
+        if not proxies["floors"][name]["scale"]:
+            raise ValueError("The floor has no scale; set it before calibrating.")
 
-    receivers = receiver_map(proxies, name)
-    if len(receivers) < 3:
-        raise ValueError("At least three placed proxies are needed to calibrate.")
+        receivers = receiver_map(proxies, name)
+        if len(receivers) < 3:
+            raise ValueError("At least three placed proxies are needed to calibrate.")
 
-    duration = max(MIN_DURATION, min(MAX_DURATION, int(duration or DEFAULT_DURATION)))
-    now = time.time()
-    cal.update(
-        {
-            "state": "sampling",
-            "mode": "manual",
-            "floor": name,
-            "started_at": now,
-            "ends_at": now + duration,
-            "duration": duration,
-            "samples": {},
-            "receivers": receivers,
-            "matched_placed": {},  # fresh window: re-learn which placements match
-            "error": None,
-        }
-    )
-    _run(hass, cal, _sample_loop(hass, cal))
-    return cal
+        duration = max(MIN_DURATION, min(MAX_DURATION, int(duration or DEFAULT_DURATION)))
+        now = time.time()
+        _next_run(cal)
+        cal.update(
+            {
+                "state": "sampling",
+                "mode": "manual",
+                "floor": name,
+                "started_at": now,
+                "ends_at": now + duration,
+                "duration": duration,
+                "samples": {},
+                "receivers": receivers,
+                "matched_placed": {},  # fresh window: re-learn which placements match
+                "error": None,
+            }
+        )
+        _run(hass, cal, _sample_loop(hass, cal))
+        return cal
 
 
 def _run(hass, cal: dict, loop) -> None:
@@ -872,24 +899,34 @@ async def _stop_task(cal: dict) -> None:
 async def cancel(hass) -> None:
     """Stop a run, whichever mode it is in: for auto that turns it off, which is stored."""
     cal = get_state(hass)
-    if cal["mode"] == "auto":
-        await set_auto(hass, False)
-        return
-    await _stop_task(cal)
-    cal["state"] = "idle"
-    cal["mode"] = "off"
-    cal["error"] = None
+    async with _lock(cal):
+        admit(hass, cal)
+        if cal["mode"] == "auto":
+            await _set_auto(hass, cal, False)
+            return
+        await _stop_task(cal)
+        cal["state"] = "idle"
+        cal["mode"] = "off"
+        cal["error"] = None
 
 
 async def set_auto(hass, enabled: bool) -> None:
     """Enable/disable continuous calibration and persist the flag."""
     cal = get_state(hass)
-    await _api(hass).set_auto_flag(bool(enabled))
-    # Before the old run is stopped: a core that is away must not leave a state that says "sampling" without one.
-    receivers = receiver_map(_api(hass).proxies()) if enabled else {}
+    async with _lock(cal):
+        admit(hass, cal)
+        await _set_auto(hass, cal, enabled)
+
+
+async def _set_auto(hass, cal: dict, enabled: bool) -> None:
+    """set_auto, for a caller that holds the lock. The stored flag and the run agree when it ends, also when it fails."""
+    api = _api(hass)
+    # Before the flag is stored and the old run is stopped: a core that cannot answer leaves both as they are.
+    receivers = receiver_map(api.proxies()) if enabled else {}
+    await api.set_auto_flag(bool(enabled))
     await _stop_task(cal)
-    _admit(hass, cal)
     if enabled:
+        _next_run(cal)
         # Deliberately keeps cal["samples"]: a restored or still-warm window
         # means the first solve after enabling has history to work with.
         cal.update(
@@ -942,38 +979,56 @@ async def shutdown(hass) -> None:
     """Stop any running calibration task (integration unload/shutdown)."""
     cal = hass.data.get(DOMAIN)
     if cal:
-        cal["closed"] = True   # for good: a call still waiting must not start a run after this
-        await _stop_task(cal)
-        cal["state"] = "idle"
-        cal["mode"] = "off"
-        if cal["samples"] or cal["results"]:
-            await save(hass, cal)
+        cal["closed"] = True   # for good: a call that comes from here on is refused before it does anything
+        _next_run(cal)
+        # An action that was let in before ends first, so what it wrote and the windows it started over are in this save.
+        async with _lock(cal):
+            await _stop_task(cal)
+            cal["state"] = "idle"
+            cal["mode"] = "off"
+            if cal["samples"] or cal["results"]:
+                await save(hass, cal)
 
 
 async def apply(hass, floor: str | None) -> int:
-    """Write the solved corrections of this floor, or the last run's, and save. Returns receivers updated."""
+    """Write the solved corrections of this floor, or the last run's, and save. Returns receivers updated.
+
+    A result is written once, and only to the layout it was solved for: after an apply (auto's too), a refusal, a
+    layout that moved on or a restart it is only shown. Bermuda adds an offset to the one it has, every time."""
     cal = get_state(hass)
-    floor = floor or cal["floor"]
-    result = next((res for name, res in cal["results"].items() if _normalize(name) == _normalize(floor)), None)
-    if not result:
-        raise ValueError("No calibration result to apply for this floor.")
-    name = _find_floor(_api(hass).proxies(), result["floor"])
-    # Not found: the core says so.
-    answer = await _write(hass, cal, result["floor"] if name is None else name, result, auto=False)
-    await save(hass, cal)
-    return answer["updated"]
+    async with _lock(cal):
+        admit(hass, cal)
+        floor = floor or cal["floor"]
+        found = [name for name in cal["results"] if _normalize(name) == _normalize(floor)]
+        if not found:
+            raise ValueError("No calibration result to apply for this floor.")
+        api, appliable = _api(hass), cal.setdefault("appliable", {})
+        key = next((name for name in found if name in appliable), None)
+        if key is None:
+            raise ValueError("This result was applied already, or is from before a restart or a change of the layout: "
+                             "solve again.")
+        result, version = cal["results"][key], appliable.pop(key)   # first: whatever comes of it, never a second time
+        name = _find_floor(api.proxies(), result["floor"])
+        # Not found: the core says so.
+        answer = await _write(hass, cal, result["floor"] if name is None else name, result, auto=False, if_version=version)
+        if answer["stale"]:
+            raise ValueError("The layout changed since this solve. Nothing was applied: solve again.")
+        await save(hass, cal)
+        return answer["updated"]
 
 
 async def reset(hass, floor: str | None) -> int:
     """Remove the corrections of this floor, or the last run's, and save: how many."""
     cal = get_state(hass)
-    floor = floor or cal["floor"]
-    api = _api(hass)
-    name = _find_floor(api.proxies(), floor)
-    removed = await api.reset_corrections(floor)
-    cal["applied"].pop(name, None)
-    await save(hass, cal)
-    return removed
+    async with _lock(cal):
+        admit(hass, cal)
+        floor = floor or cal["floor"]
+        api = _api(hass)
+        name = _find_floor(api.proxies(), floor)
+        removed = await api.reset_corrections(floor)
+        cal["applied"].pop(name, None)
+        await save(hass, cal)
+        return removed
 
 
 def status(cal: dict) -> dict:
@@ -984,6 +1039,8 @@ def status(cal: dict) -> dict:
         "floor": cal["floor"],
         "error": cal["error"],
         "results": cal["results"],
+        # The floors whose result can still be applied (see apply).
+        "appliable": sorted(cal.get("appliable") or ()),
         "last_solved_at": cal["last_solved_at"],
         # When the current window started (auto: since it was switched on or
         # resumed at start-up), so the panel can say how long it has sampled
@@ -1018,6 +1075,7 @@ async def action(hass, msg: dict) -> dict:
     elif wanted == "solve":
         floor = msg.get("floor") or cal["floor"]
         proxies = _api(hass).proxies()
+        mine = _next_run(cal)
         if cal["state"] != "sampling":
             # Outside a run the map is whatever the last one left: empty after
             # a restart, or another floor's after a manual run there.
@@ -1030,8 +1088,9 @@ async def action(hass, msg: dict) -> dict:
                 result["selftest"] = await judge(hass, proxies, name, result, held)
             except Exception as e:  # noqa: BLE001 - a verdict is advice, never a reason to lose the solve
                 _LOGGER.debug("Self-test verdict unavailable: %s", e)
-        cal["results"][result["floor"]] = result
-        cal["last_solved_at"] = result["solved_at"]
+        if cal.get("epoch") != mine:   # the result and the error shown are the newer one's
+            raise ValueError("Another run or solve began while this solve was at work. Its result was dropped.")
+        _solved(cal, result, proxies["version"])
         cal["error"] = None
     elif wanted == "apply":
         updated = await apply(hass, msg.get("floor"))
