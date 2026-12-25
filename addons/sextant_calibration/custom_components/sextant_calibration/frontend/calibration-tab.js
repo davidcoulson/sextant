@@ -80,7 +80,7 @@ export function define({ lit, ui }) {
       const cur = results[floor];
       const bad = worse(cur);
       // A result is applied once, to the layout it was solved for: the status says which still can be.
-      const can = !!cur && (cal?.appliable || []).includes(floor);
+      const can = !!cur && (!cal?.appliable || cal.appliable.includes(floor));   // a status from before it said: any result
       const off = !!this._busy || !!this._down;
       // A status that was refused: said above the last one there was, which stays, with its controls off.
       const down = (page) => (this._down ? html`<div class="row"><span class="pill bad">Calibration is not available: ${this._down}</span></div>${page}` : page);

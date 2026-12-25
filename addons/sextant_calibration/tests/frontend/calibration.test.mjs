@@ -66,6 +66,10 @@ test("a poll's answer is dropped once a later request's is shown, and a failed o
   assert.deepEqual([el._cal, el._down], [IDLE, "Sextant Calibration is not running"]);
   kept.answer(el, kept.ask(), later, true);
   assert.deepEqual([el._cal, el._down], [later, null]);
+  const older = kept.ask(), newer = kept.ask();
+  kept.down(el, newer, "refused now");
+  kept.answer(el, older, IDLE, true);   // sent before the refused one: it does not say all is well
+  assert.deepEqual([el._cal, el._down], [later, "refused now"]);
 });
 
 test("the buttons stay busy until every action sent has ended", () => {
@@ -318,6 +322,13 @@ test("only a result the status offers can be applied", async () => {
   assert.equal(apply.disabled, true);
   assert.match(apply.title, /applied already.*Solve again/);
   assert.match(drawnText(p.el.render()), /Ground: 20 pairs/);   // still shown
+});
+
+test("a status that does not say which results can be applied leaves Apply to the result alone", async () => {
+  const { appliable, ...older } = SOLVED(RESULT);   // an older add-on's, or the core's own once the add-on is removed
+  const p = await page({ cal: older });
+  await p.el._poll();
+  assert.deepEqual([appliable, p.buttons()["Apply corrections"].disabled], [["Ground"], false]);
 });
 
 test("an apply that ends after the tab was left still says so and still tells the panel", async () => {

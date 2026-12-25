@@ -202,22 +202,29 @@ async def save(hass, held: dict | None = None) -> None:
     # Never a new, empty one over the saved window.
     if cal is None or (held is not None and cal is not held):
         return
-    # Copies, taken together: the store writes later, behind an earlier save, and the state goes on changing.
-    payload = {
+    # Copies, taken together here on the event loop: the state goes on changing while this waits. Only the tails are
+    # copied here (milliseconds); rounding every reading took 0.4 s for 118 proxies, so that is done off the loop.
+    frozen = {
         "saved_at": time.time(),
         "results": {floor: dict(result) for floor, result in cal["results"].items()},
         "applied": {floor: dict(factors) for floor, factors in cal["applied"].items()},
-        # To the millimetre: the readings are RSSI-derived and good to decimetres
-        # at best, and 17-digit floats made this file 5 MB for a 58-proxy house.
-        "samples": {
-            key: [round(v, 3) for v in list(values)[-STATE_SAMPLES_PER_PAIR:]]
-            for key, values in cal["samples"].items()
-        },
+        "samples": {key: values[-STATE_SAMPLES_PER_PAIR:] for key, values in cal["samples"].items()},
     }
+    store = _store(hass)
+    mine = store.asked = getattr(store, "asked", 0) + 1
     try:
-        await _store(hass).async_save(payload)
+        payload = await hass.async_add_executor_job(_payload, frozen)
+        if store.asked == mine:   # else a later save holds a newer state, and this thread was only the slower one
+            await store.async_save(payload)
     except Exception as e:
         _LOGGER.warning("Could not persist calibration state: %s", e)
+
+
+def _payload(frozen: dict) -> dict:
+    """What save() writes, from its copies; run in an executor."""
+    # To the millimetre: the readings are RSSI-derived and good to decimetres
+    # at best, and 17-digit floats made this file 5 MB for a 58-proxy house.
+    return {**frozen, "samples": {key: [round(v, 3) for v in values] for key, values in frozen["samples"].items()}}
 
 
 async def restore(hass) -> None:
@@ -657,15 +664,19 @@ async def auto_solve_and_apply(hass, cal: dict) -> None:
         await round_once(hass, cal)
     except Exception as e:
         _LOGGER.debug("Pre-solve sample round failed; missing-receiver buckets may lag one cycle: %s", e)
-    for floor in proxies["floors"]:
-        try:
-            await _auto_floor(hass, cal, floor)
-        except ValueError as err:
-            _LOGGER.warning("Auto-calibration could not apply for %s: %s", floor, err)
-            cal["auto_decisions"][floor] = {"action": "hold", "reason": str(err),
-                                            "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-        # After each floor: a failure on a later one must not lose the windows this one started over.
+    try:
+        for floor in proxies["floors"]:
+            try:
+                await _auto_floor(hass, cal, floor)
+            except ValueError as err:
+                _LOGGER.warning("Auto-calibration could not apply for %s: %s", floor, err)
+                cal["auto_decisions"][floor] = {"action": "hold", "reason": str(err),
+                                                "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    except Exception:
+        # A failure on a later floor must not lose the windows an earlier one started over.
         await save(hass, cal)
+        raise
+    await save(hass, cal)   # once a cycle: it writes every window
 
 
 async def _auto_floor(hass, cal: dict, floor: str) -> None:
@@ -753,6 +764,9 @@ async def _write(hass, cal: dict, floor: str, result: dict, *, auto: bool, if_ve
     return answer
 
 
+# How long a shutdown waits for an action that is still at work in the core. Its writes are one layout save or one
+# push to Bermuda, a few seconds at worst, and Home Assistant gives an unload and its own stop about a minute.
+SHUTDOWN_WAIT = 30
 JUDGE_MARGIN = 0.02  # a candidate must beat the incumbent's median by this much (relative)
 
 
@@ -982,12 +996,22 @@ async def shutdown(hass) -> None:
         cal["closed"] = True   # for good: a call that comes from here on is refused before it does anything
         _next_run(cal)
         # An action that was let in before ends first, so what it wrote and the windows it started over are in this save.
-        async with _lock(cal):
+        lock = _lock(cal)
+        try:
+            await asyncio.wait_for(lock.acquire(), SHUTDOWN_WAIT)
+        except TimeoutError:
+            lock = None
+            _LOGGER.warning("An action was still at work in Sextant after %s s; calibration stops without waiting for it",
+                            SHUTDOWN_WAIT)
+        try:
             await _stop_task(cal)
             cal["state"] = "idle"
             cal["mode"] = "off"
             if cal["samples"] or cal["results"]:
                 await save(hass, cal)
+        finally:
+            if lock:
+                lock.release()
 
 
 async def apply(hass, floor: str | None) -> int:

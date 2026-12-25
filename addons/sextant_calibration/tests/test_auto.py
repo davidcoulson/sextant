@@ -69,6 +69,10 @@ def _clock(monkeypatch, module=calibration):
     return slept
 
 
+def _saves(hass):
+    return [key for key, _data in hass._store_saves].count("sextant_calibration_state")
+
+
 def _appliable(cal):
     return calibration.status(cal)["appliable"]
 
@@ -819,6 +823,45 @@ def test_a_save_writes_the_state_as_it_was_when_it_was_asked(tmp_path, monkeypat
     assert len(payload["samples"]) == 20
 
 
+def test_a_cycle_saves_once_and_builds_what_it_writes_off_the_event_loop(tmp_path, monkeypatch):
+    hass, cal = sampled(tmp_path, monkeypatch)
+    _two_floors(hass, cal)
+    _says(monkeypatch, NONE_IN_PLACE)
+    inline, built = hass.async_add_executor_job, []
+
+    async def executor(func, *args):
+        built.append(func.__name__)
+        return await inline(func, *args)
+    hass.async_add_executor_job = executor
+    del hass._store_saves[:]
+    run(calibration.auto_solve_and_apply(hass, cal))
+    assert _saves(hass) == 1 and built.count("_payload") == 1
+    assert hass._store_backing["sextant_calibration_state"]["samples"]["r0|r1"] == [round(v, 3) for v in cal["samples"]["r0|r1"]]
+
+
+def test_a_save_built_late_does_not_write_over_a_newer_one(tmp_path, monkeypatch):
+    hass, cal = sampled(tmp_path, monkeypatch)
+    inline = hass.async_add_executor_job
+
+    async def scenario():
+        slow, first = asyncio.Event(), []
+
+        async def executor(func, *args):
+            if not first:
+                first.append(1)
+                await slow.wait()   # the first one's thread is the slower
+            return await inline(func, *args)
+        hass.async_add_executor_job = executor
+        older = asyncio.create_task(calibration.save(hass))
+        await asyncio.sleep(0)
+        cal["applied"]["F"] = {"r2": 0.8}
+        await calibration.save(hass)
+        slow.set()
+        await older
+    run(scenario())
+    assert hass._store_backing["sextant_calibration_state"]["applied"] == {"F": {"r2": 0.8}} and _saves(hass) == 1
+
+
 def test_a_failure_on_a_later_floor_does_not_lose_what_the_earlier_one_saved(tmp_path, monkeypatch):
     hass, cal = sampled(tmp_path, monkeypatch, target="bermuda")
     _two_floors(hass, cal)
@@ -829,11 +872,13 @@ def test_a_failure_on_a_later_floor_does_not_lose_what_the_earlier_one_saved(tmp
             raise OSError("the layout could not be read back")
         return {"updated": 1, "restart": ["r2"], "stale": False}
     monkeypatch.setattr(sextant.api.get(hass), "apply_corrections", pushed)
+    del hass._store_saves[:]
     with pytest.raises(OSError):
         run(calibration.auto_solve_and_apply(hass, cal))
+    assert _saves(hass) == 1   # one for the cycle, not one a floor: each writes every window
     saved = hass._store_backing["sextant_calibration_state"]
     assert len(saved["samples"]) == 36 and not [pair for pair in saved["samples"] if pair.endswith("|r2")]
-    assert set(saved["applied"]) == {"F"} and set(saved["results"]) == {"F"}
+    assert set(saved["applied"]) == {"F"} and set(saved["results"]) == {"F", "G"}   # G was solved, not written
 
 
 def test_a_shutdown_with_nothing_to_keep_writes_nothing(tmp_path):

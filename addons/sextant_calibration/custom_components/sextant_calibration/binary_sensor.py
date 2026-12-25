@@ -9,7 +9,7 @@ from homeassistant.helpers.event import async_track_time_interval
 
 from . import _parent_entries
 from .calibration import get_state
-from .const import CORE_DEVICE, ENTITY_ID, UNIQUE_ID
+from .const import CORE_DEVICE, DOMAIN, ENTITY_ID, UNIQUE_ID
 
 _CHECK = timedelta(seconds=5)
 
@@ -25,6 +25,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
     sensor = CalibratingSensor()
     # Not device_info: a device belongs to one config entry, so that would make a second one.
     sensor.device_entry = device
+    hass.data[f"{DOMAIN}_sensor"] = sensor   # for a removal after an unload that failed (__init__.py)
     async_add_entities([sensor])
     entry.runtime_data = "ready"
 

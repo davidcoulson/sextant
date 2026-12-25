@@ -14,6 +14,7 @@ from sextant import storage as st
 from sextant_calibration import calibration
 from sextant_calibration.const import DOMAIN, MIN_SEXTANT, STORE_KEY
 from test_auto import _background, _runs
+from sextant_calibration.const import ENTITY_ID
 from test_handover import SAMPLES, _with_sensor
 from test_setup import _house
 
@@ -284,6 +285,52 @@ def test_an_apply_in_flight_at_an_unload_is_finished_and_its_window_is_the_one_s
         saved = hass._store_backing[STORE_KEY]
         assert len(saved["samples"]) == 16 and not [pair for pair in saved["samples"] if pair.endswith("|r2")]
         assert saved["applied"] == {"F": {"r2": 0.8}} and DOMAIN not in hass.data
+    run(scenario())
+
+
+def test_an_unload_waits_only_so_long_for_an_action_that_is_stuck_in_the_core(tmp_path, monkeypatch, caplog):
+    house = _placed(tmp_path, auto=True)
+    hass = house.hass
+    monkeypatch.setattr(calibration, "SHUTDOWN_WAIT", 0.02)
+
+    async def scenario():
+        cal = await _set_up(house)
+        cal["samples"].update(SAMPLES)
+
+        async def stuck(floor):
+            await asyncio.Event().wait()
+
+        house.api.reset_corrections = stuck
+        resetting = asyncio.create_task(_call(hass, "reset_corrections", floor="F"))
+        await asyncio.sleep(0)
+        await asyncio.wait_for(_unload(house), 2)
+        assert _runs() == [] and DOMAIN not in hass.data and hass._store_backing[STORE_KEY]["samples"] == SAMPLES
+        resetting.cancel()
+    run(scenario())
+    assert [r.levelname for r in caplog.records] == ["WARNING"] and "still at work" in caplog.text
+
+
+@pytest.mark.parametrize("how", ["refuses", "raises"])
+def test_a_removal_after_a_platform_that_would_not_unload_ends_the_run_and_gives_the_sensor_back(tmp_path, how):
+    house = _placed(tmp_path, auto=True, make=_with_sensor)
+    hass = house.hass
+
+    async def stuck(entry, platforms):
+        if how == "raises":
+            raise RuntimeError("stuck")
+        return False
+
+    async def scenario():
+        await _set_up(house)
+        hass.config_entries.async_unload_platforms = stuck
+        try:
+            assert await addon.async_unload_entry(hass, house.entry) is False
+        except RuntimeError:
+            pass
+        assert len(_runs()) == 1 and list(house.loaded) == [ENTITY_ID]
+        await addon.async_remove_entry(hass, house.entry)   # Home Assistant removes it whatever the unload said
+        assert _runs() == _registered(hass) == [] and DOMAIN not in hass.data and f"{DOMAIN}_sensor" not in hass.data
+        assert house.loaded == {} and [(e.platform, e.config_entry_id) for e in house.registry.entities.values()] == [("sextant", "core")]
     run(scenario())
 
 

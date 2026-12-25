@@ -55,6 +55,11 @@ def _with_sensor(tmp_path, *, entity_id=ENTITY_ID, platform="sextant"):
             registry.states[found] = {}   # loaded: the registry will not move it
             house.loaded[found] = sensor
 
+            async def remove(found=found):   # the entity's own async_remove
+                registry.states[found] = {"restored": True}
+                house.loaded.pop(found, None)
+            sensor.async_remove = remove
+
     async def unload(entry, platforms):
         for platform in platforms:
             house.platforms.remove(platform)

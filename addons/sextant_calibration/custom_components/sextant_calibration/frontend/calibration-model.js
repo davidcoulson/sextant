@@ -39,7 +39,7 @@ export function pageState() {
     /** The status that answers request n. A poll's is dropped when a later request's answer is shown already. */
     answer(from, n, cal, poll = false) { if (poll && n < got) return; got = Math.max(got, n); set(from, { _cal: cal, _down: null }); },
     /** Request n for the status failed, and why: said until one succeeds, unless a later one has by now. */
-    down(from, n, why) { if (n >= got) set(from, { _down: why }); },
+    down(from, n, why) { if (n < got) return; got = n; set(from, { _down: why }); },
     /** An action was sent, and one has ended: the buttons are free when none is on its way. */
     busy(from, action) { busy++; set(from, { _busy: action }); },
     idle(from) { if (!--busy) set(from, { _busy: null }); },
