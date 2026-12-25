@@ -153,6 +153,7 @@ distances in metres.
 | `fingerprint_marks_scope` | `class` | whose location pins place a thing: `own`, `class` (also things of its class) or `all` |
 | `history_hours` | 6 | hours of position history kept (scrubber, timeline, Activity), 1 to 168 |
 | `stale_after_secs` | 120 | unheard this long, a thing is drawn as a ghost on Live (display only) |
+| `nearest_proxy_secs` | 120 | another proxy takes over a thing's nearest-proxy sensor only after it has read 20% closer for this long without a break; changes that sensor only, not rooms or positions. 0 turns the hold off |
 | `mmwave_fusion` | on | a thing whose Bluetooth fix is near an mmWave target is placed on the target |
 | `mmwave_auto_pins` | on | one still target and one still thing make a location pin |
 | `mmwave_pair_m` | 1.5 | how near a thing's Bluetooth fix must be to claim a target |
