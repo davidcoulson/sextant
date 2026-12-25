@@ -2,7 +2,7 @@
 
 Two rules run through all of it. An error in here ends the recording and never
 reaches the engine. And nothing is written before the ids it may hold are known:
-see `Recorder._flush`.
+see `Recorder._learn`.
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ STOPS = "sextant_cycle_stops"     # hass.data: how often a stop was asked for, s
 LOCK = "sextant_cycle_lock"       # hass.data: held by a start, a stop and an opening, one at a time
 STARTING = "sextant_cycle_starting"   # hass.data: from an accepted start until its reload is over
 FULL_MB = 8192
-FLUSH_SECS = 30   # with no cycle reading Bermuda's devices, what is queued is written this often
+FLUSH_SECS = 30   # with no cycle ending, a write is due this often
 LAST_SECS = 10    # how long a stop, an unload and Home Assistant's own stop wait for the last lines
 TEACHES = "bermuda.async_get_tracked_devices"
 # What the engine fires. Not hot_reload: that is reload_code's, and other integrations fire it too.
@@ -103,7 +103,8 @@ class Recorder:
         self._flushed = time.monotonic()
         self._flushing = False
         self._cycles: set = set()    # the numbers of the cycles that have not ended
-        self._safe: int | None = None   # `queued` when the engine last had Bermuda's devices, until a job is sent
+        self._safe = 0               # what `queued` stood at when Bermuda last answered: no line after that is written
+        self._sent = 0               # up to where the last job writes
         self.folder = ""
         self.recording: cycle_log.Recording | None = None
 
@@ -189,19 +190,11 @@ class Recorder:
 
     @_guarded
     def done(self, i) -> None:
-        """A cycle has ended, and the loop now sleeps: the writer's thread would slow a cycle down."""
-        if i not in self._cycles:
-            return
-        self._cycles.remove(i)
-        self._learn_layout()
-        try:
-            answered = self._ask_bermuda()
-        except Exception:  # noqa: BLE001 - as good as no answer; the engine's own read of it says what is wrong
-            answered = False
-        if answered:
+        """A cycle's end is when to write: the writer's thread would slow a cycle down. After most cycles the loop
+        sleeps now; after a quiet one, which has slept already, the next begins at once."""
+        if i in self._cycles:
+            self._cycles.remove(i)
             self._flush()
-        elif self._safe is not None:
-            self._flush(self._safe)
 
     def _layout(self, i) -> None:
         version = get_layout_version(self.hass)
@@ -211,49 +204,64 @@ class Recorder:
 
     # --- writing --- #
 
-    def _flush(self, upto: int | None = None) -> None:
-        """Write the lines queued so far, in an executor thread. Only for right after Bermuda was asked for its
-        devices: an answer from before that may hold the id of a new one. A line queued later waits for the next.
-        When Bermuda does not answer, `upto` is what `queued` was right after it last did."""
+    def _flush(self) -> None:
+        """Ask Bermuda for its devices, and write what it has answered for in an executor thread."""
         self._flushed = time.monotonic()
-        if self._flushing:   # a slow disk must not collect Home Assistant's threads; the next flush takes these lines
+        self._learn()
+        if self._safe == self._sent:
             return
-        self._flushing, self._safe = True, None   # used twice it would write nothing, and put the fallback off
-        self.hass.async_add_executor_job(self._write, self.recording.queued if upto is None else upto)
+        if self._flushing:   # a slow disk must not collect Home Assistant's threads; the next flush takes these lines
+            _LOGGER.debug("A write of the cycle recording was skipped: the last one is still running")
+            return
+        self._flushing, self._sent = True, self._safe
+        self.hass.async_add_executor_job(self._write, self._safe)
 
     def _write(self, upto: int) -> None:
+        began, taken = time.monotonic(), self.recording._taken
         try:
             self.recording.flush(upto)
         finally:
             self._flushing = False
+        _LOGGER.debug("The cycle recording wrote %d lines in %.0f ms",
+                      self.recording._taken - taken, (time.monotonic() - began) * 1000)
+
+    def _write_last(self, upto: int) -> None:
+        """Blocking, and only once the recording is closed. It waits for a write under way, and ends the file."""
+        self._write(upto)
+        if left := len(self.recording._queue):
+            _LOGGER.warning("%d lines at the end of the cycle recording were not written: Bermuda did not answer, "
+                            "so they may hold ids that are not known", left)
+            self.recording.close("error")   # drops them; what it was closed for stays
+            self.recording.flush()
 
     def _fall_back(self, m: float) -> None:
         if m - self._flushed >= FLUSH_SECS:
-            self._learn()
             self._flush()
 
     def _learn_layout(self) -> None:
-        """Every flush needs this first: a layout saved since the last tick may have brought a new id."""
+        """Every write needs this first: a layout saved since the last tick may have brought a new id."""
         self._scrubber.add(cycle_log._layout_ids(get_layout(self.hass)))
 
     def _learn(self) -> None:
-        """Learn the ids of a layout no tick has met yet, and ask Bermuda for its devices' ids, where no read of the engine's has just done so. Asked directly:
-        the reader would record the answer, and it remembers slugs for the engine. A Bermuda that cannot
-        answer teaches nothing here; the ids of its devices then come from the entity registry (_meet)."""
+        """Learn the ids of a layout no tick has met yet, and ask Bermuda for its devices' ids. If it answers, the
+        lines queued before that may be written: an answer from before may not have held the id of a new device.
+        Asked directly: the reader would record the answer, and it remembers slugs for the engine."""
+        upto = self.recording.queued   # first: a line queued while it answers may hold an id the answer does not
         self._learn_layout()
-        self._ask_bermuda()
-
-    def _ask_bermuda(self) -> bool:
-        """Whether it answered: None is no answer, an empty one is."""
-        api = bermuda_source._bermuda_api()
-        if api is None or "tracked_devices" not in bermuda_source._features(api):
-            return False
-        devices = api.async_get_tracked_devices(self.hass)
-        self._scrubber.add(cycle_log._tracked_ids(devices))
-        return devices is not None
+        try:
+            api = bermuda_source._bermuda_api()
+            if api is None or "tracked_devices" not in bermuda_source._features(api):
+                return
+            if (devices := api.async_get_tracked_devices(self.hass)) is None:
+                return
+            ids = cycle_log._tracked_ids(devices)
+        except Exception:  # noqa: BLE001 - no answer either; the engine's own read of it says what is wrong
+            return
+        self._scrubber.add(ids)   # not in the try: a scrubber that fails may miss an id from then on, so nothing more is written
+        self._safe = upto
 
     def _learn_last(self) -> None:
-        """Before the last flush. Without the ids its lines are not written: it then only ends the file."""
+        """Before the last write. If it fails no line is written: that then only ends the file."""
         try:
             self._learn()
         except Exception:  # noqa: BLE001
@@ -299,6 +307,7 @@ class Recorder:
 
     def _detach(self) -> None:
         world.off()
+        self._cycles.clear()
         while self._unsubs:
             try:
                 self._unsubs.pop()()
@@ -311,7 +320,7 @@ class Recorder:
             self._detach()
             self.recording.close()
             self._learn_last()
-            writing = asyncio.ensure_future(self.hass.async_add_executor_job(self.recording.flush))
+            writing = asyncio.ensure_future(self.hass.async_add_executor_job(self._write_last, self._safe))
             if not (await asyncio.wait({writing}, timeout=LAST_SECS))[0]:   # it goes on in its thread
                 _LOGGER.warning("The disk is slow: the last file of the cycle recording may still be being finished")
             else:
@@ -342,7 +351,7 @@ class Recorder:
             finally:
                 if reason == "time":   # the lines from before the end; after the other reasons no more are written
                     self._learn_last()
-                await hass.async_add_executor_job(self.recording.flush)   # waits for one under way, and ends the file
+                await hass.async_add_executor_job(self._write_last, self._safe)
             size = await hass.async_add_executor_job(cycle_log.folder_mb, self.folder)
             _LOGGER.info("The cycle recording has ended, %s: %s (%.1f MB)", _WHY[reason], self.folder, size)
             _notify(hass, f"The recording has ended: {_WHY[reason]}. It is in {self.folder} ({size:.1f} MB). "

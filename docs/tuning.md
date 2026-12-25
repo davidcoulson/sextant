@@ -180,6 +180,8 @@ development, and only an administrator can call it.
   another while the folder holds more than 8192 MB.
 - To stop early, call it with `stop: true`. It also stops, with a notification, if
   the disk cannot keep up or something fails.
+- It needs the Bermuda fork's API to be answering: lines are written only once
+  Bermuda has said which ids to replace, so without it the recording stops early.
 - That folder is inside Home Assistant's config folder, so every backup includes
   the recordings, at their full size, until you delete them.
 
