@@ -100,8 +100,10 @@ dependable way.
 - Refused: anything but the tag of a full Sextant release, a release older than
   the add-on's `MIN_SEXTANT`, and a version not newer than what the install
   repository has.
-- If a publish fails, run it again with the same `ref`: that also finishes one
-  that stopped between its push and its release.
+- If a publish fails or breaks off, run it again: it looks at what the install
+  repository has and does what is missing (push, tag, release, zip). Do that
+  before copying workflow files there.
+- Every run ends by validating what is published.
 
 To try it from a branch, run Publish with the branch (or a full commit) as
 `ref` and `dry_run` ticked. It says what a publish would do, keeps the tree and
@@ -114,7 +116,11 @@ The work is done by `tools/publish_addon.sh`, taken from the release being
 published. Only the two workflow files, in
 `addons/<add-on>/.github/workflows/`, are copied to the install repository by
 hand, because a publish never touches `.github` there. Copy both whenever
-either changes here.
+either changes here; a run warns when they differ.
+
+Keep the Publish workflow in the install repository disabled until the first
+Sextant release that contains `tools/publish_addon.sh`. With an older release
+it fails, every day.
 
 ### Reloading while developing
 
