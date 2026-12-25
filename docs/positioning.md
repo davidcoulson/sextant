@@ -164,7 +164,7 @@ has held for that long already and that is still the best-supported, so one
 stray fix does not lock it. A wrong first room that lasts longer than that
 does lock: after a long restart, when a thing first appears or when it
 changes floor. A put-down thing (see Parked below) can then sit in the wrong
-room for some minutes, typically about six, before it corrects. A locked room
+room for up to about six minutes before it corrects. A locked room
 unlocks after
 `zone_unlock_secs` more than `zone_unlock_margin` outside, when it clearly
 moves, or when the locked room has kept under a tenth of the evidence for
