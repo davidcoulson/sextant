@@ -13,7 +13,7 @@ from homeassistant.exceptions import Unauthorized
 from sextant import api, calibration, cycle_recorder, ws
 from sextant import storage as st
 from sextant.const import (ADDON_CALIBRATION, ADDON_COMMANDS, ADDON_SERVICES, ADDON_TOYBOX, CALIBRATING_ENTITY_ID,
-                           CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID)
+                           HABIT_PAUSES_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, TOYBOX_ENTITY_IDS)
 from conftest import make_hass
 from test_cycle_recorder import _always_off  # noqa: F401 - the fixture is used by being here
 from test_services import _Call, _hass as _hass_with_services
@@ -220,31 +220,26 @@ def _toybox(entry_id="toybox"):
     return types.SimpleNamespace(entry_id=entry_id)
 
 
-@pytest.mark.parametrize("addon", [False, True])
-def test_a_cycle_publishes_the_two_sensors_only_without_a_toybox_entry(tmp_path, monkeypatch, addon):
+def test_a_cycle_publishes_neither_toybox_sensor_and_asks_for_no_toybox_entry(tmp_path, monkeypatch):
     async def scenario():
         hass, _bermuda, asked = await house.open_house(tmp_path, monkeypatch)
-        await house.start(hass)   # no add-on yet, so the core has made both
+        await house.start(hass)
         sensors = hass.data["sextant_sensors"]
-        assert {CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID} <= set(sensors)
-        hass.config_entries = _Entries(*([_toybox()] if addon else []))
-        monkeypatch.setattr(sextant, "holiday", lambda day: "christmas")
-        boards = []
-        monkeypatch.setattr(sextant, "_cat_board", lambda *a: boards.append(a) or ("Leela", {"day": [], "week": []}))
-        before = [sensors[e]._state for e in (HOLIDAY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID)]
+        assert not TOYBOX_ENTITY_IDS & set(sensors)
+        written = []
+        real = sextant.update_sextant_sensor_state
+        monkeypatch.setattr(sextant, "update_sextant_sensor_state", lambda hass, entity_id, *a, **k: written.append(entity_id) or real(hass, entity_id, *a, **k))
         asked.reads.clear()
         assert not await sextant._cycle_once(hass)
-        after = [sensors[e]._state for e in (HOLIDAY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID)]
-        assert after == (before if addon else ["christmas", "Leela"])
-        assert len(boards) == (0 if addon else 1)
-        # Through the door, once a cycle.
-        assert [args for _i, name, args in asked.reads if name == "entries.addon"] == [(ADDON_TOYBOX,)]
+        assert PEOPLE_HOME_ENTITY_ID in written and not TOYBOX_ENTITY_IDS & set(written)
+        assert not [args for _i, name, args in asked.reads if name == "entries.addon" and args == (ADDON_TOYBOX,)]
+        assert not {"holiday", "_cat_board"} & set(vars(sextant))
         await cycle_recorder.async_close(hass)
 
     asyncio.run(scenario())
 
 
-def test_release_entities_unloads_the_two_sensors(tmp_path):
+def test_release_entities_unloads_the_sensors_named(tmp_path):
     hass = _with_layout(tmp_path, {})
     removed = []
 
@@ -255,7 +250,7 @@ def test_release_entities_unloads_the_two_sensors(tmp_path):
 
         return types.SimpleNamespace(hass=hass if added else None, async_remove=async_remove)
 
-    ids = [CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID]
+    ids = [PEOPLE_HOME_ENTITY_ID, HABIT_PAUSES_ENTITY_ID]
     hass.data["sextant_sensors"] = {e: sensor(e) for e in (*ids, "sensor.other")}
     asyncio.run(api.get(hass).release_entities([*ids, "sensor.unknown"]))
     assert removed == ids and set(hass.data["sextant_sensors"]) == {"sensor.other"}
@@ -263,8 +258,12 @@ def test_release_entities_unloads_the_two_sensors(tmp_path):
     assert removed == ids
 
     # Disabled by the user, it was never added to Home Assistant, whose async_remove would raise.
-    hass.data["sextant_sensors"][HOLIDAY_ENTITY_ID] = sensor(HOLIDAY_ENTITY_ID, added=False)
+    hass.data["sextant_sensors"][HABIT_PAUSES_ENTITY_ID] = sensor(HABIT_PAUSES_ENTITY_ID, added=False)
     asyncio.run(api.get(hass).release_entities(ids))
+    assert removed == ids and set(hass.data["sextant_sensors"]) == {"sensor.other"}
+
+    # Pets Toybox asks for its two before it takes their registry entries: this core has neither loaded, and says nothing.
+    asyncio.run(api.get(hass).release_entities(sorted(TOYBOX_ENTITY_IDS)))
     assert removed == ids and set(hass.data["sextant_sensors"]) == {"sensor.other"}
 
     del hass.data["sextant_sensors"]   # the platform is not set up
@@ -616,7 +615,7 @@ def test_releasing_the_sensor_ends_the_core_s_run_and_saves_its_window(tmp_path)
             removed.append(1)
 
         hass.data["sextant_binary_sensors"] = {CALIBRATING_ENTITY_ID: types.SimpleNamespace(hass=hass, async_remove=async_remove)}
-        await api.get(hass).release_entities([HOLIDAY_ENTITY_ID])
+        await api.get(hass).release_entities([PEOPLE_HOME_ENTITY_ID])
         assert cal["mode"] == "auto" and not task.done(), "another sensor's release leaves the run alone"
         await api.get(hass).release_entities([CALIBRATING_ENTITY_ID])
         assert cal["mode"] == "off" and task.cancelled()

@@ -799,7 +799,7 @@ _collar_run: dict = {}      # slug -> [when its collar's unbroken run of still b
 COLLAR_QUIET_S = 60.0       # a collar unheard this long says nothing: its still run starts again (_collar_holds_floor)
 _slot_runs: dict = {}  # slug -> deque of (t, heard Shake, heard Fall), one per cycle that heard a Holy-IoT frame
 SHARE_WINDOW_S = 120.0
-_cat_activity: dict = {}  # slug -> {hour start: points} (activity.py), for sensor.sextant_cat_activity
+_cat_activity: dict = {}  # slug -> {hour start: points} (activity.py), which Sextant Pets Toybox reads (api.pet_activity)
 SHARE_MOVING = 0.25   # Willow 2026-12-01: 0 on the couch, 0.5-0.9 at dinner
 SHARE_FAST = 0.10     # her running about: 0.13-0.23 of cycles heard Fall
 SHARE_MIN_N = 5       # framed cycles (about 20 s) before the share speaks
@@ -7924,10 +7924,6 @@ def _maintain_rooms(hass):
 def _update_room_sensors(hass):
     """Who is in each room (rooms.py), and how many people are home, after the
     things and the people have been placed this cycle."""
-    toybox = api_mod.addon_owns(hass, ADDON_TOYBOX)   # then the holiday and the cat board are its to publish
-    # First, so a failure below cannot hold the cards' holiday pictures back.
-    if not toybox:
-        update_sextant_sensor_state(hass, HOLIDAY_ENTITY_ID, holiday(datetime.fromtimestamp(time.time(), _local_tz)))
     layout = get_layout(hass)
     layout = layout if isinstance(layout, dict) else {}
     from . import binary_sensor as rooms_platform  # noqa: PLC0415 - the platform imports this module
@@ -8008,31 +8004,6 @@ def _update_room_sensors(hass):
                **{k: p[k] for k in ("things", "classes") if p.get(k)}} for p in habits_mod.running_pauses(layout, time.time())]
     update_sextant_sensor_state(hass, HABIT_PAUSES_ENTITY_ID, len(pauses),
                                 {"pauses": pauses, "until": pauses[-1]["until"] if pauses else None})
-    if not toybox:
-        update_sextant_sensor_state(hass, CAT_ACTIVITY_ENTITY_ID, *_cat_board(hass, layout, now))
-
-
-def holiday(day):
-    """sensor.sextant_holiday's state for a date: new_year on 31 December and 1 January, christmas on 24-26 December, else none."""
-    md = (day.month, day.day)
-    return "new_year" if md in ((12, 31), (1, 1)) else "christmas" if (12, 24) <= md <= (12, 26) else "none"
-
-
-def _cat_board(hass, layout, now):
-    """The leaderboard: (the day's leader or "none", {"day", "week": ranked rows}). Cats only, by the
-    name of the person each stands for (each row's person); one whose collar sends no motion slots shows 0."""
-    owners = layout.get("thing_owners") or {}
-    cats = {}
-    for ent, cls in (layout.get("thing_classes") or {}).items():
-        if cls == "cat":
-            person = world.state(hass, owners.get(ent) or "")
-            cats[ent] = (getattr(person, "attributes", {}) or {}).get("friendly_name") or ent
-    day, week = (activity_mod.board(_cat_activity, cats, now, span) for span in (activity_mod.DAY_S, activity_mod.WEEK_S))
-    leader = day[0]["name"] if day and day[0].pop("raw") > 0 else "none"
-    for row in (*day, *week):
-        row.pop("raw", None)
-        row["person"] = owners.get(row["entity"])
-    return leader, {"day": day, "week": week, "fast_weight": activity_mod.FAST_WEIGHT}
 
 
 def _publish_classes(hass, keys, spots, rows, presence_of, classes, names, hold, now):
@@ -11958,6 +11929,7 @@ async def async_setup(hass, config):
                 _LOGGER.error(f"Failed to register panel: {e}")
         else:
             _LOGGER.info("Sextant sidebar panel is disabled by integration options.")
+        await _check_moved_toybox(hass)
         await _bump_card_resources(hass)
 
         # Move any legacy www/sextant_maps flat files into the Store (once), then
@@ -12222,6 +12194,8 @@ async def async_setup_entry(hass, entry):
         if change is ConfigEntryChange.ADDED and changed.domain == ADDON_CALIBRATION:
             # Not left to its setup, which may fail before it releases the sensor: from now on nothing here stops the run.
             entry.async_create_background_task(hass, _hand_over_calibration(), "sextant hand over calibration")
+        if change is ConfigEntryChange.ADDED and changed.domain == ADDON_TOYBOX:
+            ir.async_delete_issue(hass, DOMAIN, _MOVED_TOYBOX)   # what moved to it is back
         if changed.domain in FAMILY[1:]:
             if changed.state is ConfigEntryState.LOADED:
                 waited.discard(changed.entry_id)
@@ -12269,7 +12243,8 @@ async def async_setup_entry(hass, entry):
         if retrying := [e.entry_id for e in hass.config_entries.async_entries(addon) if e.state is ConfigEntryState.SETUP_RETRY]:
             waited.update(retrying)
         else:
-            _check_addon_soon(addon)
+            # Set up after Home Assistant has started (a reload): no start is coming to find code that did not load.
+            _check_addon_soon(addon, started=hass.is_running)
 
     @callback
     def _on_started(event) -> None:
@@ -12352,21 +12327,78 @@ async def _bump_card_resources(hass) -> None:
     The path's version segment is what keeps Home Assistant's service worker from mixing old and new modules, and
     editing it by hand after each update was missed or mistyped. Only resources already naming one of our files
     change; YAML-mode resources are the user's file, left alone.
+
+    The cat board card's resource is removed: its file went to Sextant Pets Toybox, which loads the card itself.
     """
     try:
         res = getattr(hass.data.get("lovelace"), "resources", None)
-        if res is None or not hasattr(res, "async_update_item"):
+        if res is None:
             return
-        await res.async_get_info()   # loads the storage collection
+        stored = hasattr(res, "async_update_item")
+        if stored:
+            await res.async_get_info()   # loads the storage collection
         names = await hass.async_add_executor_job(lambda: {p.name for p in FRONTEND_PATH.glob("*.js")})
         for item in list(res.async_items()):
             m = _CARD_RESOURCE.match(item.get("url") or "")
+            if m and m[1] == _CAT_BOARD_FILE:
+                if stored:
+                    await res.async_delete_item(item["id"])
+                    _LOGGER.info("Dashboard resource %s removed: the cat board card is Sextant Pets Toybox's now", item["url"])
+                else:
+                    _LOGGER.warning("The dashboard resource %s in your YAML names a file Sextant no longer has: remove it. "
+                                    "The cat board card is in Sextant Pets Toybox, which needs no resource", item["url"])
+                continue
             url = m and f"/sextant/v/{_CODE_VERSION}/{m[1]}"
-            if m and m[1] in names and item["url"] != url:
+            if stored and m and m[1] in names and item["url"] != url:
                 await res.async_update_item(item["id"], {"url": url})
                 _LOGGER.info("Dashboard resource %s now %s", item["url"], url)
     except Exception:   # a resource left on the old path still loads; never fail setup over it
         _LOGGER.exception("Could not update Sextant's dashboard resources")
+
+
+_CAT_BOARD_FILE = "sextant-cat-board.js"
+_MOVED_TOYBOX = "moved_pets_toybox"
+TOYBOX_URL = "https://github.com/davidcoulson/sextant-pets-toybox"
+# What a dashboard that used one of Pets Toybox's features names: its card, its pictures' keys on the where card, its sensors.
+_TOYBOX_SIGNS = ("sextant-cat-board", "christmas_picture", "new_year_picture", "away_picture", CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID)
+
+
+async def _used_toybox(hass) -> bool:
+    """Whether a dashboard resource names the core's old cat board file, or a storage-mode dashboard one of _TOYBOX_SIGNS.
+
+    Not the two sensors' registry entries: every house had those, used or not."""
+    lovelace = hass.data.get("lovelace")
+    res = getattr(lovelace, "resources", None)
+    if res is not None:
+        if hasattr(res, "async_get_info"):
+            await res.async_get_info()   # loads the storage collection
+        if any((m := _CARD_RESOURCE.match(item.get("url") or "")) and m[1] == _CAT_BOARD_FILE for item in res.async_items()):
+            return True
+    for dashboard in list((getattr(lovelace, "dashboards", None) or {}).values()):
+        if getattr(dashboard, "mode", None) != "storage":   # a YAML one is the user's files, which may be many: not parsed for this
+            continue
+        try:
+            text = await hass.async_add_executor_job(json.dumps, await dashboard.async_load(False))
+        except Exception:  # noqa: BLE001 - one nobody has edited has no config; one that cannot be read says nothing
+            continue
+        if any(sign in text for sign in _TOYBOX_SIGNS):
+            return True
+    return False
+
+
+async def _check_moved_toybox(hass) -> None:
+    """Say in Repairs where the cat board, the holiday sensor and the holiday and away pictures went, to a house that
+    used one and has no Sextant Pets Toybox entry. Before _bump_card_resources, which removes one of the signs.
+
+    Kept over a restart, and cleared only by adding the add-on: the signs may be gone by then."""
+    try:
+        if hass.config_entries.async_entries(ADDON_TOYBOX):
+            ir.async_delete_issue(hass, DOMAIN, _MOVED_TOYBOX)
+        elif await _used_toybox(hass):
+            ir.async_create_issue(hass, DOMAIN, _MOVED_TOYBOX, is_fixable=False, is_persistent=True, severity=ir.IssueSeverity.WARNING,
+                                  learn_more_url=TOYBOX_URL, translation_key=_MOVED_TOYBOX, translation_placeholders={"url": TOYBOX_URL})
+    except Exception:  # only a notice: never fail setup over it
+        _LOGGER.exception("Could not check for the features that moved to Sextant Pets Toybox")
 
 
 async def async_update_options(hass, entry):

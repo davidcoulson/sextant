@@ -1,0 +1,117 @@
+"""The Repairs notice for a house that used what moved to Sextant Pets Toybox and has no Toybox entry."""
+import json
+import types
+from pathlib import Path
+
+import pytest
+
+import sextant
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange, ConfigEntryState
+from sextant.const import ADDON_TOYBOX
+
+from test_addon_notice import _with_addon
+from test_card_resources import _Resources
+from test_requires import house, issues  # noqa: F401 - house is a fixture
+from test_setup import run
+
+NOTICE = ("sextant", "moved_pets_toybox")
+URL = "https://github.com/davidcoulson/sextant-pets-toybox"
+CAT_BOARD = {"id": "b", "type": "module", "url": "/sextant/v/1.0/sextant-cat-board.js"}
+WHERE = {"id": "a", "type": "module", "url": "/sextant/v/1.0/sextant-where-card.js"}
+
+
+class _Dashboard:
+    def __init__(self, config, mode="storage"):
+        self.config, self.mode, self.loads = config, mode, 0
+
+    async def async_load(self, force):
+        self.loads += 1
+        if self.config is None:
+            raise RuntimeError("ConfigNotFound")   # a dashboard nobody has edited yet
+        return self.config
+
+
+def _card(**entry):
+    return {"views": [{"cards": [{"type": "custom:sextant-where-card", "entities": [{"entity": "sensor.p_sextant_pet_location", **entry}]}]}]}
+
+
+@pytest.fixture
+def home(house, monkeypatch):  # noqa: F811
+    """No Toybox entry, and the resources and dashboards of a house that never used any of it."""
+    _with_addon(house, monkeypatch, ADDON_TOYBOX).addons.clear()
+    house.resources = _Resources([WHERE])
+    house.dashboards = {"lovelace": _Dashboard(_card(resting_picture="/p.jpg")), "empty": _Dashboard(None)}
+    house.hass.data["lovelace"] = types.SimpleNamespace(resources=house.resources, dashboards=house.dashboards)
+    return house
+
+
+def _start(home):
+    assert run(sextant.async_setup_entry(home.hass, home.entry)) is True
+    return issues(home.hass).get(NOTICE)
+
+
+def test_a_house_that_never_used_it_is_told_nothing(home):
+    assert _start(home) is None
+    assert home.dashboards["lovelace"].loads == 1
+
+
+def test_a_house_with_the_cat_board_and_no_toybox_is_told_where_it_went(home):
+    home.resources.items["b"] = dict(CAT_BOARD)
+    notice = _start(home)
+    assert notice["translation_key"] == "moved_pets_toybox" and notice["severity"] == "warning" and notice["is_fixable"] is False
+    assert notice["translation_placeholders"] == {"url": URL} and notice["learn_more_url"] == URL
+    assert set(home.resources.items) == {"a"}, "the resource of the file that is gone is removed, the where card's stays"
+    # The sign went with the resource: the notice must outlive that, and a restart.
+    assert notice["is_persistent"] is True
+    run(sextant.async_unload_entry(home.hass, home.entry))
+    assert _start(home) is notice
+
+
+@pytest.mark.parametrize("config", [
+    _card(christmas_picture="/x.jpg"), _card(new_year_picture="/n.jpg"), _card(away_picture="/a.jpg"),
+    {"views": [{"sections": [{"cards": [{"type": "custom:sextant-cat-board", "span": "week"}]}]}]},
+    {"views": [{"cards": [{"type": "entity", "entity": "sensor.sextant_cat_activity"}]}]},
+    {"views": [{"cards": [{"type": "markdown", "content": "{{ states('sensor.sextant_holiday') }}"}]}]},
+])
+def test_a_dashboard_that_uses_one_of_them_is_a_sign(home, config):
+    home.dashboards["pets"] = _Dashboard(config)
+    assert _start(home) is not None
+
+
+def test_a_yaml_dashboard_is_not_read_and_a_yaml_resource_is_a_sign(home):
+    home.dashboards["pets"] = yaml = _Dashboard(_card(christmas_picture="/x.jpg"), mode="yaml")
+    assert _start(home) is None and yaml.loads == 0
+    run(sextant.async_unload_entry(home.hass, home.entry))
+    home.hass.data["lovelace"].resources = types.SimpleNamespace(async_items=lambda: [CAT_BOARD])
+    assert _start(home) is not None
+
+
+def test_a_lovelace_that_cannot_be_read_fails_no_setup(home):
+    home.hass.data["lovelace"] = types.SimpleNamespace(resources=None, dashboards={"x": _Dashboard(object())})   # no JSON
+    assert _start(home) is None
+    home.hass.data["lovelace"] = None
+    run(sextant.async_unload_entry(home.hass, home.entry))
+    assert _start(home) is None
+
+
+def test_with_a_toybox_entry_there_is_no_notice_and_the_dashboards_are_not_read(home):
+    home.resources.items["b"] = dict(CAT_BOARD)
+    home.hass.data.setdefault("issues", {})[NOTICE] = {"an": "old one"}
+    home.addons.append(types.SimpleNamespace(entry_id="toy", domain=ADDON_TOYBOX, state=ConfigEntryState.LOADED, disabled_by="user"))
+    assert _start(home) is None
+    assert home.dashboards["lovelace"].loads == 0 and set(home.resources.items) == {"a"}
+
+
+def test_installing_toybox_clears_the_notice_without_a_reload_of_the_core(home):
+    home.resources.items["b"] = dict(CAT_BOARD)
+    assert _start(home)
+    added = types.SimpleNamespace(entry_id="toy", domain=ADDON_TOYBOX, state=ConfigEntryState.NOT_LOADED, disabled_by=None)
+    home.addons.append(added)
+    sextant.async_dispatcher_send(home.hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange.ADDED, added)
+    assert NOTICE not in issues(home.hass) and home.reloads == []
+
+
+def test_the_text():
+    text = json.loads((Path(sextant.__file__).parent / "translations/en.json").read_text(encoding="utf-8"))["issues"]["moved_pets_toybox"]
+    assert "Sextant Pets Toybox" in text["title"].format() and "]({url})" in text["description"]
+    assert URL in text["description"].format(url=URL)

@@ -10,7 +10,7 @@ import pytest
 import sextant  # noqa: F401
 from sextant import sensor as sn
 from sextant import storage as st
-from sextant.const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, GLOBAL_ENTITY_IDS, HOLIDAY_ENTITY_ID, UNTRACKED_ENTITY_ID
+from sextant.const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, GLOBAL_ENTITY_IDS, TOYBOX_ENTITY_IDS, UNTRACKED_ENTITY_ID
 
 from conftest import make_hass
 from homeassistant.helpers import device_registry as dr
@@ -327,36 +327,26 @@ def test_a_list_layout_and_a_deleted_vacuum_do_not_break_robot_sensors(tmp_path,
     sn.ensure_sensors_for_entity(hass, "dog", {}, [])        # must not raise
 
 
-TOYBOX_IDS = {CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID}
-
-
-def _set_up_with_toybox(tmp_path, monkeypatch, *entries):
-    """The platform set up with these Pets Toybox entries: the ids it made that belong to no thing."""
-    hass = _hass(tmp_path, tracked=set())
+@pytest.mark.parametrize("entries", [[], [types.SimpleNamespace(entry_id="toybox", disabled_by=None)]])
+def test_the_core_no_longer_creates_either_toybox_sensor_and_never_deletes_its_registry_entry(tmp_path, monkeypatch, entries):
+    """Sextant Pets Toybox makes them now, and takes the core's old registry entries over with their history
+    (its handover.py finds them on platform sextant), also when it is installed after this core."""
+    assert len(TOYBOX_ENTITY_IDS) == 2 and not TOYBOX_ENTITY_IDS & GLOBAL_ENTITY_IDS
+    hass = _hass(tmp_path, tracked={"cat"})   # something tracked, so the clean-up runs
     hass.config_entries = types.SimpleNamespace(async_entries=lambda domain: list(entries) if domain == ADDON_TOYBOX else [])
     _patch_bermuda(monkeypatch, hass)
     reg = er.async_get(hass)
-    for entity_id in TOYBOX_IDS:
-        reg.add(entity_id, unique_id=entity_id.removeprefix("sensor."))
+    kept = [reg.add("sensor.sextant_cat_activity", unique_id="sextant_cat_activity"),
+            reg.add("sensor.my_holiday", unique_id="sextant_holiday")]                    # one the user renamed
+    theirs = reg.add("sensor.sextant_holiday", platform=ADDON_TOYBOX, unique_id="sextant_holiday")   # taken over already
     added, add = _added()
     run(sn.async_setup_entry(hass, None, add))
-    assert {e.entity_id for e in added} == set(hass.data["sextant_sensors"])
-    assert TOYBOX_IDS <= set(reg.entities)   # the add-on moves these over itself, so the clean-up leaves them
-    return set(hass.data["sextant_sensors"])
-
-
-def test_with_a_toybox_entry_the_core_creates_neither_sensor(tmp_path, monkeypatch):
-    entry = types.SimpleNamespace(entry_id="toybox", disabled_by=None)
-    assert _set_up_with_toybox(tmp_path, monkeypatch, entry) == GLOBAL_ENTITY_IDS - TOYBOX_IDS
-
-
-def test_a_disabled_toybox_entry_still_keeps_the_core_from_making_copies(tmp_path, monkeypatch):
-    entry = types.SimpleNamespace(entry_id="toybox", disabled_by="user")
-    assert _set_up_with_toybox(tmp_path, monkeypatch, entry) == GLOBAL_ENTITY_IDS - TOYBOX_IDS
-
-
-def test_without_a_toybox_entry_the_core_creates_both_sensors(tmp_path, monkeypatch):
-    assert _set_up_with_toybox(tmp_path, monkeypatch) == GLOBAL_ENTITY_IDS
+    made = {e.entity_id for e in added}
+    assert not TOYBOX_ENTITY_IDS & made and GLOBAL_ENTITY_IDS <= made
+    assert all(reg.entities.get(e.entity_id) is e for e in (*kept, theirs)) and kept[1].entity_id == "sensor.my_holiday"
+    # Nor are they a thing's sensors, for the prune of things no longer tracked (asked twice: it waits for a second look).
+    assert [sn.prune_sensors_for_untracked(hass, {"cat"}) for _ in range(2)] == [0, 0]
+    assert all(reg.entities.get(e.entity_id) is e for e in (*kept, theirs))
 
 
 @pytest.mark.parametrize("tracked", [set(), {"cat"}])
@@ -371,7 +361,7 @@ def test_a_global_sensor_the_user_renamed_gets_its_id_back_and_keeps_its_registr
         entry.name, entry.icon, entry.area_id = "Mine", "mdi:cat", "den"
         renamed[fixed] = entry
     legacy = reg.add("sensor.gone_sextant_room", unique_id="sextant_room_gone")
-    alike = reg.add("binary_sensor.old", unique_id="sextant_holiday")   # only a sensor is one of the seven
+    alike = reg.add("binary_sensor.old", unique_id="sextant_people_home")   # only a sensor is one of the five
     added, add = _added()
     run(sn.async_setup_entry(hass, None, add))
     for fixed, entry in renamed.items():
