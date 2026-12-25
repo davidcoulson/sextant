@@ -39,16 +39,60 @@ test("a solve the self-test does not confirm is worse", () => {
 test("what the page holds outlives its element, and an answer that comes late reaches the element shown by then", () => {
   const kept = pageState(), first = {}, second = {};
   kept.show(first);
-  assert.deepEqual(first, { _cal: null, _busy: null, _calDuration: 600 });
+  assert.deepEqual(first, { _cal: null, _busy: null, _calDuration: 600, _down: null });
   kept.set(first, { _calDuration: 1800 });
   kept.set(first, { _busy: "solve" });
   kept.hide(first);
   kept.show(second);
-  assert.deepEqual(second, { _cal: null, _busy: "solve", _calDuration: 1800 });
+  assert.deepEqual(second, { _cal: null, _busy: "solve", _calDuration: 1800, _down: null });
   kept.set(first, { _busy: null, _cal: IDLE });   // the first one's solve is done
-  assert.deepEqual(second, { _cal: IDLE, _busy: null, _calDuration: 1800 });
+  assert.deepEqual(second, { _cal: IDLE, _busy: null, _calDuration: 1800, _down: null });
   kept.set(second, { _calDuration: 60 });
   assert.equal(first._calDuration, 1800);
+});
+
+test("a poll's answer is dropped once a later request's is shown, and a failed one is said until the next that succeeds", () => {
+  const kept = pageState(), closed = {}, el = {}, later = { ...IDLE, mode: "auto" };
+  kept.show(el);
+  const poll = kept.ask(), act = kept.ask();   // the poll was sent by an element that has closed since
+  kept.answer(el, act, later);
+  kept.answer(closed, poll, IDLE, true);
+  kept.down(closed, poll, "too late to matter");
+  assert.deepEqual([el._cal, el._down], [later, null]);
+  const first = kept.ask(), second = kept.ask();
+  kept.answer(el, first, IDLE);   // an action's own answer is the state when it ended: never dropped
+  assert.equal(el._cal, IDLE);
+  kept.down(el, second, "Sextant Calibration is not running");
+  assert.deepEqual([el._cal, el._down], [IDLE, "Sextant Calibration is not running"]);
+  kept.answer(el, kept.ask(), later, true);
+  assert.deepEqual([el._cal, el._down], [later, null]);
+});
+
+test("the buttons stay busy until every action sent has ended", () => {
+  const kept = pageState(), el = {};
+  kept.show(el);
+  kept.busy(el, "solve");
+  kept.busy(el, "auto");
+  kept.idle(el);
+  assert.equal(el._busy, "auto");
+  kept.idle(el);
+  assert.equal(el._busy, null);
+});
+
+test("what an action has to tell goes through its element, else the one shown now, else the next one shown", () => {
+  const kept = pageState(), first = {}, second = {}, told = [];
+  const tell = (what) => (el) => told.push([what, el]);
+  kept.show(first);
+  kept.tell(first, tell("a"));
+  kept.hide(first);
+  kept.tell(first, tell("b"));   // nobody to tell: kept
+  kept.tell(first, tell("c"));
+  assert.deepEqual(told, [["a", first]]);
+  kept.show(second);
+  kept.tell(first, tell("d"));
+  kept.hide(second);
+  kept.show(first);   // nothing is told twice
+  assert.deepEqual(told, [["a", first], ["b", second], ["c", second], ["d", second]]);
 });
 
 test("a row stays as it was put, until picking a floor opens or closes it", () => {
@@ -122,6 +166,7 @@ const DATA = { layout: { floor: [{ name: "Ground", receivers: [] }, { name: "Sec
 const RESULT = { pairs_used: 20, error_factor_before: 1.3, error_factor_after: 1.1, receivers: { a: 0.9, b: 1.4 }, rx_bias_db_equident: { a: 1, b: -2 },
   low_confidence: ["b"], missing_no_data: ["c"], missing_unmatched: ["d"] };
 const BAD = { ...RESULT, error_factor_after: 1.5, selftest: { none_m: 1, current_m: 0.8, new_m: 0.9, truth: { marks: 4, none_m: 2, current_m: 1, new_m: 1.5 } } };
+const SOLVED = (result) => ({ ...IDLE, results: { Ground: result }, appliable: ["Ground"] });
 const IDLE = { state: "idle", mode: "off", pair_counts: { "a|b": 3 }, receiver_count: 2, results: {}, floor: "Second" };
 
 /** A page with stand-ins for what draws or asks: its buttons by label, what it sent and said, and the answers to give. */
@@ -156,6 +201,15 @@ const row = (el) => {
   const [open, toggled] = find(el.render()).values;
   return { open, put: (to) => toggled({ target: { open: to } }) };
 };
+/** Run with the page open, as the panel shows it: what an action says goes through an element that is shown. */
+async function opened(p, run) {
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    p.el.connectedCallback();
+    await settle();
+    await run();
+  } finally { p.el.disconnectedCallback(); mock.timers.reset(); }
+}
 const settle = () => new Promise((done) => { setImmediate(done); });
 const STATUS = { type: "sextant/calibration/status" };
 const action = (name, extra) => ({ type: "sextant/calibration/action", action: name, ...extra });
@@ -191,8 +245,8 @@ test("the status is asked when the page opens, then every 10 s while it is visib
 });
 
 test("each control sends its action for the floor picked in the header", async () => {
-  const p = await page({ cal: { ...IDLE, results: { Ground: RESULT } }, answer: { applied: 2, reset: 3 } });
-  await p.el._poll();
+  const p = await page({ cal: SOLVED(RESULT), answer: { applied: 2, reset: 3 } });
+  await opened(p, async () => {
   p.sent.length = 0;
   p.buttons()["Duration (s)"].onChange("120");
   for (const label of ["Start run", "Cancel", "Solve now", "Apply corrections", "Reset"]) { p.buttons()[label].onClick(); await settle(); }
@@ -203,6 +257,7 @@ test("each control sends its action for the floor picked in the header", async (
   assert.deepEqual(p.said, ["Applied corrections to 2 proxy(ies)", "Reset 3 proxy(ies)"]);
   assert.deepEqual(p.asked, ["Reset corrections on Ground?"]);
   assert.deepEqual(p.events, [[true, true], [true, true]]);   // out of the panel's wrapper, for the apply and the reset only
+  });
 });
 
 test("coming back to the tab finds it as it was left: the duration, a solve still running, the status, the rows", async () => {
@@ -239,27 +294,99 @@ test("coming back to the tab finds it as it was left: the duration, a solve stil
 });
 
 test("a refused action is said, changes nothing, and frees the buttons", async () => {
-  const p = await page({ cal: { ...IDLE, results: { Ground: RESULT } } });
-  await p.el._poll();
+  const p = await page({ cal: SOLVED(RESULT) });
+  await opened(p, async () => {
   p.el.hass = { callWS: async () => { throw new Error("no such floor"); } };
-  // callWS is the panel's own, whose toast needs a page to write on
-  const lines = [];
-  globalThis.document.createElement = () => ({ setAttribute() {}, appendChild(c) { if (c.textContent) lines.push(c.textContent); }, children: [], remove() {} });
-  p.el.renderRoot = { querySelector: () => null, appendChild() {} };
-  mock.timers.enable({ apis: ["setTimeout"] });
-  try {
-    p.buttons()["Apply corrections"].onClick();
-    assert.equal(p.buttons()["Apply corrections"].disabled, true);
-    await settle();
-  } finally { mock.timers.reset(); delete globalThis.document.createElement; }
-  assert.deepEqual(lines, ["no such floor"]);
+  p.buttons()["Apply corrections"].onClick();
+  assert.equal(p.buttons()["Apply corrections"].disabled, true);
+  await settle();
+  assert.deepEqual([p.said, p.events], [["no such floor"], []]);
   assert.equal(p.buttons()["Apply corrections"].disabled, false);
-  assert.deepEqual([p.said, p.events], [[], []]);
+  // The switch moved by itself at the click, and the status did not: it is put back.
+  const drawn = { checked: true };
+  p.el.renderRoot = { querySelector: () => drawn };
+  p.buttons()["Auto calibration"].onChange(true);
+  await settle();
+  assert.equal(drawn.checked, false);
+  });
+});
+
+test("only a result the status offers can be applied", async () => {
+  const p = await page({ cal: { ...SOLVED(RESULT), appliable: [] } });
+  await p.el._poll();
+  const apply = p.buttons()["Apply corrections"];
+  assert.equal(apply.disabled, true);
+  assert.match(apply.title, /applied already.*Solve again/);
+  assert.match(drawnText(p.el.render()), /Ground: 20 pairs/);   // still shown
+});
+
+test("an apply that ends after the tab was left still says so and still tells the panel", async () => {
+  for (const back of ["before", "after"]) {
+    const p = await page({ cal: SOLVED(RESULT) });
+    p.el.connectedCallback();
+    await settle();
+    let applied;
+    p.el.hass = { callWS: () => new Promise((done) => { applied = done; }) };
+    p.buttons()["Apply corrections"].onClick();
+    p.el.disconnectedCallback();
+    const old = p.el, events = [];
+    const open = () => {
+      p.el = p.make();
+      p.el.addEventListener("layout-changed", () => events.push(p.el));
+      p.el.connectedCallback();
+    };
+    if (back === "before") open();
+    applied({ ...IDLE, applied: 2 });
+    await settle();
+    if (back === "after") { assert.deepEqual([p.said, events], [[], []]); open(); }
+    assert.deepEqual(p.said, ["Applied corrections to 2 proxy(ies)"]);
+    assert.deepEqual([events, p.events], [[p.el], []]);   // through the element that is shown, not the one that closed
+    assert.equal(old._cal.applied, 2);
+    p.el.disconnectedCallback();
+  }
+});
+
+test("a poll answered late, from a tab that was closed, does not put the old status back", async () => {
+  const p = await page();
+  let polled;
+  p.el.hass = { callWS: () => new Promise((done) => { polled = done; }) };
+  p.el.connectedCallback();
+  p.el.disconnectedCallback();
+  p.el = p.make();   // its own poll and a solve are answered first
+  p.el.connectedCallback();
+  await settle();
+  p.buttons()["Solve now"].onClick();
+  await settle();
+  polled({ ...IDLE, error: "from before" });
+  await settle();
+  assert.doesNotMatch(drawnText(p.el.render()), /from before/);
+  p.el.disconnectedCallback();
+});
+
+test("a status that is refused says not available and why, disables the controls, and the next one that succeeds recovers", async () => {
+  const p = await page({ cal: SOLVED(RESULT) });
+  const works = p.el.hass;
+  p.el.hass = { callWS: async () => { throw new Error("Sextant Calibration is not running"); } };
+  await p.el._poll();
+  assert.match(drawnText(p.el.render()), /Calibration is not available: Sextant Calibration is not running/);
+  assert.doesNotMatch(drawnText(p.el.render()), /Loading/);
+  p.el.hass = works;
+  await p.el._poll();
+  const labels = ["Start run", "Cancel", "Solve now", "Apply corrections", "Reset", "Auto calibration"];
+  assert.deepEqual(labels.map((l) => p.buttons()[l].disabled), [false, false, false, false, false, false]);
+  p.el.hass = { callWS: async () => { throw new Error("Sextant Calibration is not running"); } };
+  await p.el._poll();
+  assert.match(drawnText(p.el.render()), /Calibration is not available: Sextant Calibration is not running.*pairs sampled/);
+  assert.deepEqual(labels.map((l) => p.buttons()[l].disabled), [true, true, true, true, true, true]);
+  p.el.hass = works;
+  await p.el._poll();
+  assert.doesNotMatch(drawnText(p.el.render()), /not available/);
+  assert.equal(p.buttons()["Start run"].disabled, false);
 });
 
 test("a solve that is worse is applied only after a yes, and a reset too", async () => {
   for (const confirmed of [false, true]) {
-    const p = await page({ cal: { ...IDLE, results: { Ground: BAD } }, confirmed });
+    const p = await page({ cal: SOLVED(BAD), confirmed });
     await p.el._poll();
     p.sent.length = 0;
     p.buttons()["Apply anyway"].onClick();
@@ -297,7 +424,8 @@ test("the page is the core's own, in every state", async () => {
       { ...IDLE, mode: "auto", started_at: now - 9000, last_solved_at: now - 60, results: { Ground: BAD, Second: RESULT }, ...decided("apply") },
       { ...IDLE, results: { Ground: RESULT }, ...decided("revert") }, { ...IDLE, results: { Ground: BAD }, ...decided("hold") }];
     for (const cal of states) for (const floor of ["Ground", "Second", null]) for (const busy of [null, "solve"]) {
-      assert.equal(drawn(mine, cal, floor, busy), drawn(theirs, cal, floor, busy));
+      // The add-on's own: it offers Apply only for the results its status lists. The core's page offers it for any.
+      assert.equal(drawn(mine, cal && { ...cal, appliable: Object.keys(cal.results) }, floor, busy), drawn(theirs, cal, floor, busy));
     }
     assert.match(drawn(mine, states[5], "Ground", null), /would not help/);
   } finally { mock.timers.reset(); }
