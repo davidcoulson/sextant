@@ -5,15 +5,15 @@ sextant.reload_code never leaves it holding old code. INTERFACE goes up when som
 """
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from importlib import import_module
 
 from homeassistant.core import HomeAssistant, ServiceCall
 
-from . import world
+from . import calibration, world
 from .activity import FAST_WEIGHT
 from .const import ADDON_COMMANDS, ADDON_SERVICES, DOMAIN
-from .storage import get_layout
+from .storage import LAYOUT_LOCK, get_layout, get_layout_for_edit, get_layout_version, load_truth, save_layout
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -119,6 +119,80 @@ class SextantApi:
 
         return remove
 
+    def proxies(self) -> dict:
+        """The placed proxies of each floor and what a calibration run needs of them, as copies: x and y in the
+        floor's pixels, scale in pixels to the metre, height in metres. ``version`` is for apply_corrections."""
+        layout = get_layout(self._hass)
+        if not isinstance(layout, dict):   # a fresh install's is an empty list
+            layout = {}
+        return {"version": get_layout_version(self._hass), "target": calibration._calibration_target(layout),
+                "auto_calibration": bool(layout.get("auto_calibration")),
+                "floors": {floor.get("name"): {
+                    "scale": float(floor["scale"]) if floor.get("scale") else None,
+                    "auto": bool((floor.get("calibration") or {}).get("auto")),
+                    "proxies": {str(r["entity_id"]): _proxy(r) for r in floor.get("receivers", []) if r.get("entity_id")}}
+                    for floor in layout.get("floor", [])}}
+
+    async def proxy_ranges(self) -> dict:
+        """One round of the ranges between the proxies, over every floor: {"source": "ranging" | "dump",
+        "pairs": {"tx|rx": [metres, ...]}, "matched": [slug, ...]}. Raises when Bermuda's dump fails."""
+        return await calibration.collect_round(self._hass)
+
+    async def apply_corrections(self, floor: str, factors: dict[str, float], *, auto: bool, stats: dict,
+                                if_version: int | None = None) -> dict:
+        """Store a floor's correction factors where the layout's target says, in the layout or in Bermuda.
+
+        ``stats`` is {"pairs_used", "error_factor_before", "error_factor_after"}. Answers {"updated": int,
+        "restart": [slug, ...], "stale": bool}. ``restart`` names the proxies whose offsets in Bermuda changed:
+        drop the ranges they heard before. Stale: the layout is no longer ``if_version``, and nothing was written."""
+        async with LAYOUT_LOCK:
+            if if_version is not None and if_version != get_layout_version(self._hass):
+                return {"updated": 0, "restart": [], "stale": True}
+            layout = get_layout_for_edit(self._hass)
+            if not layout:
+                raise ValueError("No Sextant data saved.")
+            stored = calibration._find_floor(layout, floor)
+            if stored is None:
+                raise ValueError(f'Floor "{floor}" no longer exists.')
+            updated, restart = await calibration._write_floor_corrections(
+                self._hass, layout, stored, {**stats, "receivers": factors}, auto=auto)
+            return {"updated": updated, "restart": restart, "stale": False}
+
+    async def revert_corrections(self, floor: str, *, reason: str, selftest: dict | None = None) -> dict[str, float]:
+        """Take out the factors an automatic run stored on this floor, and keep why with it: what was removed.
+
+        A proxy left out of calibration keeps its own."""
+        return await calibration.revert_floor_corrections(self._hass, floor, reason, selftest)
+
+    async def reset_corrections(self, floor: str) -> int:
+        """Remove every correction on this floor, the offsets Sextant wrote into Bermuda too: how many."""
+        return await calibration.reset_corrections(self._hass, {"applied": {}}, floor)
+
+    async def set_auto_flag(self, enabled: bool) -> None:
+        """Store whether calibration runs by itself. It starts and stops nothing."""
+        async with LAYOUT_LOCK:
+            layout = get_layout_for_edit(self._hass)
+            if not layout:
+                raise ValueError("No Sextant data saved yet.")
+            if bool(layout.get("auto_calibration")) != bool(enabled):
+                layout["auto_calibration"] = bool(enabled)
+                await save_layout(self._hass, layout)
+
+    async def selftest(self, samples: dict[str, list[float]], corrections: dict[str, float] | None = None,
+                       floors: Iterable[str] | None = None) -> dict:
+        """How far each proxy lands from its place when the others locate it, with these factors over the stored
+        ones. It runs in another thread, so ``samples`` ({"tx|rx": [metres, ...]}) must be a copy."""
+        return await self._hass.async_add_executor_job(_core().run_selftest, self._hass, samples, corrections, floors)
+
+    async def truth_errors(self, floor: str, candidates: dict[str, dict[str, float]]) -> dict | None:
+        """How far this floor's pins land under each named set of factors: {"marks": int, "<name>_m": metres, ...},
+        or None with no pin to score."""
+        marks = [m for m in (await load_truth(self._hass)).get("marks", []) if m.get("floor") == floor]
+        if not marks:
+            return None
+        return await self._hass.async_add_executor_job(
+            _core().truth_errors_by_corrections, get_layout(self._hass), marks, floor, candidates)
+
     async def release_entities(self, entity_ids) -> None:
         """Unload these of the core's sensors, so an add-on can take them over. Their registry entries stay.
 
@@ -137,6 +211,15 @@ class SextantApi:
                     error = error or err
         if error is not None:
             raise error
+
+
+def _proxy(receiver: dict) -> dict:
+    cords, height, correction = receiver.get("cords") or {}, receiver.get("height"), receiver.get("correction")
+    return {**{axis: None if cords.get(axis) is None else float(cords[axis]) for axis in ("x", "y")},
+            # the ranges calibration._build_receiver_map takes, which leave out a hand-edited NaN
+            "height": float(height) if isinstance(height, (int, float)) and 0 <= height <= 10 else None,
+            "correction": float(correction) if isinstance(correction, (int, float)) and correction > 0 else None,
+            "calibrate": receiver.get("calibrate") is not False}
 
 
 def get(hass) -> SextantApi | None:

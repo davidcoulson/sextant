@@ -27,6 +27,7 @@ hard way: zones all went "unknown" the moment the first corrections landed).
 
 from .const import DOMAIN, INVALID_RANGE_M
 import asyncio
+import copy
 import json
 import logging
 import math
@@ -47,6 +48,7 @@ _LOGGER = logging.getLogger(__name__)
 from . import bermuda_source
 from .storage import (
     LAYOUT_LOCK,
+    get_layout,
     get_layout_for_edit,
     save_layout,
     load_calib_state,
@@ -809,6 +811,19 @@ async def _collect_samples(hass, cal: dict) -> str:
     return "dump"
 
 
+async def collect_round(hass) -> dict:
+    """One round over every floor, into a window of its own: {"source": "ranging" | "dump",
+    "pairs": {"tx|rx": [metres, ...]}, "matched": [slug, ...]}. Raises what the dump raises."""
+    layout = get_layout(hass)
+    if not isinstance(layout, dict):   # a fresh install's is an empty list
+        layout = {}
+    cal = {"receivers": _build_receiver_map(layout), "all_placed_slugs": _all_placed_slugs(layout),
+           "samples": {}, "matched_placed": {}}
+    source = await _collect_samples(hass, cal)
+    return {"source": source, "pairs": {pair: list(window) for pair, window in cal["samples"].items()},
+            "matched": sorted(cal["matched_placed"])}
+
+
 def _round_gap(interval: float, source: str) -> float:
     """Seconds to the next sample round: longer when the last one came from
     the dump_devices service (DUMP_INTERVAL_FACTOR)."""
@@ -1324,10 +1339,12 @@ def _commit_bermuda_offsets(hass, updates: dict, pushed: set) -> None:
         del samples[key]
 
 
-async def _write_floor_corrections(hass, coords, floor, result, *, auto: bool) -> int:
+async def _write_floor_corrections(hass, coords, floor, result, *, auto: bool) -> tuple[int, list[str]]:
     """Apply a solve result to one floor, per calibration_target, and save the
-    layout. Returns the number of receivers (or Bermuda scanners) updated."""
+    layout. Returns the number of receivers (or Bermuda scanners) updated, and
+    the slugs whose offsets in Bermuda changed."""
     target = _calibration_target(coords)
+    pushed = set()
     if target == "bermuda":
         updates, pushed = _push_corrections_to_bermuda(hass, coords, floor, result)
         updated = len(updates)
@@ -1360,7 +1377,7 @@ async def _write_floor_corrections(hass, coords, floor, result, *, auto: bool) -
     await save_layout(hass, coords)
     if target == "bermuda":
         _commit_bermuda_offsets(hass, updates, pushed)
-    return updated
+    return updated, sorted(pushed)
 
 
 async def apply_corrections(hass, cal: dict, floor_name: str) -> int:
@@ -1384,7 +1401,7 @@ async def _apply_result_locked(hass, cal: dict, result: dict) -> int:
     if floor is None:
         raise ValueError(f'Floor "{result["floor"]}" no longer exists.')
 
-    updated = await _write_floor_corrections(hass, coords, floor, result, auto=False)
+    updated, _ = await _write_floor_corrections(hass, coords, floor, result, auto=False)
     cal["applied"][floor.get("name")] = dict(result["receivers"])
     return updated
 
@@ -1422,6 +1439,32 @@ async def reset_corrections(hass, cal: dict, floor_name: str) -> int:
         cal["applied"].pop(floor.get("name"), None)
 
         await save_layout(hass, coords)
+        return removed
+
+
+async def revert_floor_corrections(hass, floor_name: str, reason: str, selftest: dict | None) -> dict[str, float]:
+    """Take out the corrections auto wrote on one floor and save. Returns what was removed.
+
+    The auto loop has its own copy (_auto_solve_and_apply_locked) until calibration leaves the core."""
+    async with LAYOUT_LOCK:
+        coords = await _read_coords(hass)
+        if not coords:
+            raise ValueError("No Sextant data saved.")
+        floor = _find_floor(coords, floor_name)
+        if floor is None:
+            raise ValueError(f'No floor named "{floor_name}".')
+
+        # Kept with the layout (and its snapshots): why they went, and what
+        # they were, so a removal can be explained and undone afterwards.
+        # Not a proxy taken out of calibration: its correction is the user's.
+        removed = {str(r.get("entity_id")): r.pop("correction") for r in floor.get("receivers", [])
+                   if "correction" in r and r.get("calibrate") is not False}
+        floor["calibration"] = {**(floor.get("calibration") or {}),
+                                "applied_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                "auto": True, "reverted": True, "reason": reason,
+                                "selftest": copy.deepcopy(selftest), "removed": dict(removed)}
+        await save_layout(hass, coords)
+        _LOGGER.warning("Auto-calibration removed its %d corrections on %s: %s", len(removed), floor.get("name"), reason)
         return removed
 
 
