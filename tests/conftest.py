@@ -469,7 +469,7 @@ def make_hass(config_dir=None):
     made = {}
     hass.services = types.SimpleNamespace(
         made=made, async_register=lambda domain, name, handler, schema=None, **_kw: made.__setitem__((domain, name), handler),
-        async_remove=lambda domain, name: made.pop((domain, name), None))
+        async_remove=lambda domain, name: made.pop((domain, name), None), has_service=lambda domain, name: (domain, name) in made)
     return hass
 
 

@@ -1,6 +1,6 @@
 """Calibration runs live in Sextant Calibration: the core measures nothing, and tells a house that calibrated."""
+import inspect
 import re
-import time
 import types
 from pathlib import Path
 
@@ -186,24 +186,17 @@ def test_every_function_left_in_calibration_has_a_caller():
         assert uses >= 2, f"{name} is defined in calibration.py and used nowhere"
 
 
-def test_a_real_size_window_is_checked_without_holding_the_event_loop(tmp_path):
-    """3000 pairs of 720 readings took 0.4 s on the loop when each value was checked in a call of its own."""
+def test_a_window_of_floats_is_checked_without_a_call_for_each_value(tmp_path, monkeypatch):
+    """3000 pairs of 720 readings took 0.3 s on the event loop when each value was checked in a call of its own."""
     hass = _hass(tmp_path)[0]
-    window = {f"t{i}|r{i}": [float(k % 9) + 0.5 for k in range(720)] for i in range(3000)}
+    window = {f"t{i}|r{i}": [float(k % 9) + 0.5 for k in range(720)] for i in range(50)}
+    window["mixed|pair"] = [8, 9.5]
     api._registered(hass, "window")[object()] = lambda: window
-    took = []
-    for _ in range(3):
-        began = time.perf_counter()
-        got = api.range_window(hass)
-        took.append(time.perf_counter() - began)
-    assert got == window and got["t0|r0"] is not window["t0|r0"]
-    plain = []
-    for _ in range(3):
-        began = time.perf_counter()
-        {pair: list(values) for pair, values in window.items()}
-        plain.append(time.perf_counter() - began)
-    # Against a plain copy on the same machine, not the clock: the per-value check took eight to nine of them, this three.
-    assert min(took) < 5 * min(plain) + 0.01, (min(took), min(plain))
+    checked, finite = [], api._finite
+    monkeypatch.setattr(api, "_finite", lambda value, what: checked.append(value) or finite(value, what))
+    got = api.range_window(hass)
+    assert checked == [8, 9.5], "only the pair that is not all floats"
+    assert got == window and got["t0|r0"] is not window["t0|r0"] and type(got["mixed|pair"][0]) is float
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), "8", None, True, 10 ** 400])
@@ -214,3 +207,47 @@ def test_the_quick_check_of_a_window_still_refuses_what_the_slow_one_did(tmp_pat
     api._registered(hass, "window")[object()] = lambda: {"r0|r1": (8, 9.5)}
     got = api.range_window(hass)
     assert got == {"r0|r1": [8.0, 9.5]} and [type(v) for v in got["r0|r1"]] == [float, float]
+
+
+def test_each_service_an_add_on_may_answer_has_its_fields():
+    assert set(api._SERVICE_SCHEMAS) == ADDON_SERVICES
+
+
+def test_a_service_that_cannot_be_made_leaves_no_handler_behind(tmp_path):
+    hass = _hass(tmp_path)[0]
+    hass.services.async_register = lambda *_a, **_k: 1 / 0
+    hass.data["sextant"]["api"] = a = api.SextantApi(hass)
+    with pytest.raises(ZeroDivisionError):
+        a.register_service("start_calibration", lambda call: None)
+    assert api.service(hass, "start_calibration") is None
+
+
+def test_a_code_reload_takes_out_the_calibration_services_of_the_code_before_it(house):  # noqa: F811
+    """reload_code keeps the registered services: the five of a core that still calibrated would run its old code."""
+    hass = house.hass
+    left = {("sextant", name) for name in ADDON_SERVICES} | {("sextant", "get_map"), ("light", "start_calibration")}
+    removed = []
+    hass.services.has_service = lambda domain, name: (domain, name) in left
+    hass.services.async_remove = lambda domain, name: removed.append(name) or left.discard((domain, name))
+    hass.data["sextant_services_registered"] = True   # as after a reload
+    hass.data[api.REGISTERED] = {"services": {"cancel_calibration": (object(), lambda call: None)}}   # the add-on's, kept
+    run(sextant.async_setup_entry(hass, house.entry))
+    assert sorted(removed) == sorted(ADDON_SERVICES - {"cancel_calibration"})
+    assert left == {("sextant", "cancel_calibration"), ("sextant", "get_map"), ("light", "start_calibration")}
+
+
+def test_every_save_path_tells_of_a_moved_proxy(tmp_path):
+    """Sextant Calibration follows sextant_layout_changed, now that no save hands a running window the new places.
+    Each of the five save paths writes through storage.save_layout, and that fires it."""
+    hass, handlers = _hass(tmp_path)
+    paths = [ws.ws_layout_save, ws.ws_snapshots_restore, sextant.SextantSaveAPIText._write_save,
+             handlers["update_layout"], handlers["import_layout"]]
+    for path in paths:
+        assert "await save_layout(hass, " in inspect.getsource(inspect.unwrap(path)), path
+    hass.events.clear() if hasattr(hass, "events") else None
+    fired = []
+    hass.bus = types.SimpleNamespace(async_fire=lambda name, data=None: fired.append((name, data)))
+    layout = st.get_layout_for_edit(hass)
+    layout["floor"][0]["receivers"][0]["cords"]["x"] += 50
+    run(st.save_layout(hass, layout))
+    assert [(name, data["floors"]) for name, data in fired] == [("sextant_layout_changed", ["F"])]

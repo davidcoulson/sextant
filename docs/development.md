@@ -15,7 +15,7 @@ to know; the numbers before it (up to 3.17.76) were sequential.
 | What | Where |
 |---|---|
 | Layout: floors, rooms, spots, proxies, heights, corrections, tuning, thing names and classes | `config/.storage/sextant` |
-| Calibration solves and the rolling sample window | `config/.storage/sextant_calibration_state` |
+| Calibration solves and the rolling sample window (the add-on Sextant Calibration's) | `config/.storage/sextant_calibration_state` |
 | Stability baselines | `config/.storage/sextant_kpi_baselines` |
 | Location pins with their samples | `config/.storage/sextant_truth` |
 | Learned fingerprint gains, saved every five minutes so a restart starts warm | `config/.storage/sextant_fingerprint_gains` |

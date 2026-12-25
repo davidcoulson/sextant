@@ -29,11 +29,12 @@ behind a thick wall or in a metal box can read far away while drawn right.
 The whole-house CEP95 is published as
 `sensor.sextant_position_accuracy` (metres) with per-floor and per-room
 figures in its attributes; the full detail is at `/api/sextant/selftest`.
-The self-test works from the calibration sample window, so a floor only has
-figures once it has been sampled: a manual run samples one floor and
-replaces the window, while **Auto calibration** keeps every floor sampled
-in a rolling six-hour window. Turn it on if you want the whole house
-covered.
+The self-test works from the samples of the add-on
+[Sextant Calibration](https://github.com/davidcoulson/sextant-calibration), and has no figures
+without it. With it, a floor has figures once it has been sampled: a manual
+run samples one floor and replaces the window, while **Auto calibration** on
+its Calibration page keeps every floor sampled in a rolling six-hour window.
+Turn that on if you want the whole house covered.
 
 **Wi-Fi signal by room** ranks the rooms by the median of their
 [Wi-Fi signal](live.md#wi-fi-signal) squares, weakest first. Each row

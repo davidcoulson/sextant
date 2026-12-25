@@ -85,7 +85,7 @@ from .storage import (
     save_layout,
 )
 from .const import BERMUDA_FEATURES, BERMUDA_URL, MIN_BERMUDA_FORK
-from .const import ACCURACY_ENTITY_ID, ADDON_CALIBRATION, ADDON_TOYBOX, CALIBRATING_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
+from .const import ACCURACY_ENTITY_ID, ADDON_CALIBRATION, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
 from . import history as history_mod
 from . import habits as habits_mod
 from . import bermuda_source
@@ -11770,6 +11770,11 @@ async def async_setup(hass, config):
         if "sextant_services_registered" not in hass.data:
             _register_calibration_services(hass)
             hass.data["sextant_services_registered"] = True
+        # A code reload keeps the services of the code before it: a calibration service with no handler of
+        # Sextant Calibration's behind it is that code's own, and would start its run.
+        for name in api_mod.ADDON_SERVICES:
+            if api_mod.service(hass, name) is None and hass.services.has_service(DOMAIN, name):
+                hass.services.async_remove(DOMAIN, name)
         _register_websocket(hass)
 
         config_path = hass.config.path()

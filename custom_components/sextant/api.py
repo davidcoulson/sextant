@@ -121,7 +121,11 @@ class SextantApi:
                 raise HomeAssistantError(NO_CALIBRATION, translation_domain=DOMAIN, translation_key="calibration_not_running")
             await current(call)
 
-        async_register_admin_service(hass, DOMAIN, name, answer, schema=_SERVICE_SCHEMAS[name])
+        try:
+            async_register_admin_service(hass, DOMAIN, name, answer, schema=_SERVICE_SCHEMAS[name])
+        except BaseException:
+            forget()   # no handler without its service
+            raise
 
         def remove() -> None:
             if forget():
