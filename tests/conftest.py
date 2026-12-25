@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import types
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -232,7 +233,8 @@ def _install_homeassistant_stubs():
     # on its parent (as done for panel_custom above).
     helpers.storage = sys.modules["homeassistant.helpers.storage"]
     _module("homeassistant.helpers.event", async_track_state_change_event=lambda *a, **k: None,
-            async_track_time_interval=lambda *a, **k: (lambda: None))
+            async_track_time_interval=lambda *a, **k: (lambda: None),
+            async_track_time_change=lambda *a, **k: (lambda: None))
     # The repairs registry: {(domain, issue_id): the create call's keywords} in hass.data.
     _module(
         "homeassistant.helpers.issue_registry",
@@ -299,7 +301,7 @@ def _install_homeassistant_stubs():
         ServiceResponse=dict, SupportsResponse=types.SimpleNamespace(NONE="none", ONLY="only", OPTIONAL="optional"),
     )
     error = _translated_error()
-    _module("homeassistant.exceptions", HomeAssistantError=error, ConfigEntryNotReady=type("ConfigEntryNotReady", (error,), {}), Unauthorized=type("Unauthorized", (Exception,), {"__init__": lambda self, **kw: Exception.__init__(self, kw)}))
+    _module("homeassistant.exceptions", HomeAssistantError=error, ConfigEntryNotReady=type("ConfigEntryNotReady", (error,), {}), PlatformNotReady=type("PlatformNotReady", (error,), {}), Unauthorized=type("Unauthorized", (Exception,), {"__init__": lambda self, **kw: Exception.__init__(self, kw)}))
     # `from homeassistant.helpers import config_validation as cv` reads the
     # attribute off the parent package (like panel_custom above).
     helpers.config_validation = _module(
@@ -386,7 +388,7 @@ def _install_homeassistant_stubs():
             PERCENTAGE="%", EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"),
             EVENT_HOMEASSISTANT_STOP="homeassistant_stop",
             EVENT_HOMEASSISTANT_FINAL_WRITE="homeassistant_final_write")
-    _module("homeassistant.util", slugify=lambda s: s)
+    _module("homeassistant.util", slugify=lambda s: s, dt=_module("homeassistant.util.dt", now=lambda: datetime.now().astimezone()))
     _module("homeassistant.util.unit_conversion", DistanceConverter=_FakeDistanceConverter)
     _module(
         "voluptuous",
