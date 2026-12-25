@@ -28,7 +28,7 @@ EXPECTED_READERS = {
     "bermuda.async_get_scanner_directory", "bermuda.async_get_readings_by_address", "bermuda.dump",
     "adverts.worn_now", "adverts.in_use_now", "tags.levels_now", "tags.beacons_now",
     "registry.radars", "registry.robot_map", "registry.wifi", "registry.access_points", "registry.entities", "registry.phones",
-    "registry.device_name", "registry.has", "registry.battery",
+    "registry.device_name", "registry.has", "registry.battery", "registry.device_count",
     "entries.unifi", "entries.mobile_app", "entries.roborock", "entries.options", "entries.addon", "config.has_recorder",
     "service.roborock.get_vacuum_current_position", "service.ecovacs.raw_get_positions",
     "history.last_charge",
@@ -1016,3 +1016,28 @@ def test_whether_an_id_is_taken_is_read_through_the_door(monkeypatch):
     assert follows(free) == "binary_sensor.hall"
     world.replay(Source({}))
     assert follows(taken) == "binary_sensor.hall_ground"
+
+
+def test_the_number_of_devices_is_read_through_the_door(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sextant, "_wifi_access_points_uncached", lambda *a: calls.append(1) or {})
+    monkeypatch.setattr(sextant, "get_layout_version", lambda hass: 1)
+    monkeypatch.setattr(sextant, "_wifi_ap_cache", {"key": None, "at": 0.0, "out": None})
+    monkeypatch.setattr(sextant.dr, "async_get", lambda hass: types.SimpleNamespace(devices=dict.fromkeys("abc")))
+
+    def asked():
+        """Whether the access points were looked up again."""
+        before = len(calls)
+        sextant._wifi_access_points(None, {}, ["02:00:00:00:00:01"])
+        return len(calls) > before
+    assert (asked(), asked()) == (True, False)
+    sink = Sink()
+    world.record(sink)
+    assert asked() is False
+    monkeypatch.setattr(sextant.dr, "async_get", lambda hass: 1 / 0)
+    assert asked() is True
+    assert [call[2:] for call in sink.calls] == [("registry.device_count", (), 3), ("registry.device_count", (), None)]
+    world.replay(Source({"registry.device_count": 3}))
+    assert (asked(), asked()) == (True, False)
+    world.replay(Source({}))
+    assert asked() is True and sextant._wifi_ap_cache["key"][2] == 0
