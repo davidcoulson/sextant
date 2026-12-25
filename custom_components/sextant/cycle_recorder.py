@@ -46,7 +46,7 @@ TEACHES = "bermuda.async_get_tracked_devices"
 EVENTS = ("sextant_layout_changed", "sextant_person_arrived", "sextant_person_left", "sextant_first_arrived",
           "sextant_everyone_left", "sextant_person_room_changed", "sextant_room_occupancy_changed")
 _WHY = {"time": "the set time is over", "size": "it reached its size limit",
-        "overload": "the disk could not keep up", "error": "it failed (see the log)"}
+        "overload": "the disk could not keep up, or Bermuda did not answer", "error": "it failed (see the log)"}
 
 
 def _window(hass) -> Store:

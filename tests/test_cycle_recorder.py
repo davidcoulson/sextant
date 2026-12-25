@@ -853,7 +853,7 @@ def test_with_no_cycle_the_fallback_writes_after_30_seconds(tmp_path, bermuda, a
         queued = recorder.recording.queued
         recorder.tick(98, "radar", time.time(), recorder._flushed + 29)
         assert hass.held == []
-        recorder.tick(99, "radar", time.time(), recorder._flushed + 30)
+        recorder.tick(99, "radar", time.time(), recorder._flushed + 31)   # not 30: see _end_it
         assert [args for _fn, args in hass.held] == [(queued + 1,)]
 
     asyncio.run(scenario())
@@ -937,7 +937,7 @@ def _bermuda_answers(monkeypatch, *ids):
 async def _end_it(hass, by):
     recorder = hass.data[cycle_recorder.DATA]
     if by == "fallback":
-        recorder.tick(99, "radar", time.time(), recorder._flushed + 30)
+        recorder.tick(99, "radar", time.time(), recorder._flushed + 31)   # not 30: a sum of floats can come out just under it
     elif by == "stop":
         await cycle_recorder.async_close(hass)
     elif by == "unload":
@@ -986,6 +986,19 @@ def test_a_silent_bermuda_keeps_what_it_has_not_answered_for_off_the_disk(tmp_pa
         else:
             assert recorder.recording.closed == ("time" if by == "time" else "stopped") and _ended(tmp_path)
             assert len(told) == 1 and told[0].startswith("2 lines ")
+
+    asyncio.run(scenario())
+
+
+def test_a_fallback_that_bermuda_does_not_answer_waits_30_seconds_to_ask_again(tmp_path, bermuda, monkeypatch):
+    async def scenario():
+        hass, now, asked = await _open(tmp_path), time.monotonic() + 100, []
+        recorder = hass.data[cycle_recorder.DATA]
+        monkeypatch.setattr(cycle_recorder, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
+        bermuda_source._bermuda_api().async_get_tracked_devices = asked.append   # None: no answer
+        for now, times in ((now, 1), (now + 1, 1), (now + 29, 1), (now + 31, 2)):
+            recorder.tick(99, "radar", time.time(), now)
+            assert len(asked) == times
 
     asyncio.run(scenario())
 
@@ -1237,7 +1250,7 @@ def test_a_disk_that_does_not_keep_up_is_said(tmp_path, bermuda, notes, monkeypa
         monkeypatch.setattr(cycle_log, "_MAX_QUEUED", 1)
         _cycle(lambda hass: None)(hass)
         await _settle()
-        assert world.mode == "off" and hass.bus.listeners == [] and "keep up" in notes[0]
+        assert world.mode == "off" and hass.bus.listeners == [] and "keep up, or Bermuda did not answer" in notes[0]
 
     asyncio.run(scenario())
 
