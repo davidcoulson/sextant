@@ -12,6 +12,13 @@ nothing listens for config entries changing, Bermuda and the add-ons are not che
 is no add-on interface object (no after-cycle callback runs), the robot timer sends no push of its own, and the
 cycle interval is the default, not the configured one.
 
+The output is a JSON object a line, `i` the number of its tick and `k` its kind. What the engine published: `state`,
+`entity`, `event`, `call`, `issue`, `signal` and `save`. What went wrong: `error`. And what it asked and the recording did
+not answer for that tick: `miss` (it went on with a default) and `borrowed` (it got what a tick still at work read later:
+cycle_log.Reader.answer), one line for each question in a tick, with `asks`, how often it was asked there. They stand
+at the end of the tick, sorted, the misses first. `untapped` is what it asked of Home Assistant around the recording: a
+line the first time, and one with the count `n` at the end of the run.
+
 The output holds rooms, positions and GPS fixes of real people. It goes only to --out, which only its owner can
 read; the screen gets counts. So does the folder the engine writes its own files to, which is deleted at the end
 unless --keep.
@@ -84,7 +91,7 @@ class Source:
     there before the run.
 
     And each readings answer is decoded once a tick. They are megabytes, the engine asks for them again for every
-    thing, and decoding one takes as long as the rest of a cycle. In the house it is handed Bermuda's one cached
+    thing, and decoding one takes as long as the rest of a cycle. (Each time counts as an ask all the same.) In the house it is handed Bermuda's one cached
     answer each time too, and may not change it (bermuda_source._plain_readings)."""
 
     ONCE = ("bermuda.async_get_readings", "bermuda.async_get_readings_by_address")
@@ -116,9 +123,15 @@ class Source:
         if name in self.ONCE:
             if i != self._tick:
                 self._tick, self._held = i, {}
-            if (name, args) not in self._held:
-                self._held[name, args] = self._reader.answer(i, name, args, default)
-            return self._held[name, args]
+            key, counters = (name, args), (self._reader.misses, self._reader.borrowed)
+            if key not in self._held:
+                before = [counted[key] for counted in counters]
+                answer = self._reader.answer(i, name, args, default)
+                self._held[key] = answer, [counted for counted, count in zip(counters, before) if counted[key] != count]
+            else:
+                for counted in self._held[key][1]:
+                    counted[key] += 1
+            return self._held[key][0]
         answer = self._reader.answer(i, name, args, default)
         if name in self.LISTS and answer:
             entity, entry_of = self.LISTS[name]
@@ -166,7 +179,8 @@ async def _play(reader, source, hass, lines, step, limit) -> dict:
     """Every tick and push in the recording's order. Returns, by name, how many were played and the seconds they took."""
     world, storage = sys.modules["sextant.world"], sys.modules["sextant.storage"]
     world.replay(source)
-    recorded_layout, missed, unknown, done, started, took = None, {}, set(), 0, time.monotonic(), {}
+    recorded_layout, unknown, done, started, took = None, set(), 0, time.monotonic(), {}
+    asked = {"miss": Counter(), "borrowed": Counter()}   # as the reader's counters stood at the end of the last tick
     for line in reader.ticks():
         if done == limit:
             break
@@ -192,10 +206,9 @@ async def _play(reader, source, hass, lines, step, limit) -> dict:
             # shortcut: a push's keyword arguments would come as one last tuple of pairs; no push has any today.
             await step(hass, line["n"], function, hass, *line.get("a", ()))
         for kind, counted in (("miss", reader.misses), ("borrowed", reader.borrowed)):
-            for key, count in counted.items():
-                if missed.get((kind, key)) != count:
-                    missed[kind, key] = count
-                    lines({"k": kind, "n": key[0], "a": key[1]})
+            for (name, about), asks in sorted((counted - asked[kind]).items(), key=repr):   # whatever was asked first
+                lines({"k": kind, "n": name, "a": about, "asks": asks})
+            asked[kind] = counted.copy()
         count, seconds = took.get(line["n"], (0, 0.0))
         took[line["n"]] = count + 1, seconds + time.perf_counter() - began
         done += 1

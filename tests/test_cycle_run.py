@@ -136,7 +136,31 @@ def test_a_read_answered_by_a_tick_still_at_work_is_named_as_borrowed(recorded, 
     borrowed = [line for line in out if line["k"] == "borrowed"]
     assert borrowed and all(line["n"] == "state" and DOOR in json.dumps(line["a"]) for line in borrowed), borrowed
     assert not [line for line in out if line["k"] == "miss"]
-    assert re.search(r" 0 misses, [1-9]\d* borrowed\. ", done.stderr), done.stderr
+    assert f" 0 misses, {sum(line['asks'] for line in borrowed)} borrowed. " in done.stderr, done.stderr
+
+
+def test_an_unanswered_question_is_one_line_a_tick_with_how_often_it_was_asked(recorded, tmp_path):
+    asks = ["sensor.a"] * 3 + ["sensor.b"]
+    outputs = []
+    for number, order in enumerate((asks, asks[::-1])):
+        code = _engine_copy(tmp_path / str(number))
+        with open(code / "sextant" / "__init__.py", "a") as f:
+            f.write(f"""
+_cycle = world.TICKS["cycle"]
+async def _more(hass, *args):
+    await _cycle(hass, *args)
+    for entity in {order}:
+        world.state(hass, entity)
+world.TICKS["cycle"] = _more
+""")
+        done, out = run_recording(recorded[0], tmp_path / f"{number}.jsonl", "--code", code)
+        assert done.returncode == 0, done.stderr
+        misses = [line for line in out if line["k"] == "miss"]
+        cycles = sorted({line["i"] for line in misses})
+        assert len(cycles) == TICKS and f" {4 * TICKS} misses, 0 borrowed. " in done.stderr, done.stderr
+        assert misses == [{"i": i, "k": "miss", "n": "state", "a": [entity], "asks": n} for i in cycles for entity, n in (("sensor.a", 3), ("sensor.b", 1))]
+        outputs.append((tmp_path / f"{number}.jsonl").read_bytes())
+    assert outputs[0] == outputs[1], "the place of a line does not hang on what was asked first"
 
 
 @pytest.mark.parametrize("constant, where", [
@@ -250,9 +274,12 @@ class _Recorded:
 
     def __init__(self, held):
         self._held, self.asked = held, []
+        self.misses, self.borrowed = Counter(), Counter()
 
     def answer(self, i, name, args, default):
         self.asked.append((name, args))
+        if (name, args) not in self._held:
+            self.misses[name, args] += 1
         return copy.deepcopy(self._held.get((name, args), default))
 
 
@@ -303,6 +330,25 @@ def test_the_engine_reads_back_what_this_run_wrote_as_home_assistant_would_show_
 
     hass.states.async_remove(LOCATION)   # and what the run removed is gone, whatever the house still had
     assert world.state(hass, LOCATION) is None and len(hass.recorded.asked) == 1
+
+
+def test_a_readings_question_is_counted_each_time_though_the_recording_is_asked_once_a_tick():
+    name, borrowed_name = cycle_run.Source.ONCE
+    recorded = _Recorded({(borrowed_name, ()): {}})
+    source = cycle_run.Source(recorded, cycle_log, types.SimpleNamespace(own={}))
+    plain = recorded.answer
+
+    def answer(i, name, args, default):
+        if name == borrowed_name and i == 1:
+            recorded.borrowed[name, args] += 1
+        return plain(i, name, args, default)
+    recorded.answer = answer
+    for tick, times in ((1, 3), (2, 2)):
+        for _ in range(times):
+            source.answer(tick, name, (), None)
+            source.answer(tick, borrowed_name, (), None)
+    assert len(recorded.asked) == 4, "one of each in each tick"
+    assert recorded.misses == {(name, ()): 5} and recorded.borrowed == {(borrowed_name, ()): 3}, "answered in the second tick"
 
 
 def test_the_state_of_no_entity_fails_as_it_does_in_the_house(replaying):
