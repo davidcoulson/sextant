@@ -159,23 +159,25 @@ class _Components:
 
 
 class _States:
-    """The state machine: it holds what the engine's own entities wrote, and nothing else."""
+    """The state machine: it holds what the engine's own entities wrote, and nothing else. `own` is entity id -> its
+    state as this run last wrote it, or None once the run has removed it."""
 
     def __init__(self, hass, ask):
-        self._hass, self._ask, self._own = hass, ask, {}
+        self._hass, self._ask, self.own = hass, ask, {}
 
     def get(self, entity_id):
-        if entity_id in self._own:
-            return self._own[entity_id]
+        if entity_id in self.own:
+            return self.own[entity_id]
         self._ask("states.get", entity_id)
         return None
 
     def async_all(self, domain=None):
         self._ask("states.async_all", domain)
-        return [st for entity_id, st in self._own.items() if domain is None or entity_id.startswith(f"{domain}.")]
+        return [st for st in self.own.values() if st is not None and (domain is None or st.entity_id.startswith(f"{domain}."))]
 
     def async_remove(self, entity_id) -> None:
-        self._own.pop(entity_id, None)
+        if entity_id in self.own:
+            self.own[entity_id] = None
         self._hass.out({"k": "entity", "op": "remove", "e": entity_id})
 
     def write(self, entity) -> None:
@@ -186,11 +188,17 @@ class _States:
                     said[key] = value
                     break
         self._hass.out({"k": "state", "e": entity.entity_id, **said})
-        value = said.get("state", said.get("native_value", said.get("is_on")))
-        now = datetime.fromtimestamp(self._hass.clock.t, timezone.utc)
-        self._own[entity.entity_id] = types.SimpleNamespace(
-            entity_id=entity.entity_id, attributes=said.get("extra_state_attributes") or {}, last_changed=now, last_updated=now,
-            state="unknown" if value is None else ("on" if value else "off") if isinstance(value, bool) else str(value))
+        # shortcut: its attributes are the entity's own; those Home Assistant adds (friendly_name, icon, a tracker's
+        # source_type and coordinates) are left out. Add them when the engine comes to read one back.
+        value = next((said[key] for key in ("state", "native_value", "is_on", "location_name") if said.get(key) is not None), None)
+        state = "unknown" if value is None else ("on" if value else "off") if isinstance(value, bool) else str(value)
+        attributes = dict(said.get("extra_state_attributes") or {})
+        # Stamped as Home Assistant stamps a state: changed is when its value last changed.
+        old, now = self.own.get(entity.entity_id), datetime.fromtimestamp(self._hass.clock.t, timezone.utc)
+        self.own[entity.entity_id] = types.SimpleNamespace(
+            entity_id=entity.entity_id, state=state, attributes=attributes,
+            last_changed=now if old is None or old.state != state else old.last_changed,
+            last_updated=now if old is None or (old.state, old.attributes) != (state, attributes) else old.last_updated)
 
 
 class _Bus:

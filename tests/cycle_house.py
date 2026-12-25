@@ -141,26 +141,17 @@ async def house(config_dir, monkeypatch, write):
         _state(GPS, "home", source_type="gps", latitude=1.0, longitude=2.0, gps_accuracy=10),
         _state(PHONE_WIFI, "home", source_type="router", mac="02:00:00:00:01:01", ap_mac="02:00:00:00:02:01", friendly_name="Robin's phone"),
         _state(DOOR, "on"))}
-    # The engine reads one of its own sensors back through the door (a person's location, in _publish_rooms), in some
-    # ticks before and after it writes it. A recording keeps a tick's first answer. So this house shows the engine
-    # what it wrote from the next tick on, not at once as Home Assistant does: else no replay could repeat it exactly.
-    own, written, shown = hass.states, {}, {}
+    # What the house holds, and beside it what the engine's own entities have written: at once, as in Home Assistant.
+    machine = hass.states
 
-    def write_state(entity):
-        own.write(entity)
-        written[entity.entity_id] = own.get(entity.entity_id)
+    def all_states(domain=None):
+        return [st for st in (*by_id.values(), *machine.own.values())
+                if st is not None and (domain is None or st.entity_id.startswith(f"{domain}."))]
 
-    def remove(entity_id):
-        own.async_remove(entity_id)
-        written.pop(entity_id, None)
-
-    hass.states = types.SimpleNamespace(
-        get=lambda entity_id: by_id.get(entity_id) or shown.get(entity_id), write=write_state, async_remove=remove,
-        async_all=lambda domain=None: [st for st in by_id.values() if domain is None or st.entity_id.startswith(f"{domain}.")])
+    hass.states = types.SimpleNamespace(get=lambda entity_id: by_id.get(entity_id) or machine.own.get(entity_id), async_all=all_states,
+                                        write=machine.write, async_remove=machine.async_remove)
 
     async def step(name, function, *args):
-        shown.clear()
-        shown.update(written)
         await cycle_standin.step(hass, name, function, hass, *args)
 
     layout = _layout()

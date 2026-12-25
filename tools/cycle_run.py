@@ -3,8 +3,14 @@
     cycle_run.py <recording> --out <file> [--code <custom_components dir>] [--ticks N] [--set module.NAME=json] [--keep]
 
 Every tick and push of the recording is run again, by its name and in its order, with the clock standing at the
-moment it was recorded; what the engine reads through world.py's door is answered from the recording. Two runs of
-the same code over the same recording give the same bytes, so two versions of the code can be compared.
+moment it was recorded. What the engine reads through world.py's door is answered from the recording, but for the
+states it has itself written in this run (see Source). Two runs of the same code over the same recording give the
+same bytes, so two versions of the code can be compared.
+
+Only the ticks and pushes are played. What Home Assistant's setup of Sextant does outside them never happens here:
+nothing listens for config entries changing, Bermuda and the add-ons are not checked (so no Repairs of theirs), there
+is no add-on interface object (no after-cycle callback runs), the robot timer sends no push of its own, and the
+cycle interval is the default, not the configured one.
 
 The output holds rooms, positions and GPS fixes of real people. It goes only to --out, which only its owner can
 read; the screen gets counts. So does the folder the engine writes its own files to, which is deleted at the end
@@ -58,32 +64,68 @@ class Refused(Exception):
     """Its text goes to the screen: it never quotes the recording."""
 
 
+def _plain(st) -> dict:
+    """A state as contract 2 records it (world._plain_state)."""
+    return {"s": st.state, "a": st.attributes, "lc": st.last_changed.timestamp(), "lu": st.last_updated.timestamp()}
+
+
 class Source:
-    """The recording as world.py asks it, with each readings answer decoded once a tick. They are megabytes, the
-    engine asks for them again for every thing, and decoding one takes as long as the rest of a cycle. In the house
-    it is handed Bermuda's one cached answer each time too, and may not change it (bermuda_source._plain_readings)."""
+    """The recording as world.py asks it, but for two things.
+
+    What this run has itself written to the state machine is the run's own, not the outside world's. A read of such
+    an entity is answered as Home Assistant would answer it: with the state the engine last wrote, in the very tick
+    that wrote it, where the recording holds what the house had when the tick first asked; and with nothing once the
+    run has removed it. Until the run's first write of an entity the recording answers. A list keeps the recorded
+    members and their order, each with the run's own state if it has one. That covers `state`, `states` and
+    `device_trackers`; `entity_ids` holds only members, `zones` none of the engine's, and `last_state` is what was
+    there before the run.
+
+    And each readings answer is decoded once a tick. They are megabytes, the engine asks for them again for every
+    thing, and decoding one takes as long as the rest of a cycle. In the house it is handed Bermuda's one cached
+    answer each time too, and may not change it (bermuda_source._plain_readings)."""
 
     ONCE = ("bermuda.async_get_readings", "bermuda.async_get_readings_by_address")
+    # The readers that answer with an entry per entity: where its id is, and the entry for a state of the run's own.
+    LISTS = {
+        "states": (lambda entry: entry["e"], lambda entry, st: {"e": entry["e"], **_plain(st)}),
+        # Of a tracker the recording holds the attributes the Wi-Fi view reads, if it has them.
+        "device_trackers": (lambda entry: entry[0], lambda entry, st: (
+            entry[0], st.state, {key: st.attributes[key] for key in entry[2] if key in st.attributes})),
+    }
 
-    def __init__(self, reader):
-        self._reader, self._tick, self._held = reader, None, {}
+    def __init__(self, reader, log, states):
+        """`log` is the cycle_log module `reader` is of; `states` the stand-in's state machine."""
+        self._reader, self._log, self._own = reader, log, states.own
+        self._tick, self._held = None, {}
+
+    def _as_read(self, name, plain):
+        """`plain` as the Reader hands back an answer of the reader `name`: in a recording's types, and made anew."""
+        return self._log.decode(json.loads(json.dumps(self._log._encode_answer(name, plain))))
 
     def answer(self, i, name, args, default):
-        if name not in self.ONCE:
-            return self._reader.answer(i, name, args, default)
-        if i != self._tick:
-            self._tick, self._held = i, {}
-        if (name, args) not in self._held:
-            self._held[name, args] = self._reader.answer(i, name, args, default)
-        return self._held[name, args]
+        if name == "state" and args[0] in self._own:
+            own = self._own[args[0]]
+            return own and self._as_read(name, _plain(own))
+        if name in self.ONCE:
+            if i != self._tick:
+                self._tick, self._held = i, {}
+            if (name, args) not in self._held:
+                self._held[name, args] = self._reader.answer(i, name, args, default)
+            return self._held[name, args]
+        answer = self._reader.answer(i, name, args, default)
+        if name in self.LISTS and answer:
+            entity, entry_of = self.LISTS[name]
+            answer = [self._as_read(name, [entry_of(entry, own)])[0] if (own := self._own.get(entity(entry))) else entry
+                      for entry in answer]
+        return answer
 
 
-def _own_reader():
+def _own_cycle_log():
     """This checkout's cycle_log, as a module of its own: the code under --code may be too old to read the recording."""
     spec = importlib.util.spec_from_file_location("cycle_log_of_the_runner", HERE.parent / "custom_components" / "sextant" / "cycle_log.py")
     module = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.Reader
+    return module
 
 
 def _load_engine(code: str | None) -> None:
@@ -113,10 +155,10 @@ def _set(settings) -> None:
             raise Refused(f"--set {path}: its value is not JSON") from None
 
 
-async def _play(reader, hass, lines, step, limit) -> dict:
+async def _play(reader, source, hass, lines, step, limit) -> dict:
     """Every tick and push in the recording's order. Returns, by name, how many were played and the seconds they took."""
     world, storage = sys.modules["sextant.world"], sys.modules["sextant.storage"]
-    world.replay(Source(reader))
+    world.replay(source)
     recorded_layout, missed, unknown, done, started, took = None, {}, set(), 0, time.monotonic(), {}
     for line in reader.ticks():
         if done == limit:
@@ -161,7 +203,8 @@ def _run(args) -> tuple:
     """The whole run: (seconds by tick name, misses, lines by kind). One that is refused leaves no output."""
     if not os.path.isfile(os.path.join(args.recording, "header.json")):
         raise Refused(f"{args.recording} is not a recording: it has no header.json")
-    reader = _own_reader()(args.recording)
+    log = _own_cycle_log()
+    reader = log.Reader(args.recording)
     import cycle_standin  # noqa: PLC0415 - it puts conftest's stubbed Home Assistant in place: not before the seed is right
     config = tempfile.mkdtemp(prefix="cycle_run_")   # private to its owner
     lines = Lines(args.out, cycle_standin.text)
@@ -175,7 +218,7 @@ def _run(args) -> tuple:
             raise Refused(f"The recording is of contract {reader.header.get('contract')} and this code reads contract {contract}: "
                           "they do not shape their answers alike")
         _set(args.set)
-        took = asyncio.run(_play(reader, hass, lines, cycle_standin.step, args.ticks))
+        took = asyncio.run(_play(reader, Source(reader, log, hass.states), hass, lines, cycle_standin.step, args.ticks))
     except Refused:
         os.unlink(args.out)
         raise

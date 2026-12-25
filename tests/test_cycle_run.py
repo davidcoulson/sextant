@@ -2,6 +2,7 @@
 
 The scripted house (cycle_house.py) is lived once, in a process of its own with the hash seed the runner pins, on
 the same stand-in: its recording and what it published are what the runs below are held against."""
+import copy
 import gzip
 import json
 import os
@@ -10,16 +11,19 @@ import shutil
 import stat
 import subprocess
 import sys
+import types
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from sextant import cycle_log
+from sextant import cycle_log, world
 from test_cycle_log import unpacked
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+import cycle_run  # noqa: E402
 import cycle_standin  # noqa: E402
 
 TICKS = 60
@@ -222,3 +226,101 @@ def test_what_is_asked_around_the_door_is_answered_with_nothing_and_named_once(t
 def test_a_line_is_the_same_bytes_whatever_order_its_values_were_made_in():
     assert cycle_standin.text({"b": {2: "x", "a": 0.1 + 0.2}, "a": {"y", "x"}}) == '{"a":["x","y"],"b":{"2":"x","a":0.30000000000000004}}'
     assert cycle_standin.text({"at": object()}) == cycle_standin.text({"at": object()})   # no address of an object
+
+
+# --- what this run wrote, read back through the door ------------------------- #
+
+LOCATION = "sensor.robin_sextant_person_location"
+
+
+class _Recorded:
+    """Answers as the Reader does, from what it is given: (name, arguments) -> the answer."""
+
+    def __init__(self, held):
+        self._held, self.asked = held, []
+
+    def answer(self, i, name, args, default):
+        self.asked.append((name, args))
+        return copy.deepcopy(self._held.get((name, args), default))
+
+
+def _state(state, at=100.0, **attributes):
+    """A state as a recording holds it."""
+    return {"s": state, "a": attributes, "lc": at, "lu": at}
+
+
+def _entity(entity_id, state, **attributes):
+    return types.SimpleNamespace(entity_id=entity_id, state=state, extra_state_attributes=attributes)
+
+
+@pytest.fixture
+def replaying(tmp_path):
+    """replaying(held) -> a stand-in hass, with the engine's door answered as the runner answers it: from `held`, the
+    recording, and from what is written to that hass."""
+    def replay(held):
+        hass = cycle_standin.build(tmp_path, lambda line: None)
+        hass.recorded = _Recorded(held)
+        world.replay(cycle_run.Source(hass.recorded, cycle_log, hass.states))
+        return hass
+
+    yield replay
+    world.off()
+
+
+def test_the_engine_reads_back_what_this_run_wrote_as_home_assistant_would_show_it(replaying):
+    hass = replaying({("state", (LOCATION,)): _state("Kitchen", room="Kitchen")})
+    before = world.state(hass, LOCATION)   # as in _publish_rooms: once before the tick's own write, once after
+    hass.clock.t = 205.0
+    sensor = _entity(LOCATION, "Dining", room="Dining", via=("phone", 1), heard=datetime(2026, 1, 2, tzinfo=timezone.utc))
+    hass.states.write(sensor)
+    sensor.extra_state_attributes["room"] = "not written yet"   # the state machine has what was written, no more
+    after = world.state(hass, LOCATION)
+    assert (before.state, before.attributes) == ("Kitchen", {"room": "Kitchen"})
+    assert (after.state, after.last_changed.timestamp(), after.last_updated.timestamp()) == ("Dining", 205.0, 205.0)
+    # In the types a recording gives: a tuple stays one, and what JSON cannot hold is its text.
+    assert type(after) is type(before)
+    assert after.attributes == {"room": "Dining", "via": ("phone", 1), "heard": "2026-01-02 00:00:00+00:00"}
+    after.attributes["room"] = "changed by the engine"   # made anew each time
+    assert world.state(hass, LOCATION).attributes["room"] == "Dining"
+
+    hass.clock.t = 300.0
+    hass.states.write(_entity(LOCATION, "Dining", room="Dining", presence="quiet"))
+    later = world.state(hass, LOCATION)   # stamped as Home Assistant stamps a state: changed is when its value changed
+    assert (later.last_changed.timestamp(), later.last_updated.timestamp(), later.attributes["presence"]) == (205.0, 300.0, "quiet")
+    assert hass.recorded.asked == [("state", (LOCATION,))], "the recording is asked only until the run has its own"
+
+    hass.states.async_remove(LOCATION)   # and what the run removed is gone, whatever the house still had
+    assert world.state(hass, LOCATION) is None and len(hass.recorded.asked) == 1
+
+
+def test_an_entity_this_run_has_not_written_is_answered_from_the_recording(replaying):
+    door, nobody = "binary_sensor.dining_door", "sensor.nobody_sextant_person_location"
+    hass = replaying({("state", (door,)): _state("on")})
+    hass.states.write(_entity(LOCATION, "Dining"))
+    hass.states.async_remove(nobody)   # asked to go, never written: not this run's
+    assert world.state(hass, door).state == "on"
+    assert world.state(hass, nobody) is None
+    assert hass.recorded.asked == [("state", (door,)), ("state", (nobody,))]   # the second is the recording's miss to count
+
+
+def test_a_list_keeps_the_recorded_membership_and_carries_this_run_s_newer_state(replaying):
+    a, b, c = (f"sensor.{thing}_sextant_room" for thing in "abc")
+    wifi, tracker = "device_tracker.robins_phone_wifi", "device_tracker.robin_sextant"
+    router = {"source_type": "router", "mac": "02:00:00:00:01:01"}
+    hass = replaying({
+        ("states", ("sensor", "_sextant_")): [{"e": a, **_state("Kitchen")}, {"e": b, **_state("Kitchen")}],
+        ("entity_ids", ("sensor", "_sextant_")): [a, b],
+        ("device_trackers", ()): [(wifi, "home", router), (tracker, "home", {"source_type": "router"})],
+    })
+    hass.clock.t = 205.0
+    hass.states.write(_entity(b, "Dining", via=("phone",)))
+    hass.states.write(_entity(c, "Dining"))   # the house did not have it yet
+    hass.states.write(types.SimpleNamespace(entity_id=tracker, _attr_location_name="not_home", _attr_extra_state_attributes={"source": "gps"}))
+
+    found = world.states(hass, "sensor", "_sextant_")
+    assert [(st.entity_id, st.state, st.attributes, st.last_changed.timestamp()) for st in found] == [
+        (a, "Kitchen", {}, 100.0), (b, "Dining", {"via": ("phone",)}, 205.0)]
+    assert {type(st) for st in found} == {world.RecordedState}
+    assert world.entity_ids(hass, "sensor", "_sextant_") == [a, b]
+    # A tracker's entry is what the Wi-Fi view reads of it: of this run's own, its state, and none of a router's attributes.
+    assert world.device_trackers(hass) == [(wifi, "home", router), (tracker, "not_home", {})]
