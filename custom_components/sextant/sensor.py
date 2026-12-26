@@ -817,7 +817,9 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                 entry.unique_id.startswith(person_prefixes)
                 or (entry.unique_id.startswith(room_prefixes) and entry.entity_id.startswith("binary_sensor."))
                 or (entry.unique_id.startswith(force_prefix) and entry.entity_id.startswith("switch."))
-                or (entry.unique_id.startswith(release_prefix) and entry.entity_id.startswith("button."))))
+                or (entry.unique_id.startswith(release_prefix) and entry.entity_id.startswith("button."))
+                # Once the core's own: Sextant Calibration takes the entry over, with what the user set on it.
+                or (entry.unique_id == "sextant_calibrating" and entry.entity_id.startswith("binary_sensor."))))
         ]
         for entity_id in stale_sextant_ids:
             _LOGGER.info("Removing stale Sextant registry entity: %s", entity_id)

@@ -8,7 +8,7 @@ import pytest
 
 import sextant
 from sextant import api, storage as st, ws
-from sextant import binary_sensor as platform
+from sextant import binary_sensor as platform, sensor
 from sextant.const import ADDON_CALIBRATION, ADDON_SERVICES, CALIBRATING_ENTITY_ID
 
 from test_addon_notice import _to, _with_addon
@@ -311,3 +311,16 @@ def test_restoring_a_snapshot_checks_the_notice_again(tmp_path, monkeypatch):
     import test_ws  # noqa: PLC0415
     test_ws.test_restoring_a_snapshot_puts_its_kept_plan_back(tmp_path)
     assert len(checked) == 1
+
+
+@pytest.mark.parametrize("entity_id", [CALIBRATING_ENTITY_ID, "binary_sensor.renamed_by_the_user"])
+def test_the_sensor_platform_s_sweep_keeps_the_calibrating_entry_for_the_add_on(tmp_path, monkeypatch, entity_id):
+    hass = _hass(tmp_path)[0]
+    registry = sensor.er.async_get(hass)
+    old = registry.add(entity_id, "sextant", "sextant_calibrating", None)
+    registry.add("sensor.gone_thing_sextant_zone", "sextant", "sextant_zone_gone_thing", None)
+    monkeypatch.setattr(sensor, "get_filtered_entities", lambda _hass: ["phone"])
+    hass.bus.async_listen = lambda *_a: lambda: None
+    run(sensor.async_setup_entry(hass, types.SimpleNamespace(entry_id="core", options={}, async_on_unload=lambda f: None), lambda *_a, **_k: None))
+    assert registry.entities.get(entity_id) is old
+    assert "sensor.gone_thing_sextant_zone" not in registry.entities   # the sweep did run
