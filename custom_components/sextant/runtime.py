@@ -32,7 +32,7 @@ DEFAULT_MAX_AGE_SECS = 300.0
 # a sensor may have recovered and failed again unseen, and the old clock would raise a false repair.
 SENSOR_CLOCK_MAX_GAP_S = 3600.0
 # Room-state keys of rules that no longer exist: a store written before is read without them.
-GONE_ZONE_KEYS = frozenset({"stay_out", "stay_left", "unheard", "circle_left"})
+GONE_ZONE_KEYS = frozenset({"stay_out", "stay_left", "unheard", "circle_left", "circle_out"})
 
 
 # "There is no value here", as distinct from a value of None. A state dict is
