@@ -43,7 +43,7 @@ LOG_DIRNAME = "sextant_election_log"
 # panel alone wants (the trilateration circles, the fingerprint telemetry).
 KEEP = (
     "ent", "floor", "floors", "floor_cands", "speed", "zone", "zone_raw", "zone_locked", "closed",
-    "nearest_zone", "sub_zone", "anchor", "conf", "cords", "raw", "rms_m", "estimator", "updated",
+    "nearest_zone", "sub_zone", "anchor", "anchor_steady_s", "conf", "cords", "raw", "rms_m", "estimator", "updated",
     "beacon", "activity", "rp",
 )
 # Fingerprint references move every refresh (20 s); a settings line for each would

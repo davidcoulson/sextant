@@ -190,3 +190,43 @@ def test_a_settings_line_that_is_no_dict_does_not_stop_the_log(tmp_path):
     (tmp_path / sextant.election_log.file_for(t0)).write_text("".join(json.dumps(line) + "\n" for line in lines))
     assert [r["crossed"] for r in replay.load_rows(str(tmp_path), 6, now=t0 + 600)] == [None]
     assert list(replay.resolve_rows(sextant, lines)) == []
+
+
+def _steady_replay(monkeypatch, tuning=None, heard=0.3, **extra):
+    """The anchor_steady each of ten rows on proxy p1, 5 s apart, gave the election."""
+    seen = []
+
+    def elector(core, habits):
+        def elect(*a, anchor_steady, **k):
+            seen.append(anchor_steady)
+            return "A", False, 0.0
+        scope = {**elect.__globals__, "_tag_activity": {}, "_engine": sextant.EngineState()}
+        fn = type(elect)(elect.__code__, scope, "elect", None, elect.__closure__)
+        fn.__kwdefaults__ = elect.__kwdefaults__
+        return fn
+
+    monkeypatch.setattr(replay, "_elector", elector)
+    monkeypatch.setattr(sextant, "secToUpdate", 5)
+    rows = [{**r, "anchor": "p1", "floor_cands": {"F": {"heard": [["p1", heard], ["p2", 3.0]]}}, **extra} for r in _rows()[:10]]
+    replay.run(sextant, LAYOUT, rows, {"anchor_secs": 20, **(tuning or {})})
+    return seen
+
+
+def test_the_replay_takes_the_steady_anchor_from_the_row_not_the_rounded_distances(monkeypatch):
+    assert not any(_steady_replay(monkeypatch, anchor_steady_s=None))      # live said not steady, whatever 0.30 suggests
+    assert all(_steady_replay(monkeypatch, anchor_steady_s=20.0))
+    assert not any(_steady_replay(monkeypatch, {"anchor_secs": 30}, anchor_steady_s=20.0))   # a trial's own dwell
+
+
+def test_an_older_logs_steady_anchor_does_not_count_the_release_dwell(monkeypatch):
+    assert _steady_replay(monkeypatch) == [False] * 4 + [True] * 6
+    assert not any(_steady_replay(monkeypatch, {"anchor_max_m": 0.8, "anchor_release_m": 0.5}, heard=0.6))
+
+
+def test_the_steady_anchor_reaches_the_replays_rows(tmp_path):
+    now = 1795000000.0
+    row = {"ent": "cat", "floor": "F", "cords": [1, 2], "zone_raw": "A", "zone": "A", "anchor": "p1"}
+    recs = [sextant.election_log.slim({**row, "anchor_steady_s": 12.5}, now - 600), sextant.election_log.slim(row, now - 590)]
+    (tmp_path / sextant.election_log.file_for(now - 600)).write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+    new, old = replay.load_rows(str(tmp_path), 6, now=now)
+    assert new["anchor_steady_s"] == 12.5 and "anchor_steady_s" not in old

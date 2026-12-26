@@ -4336,6 +4336,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
             if share is not None:
                 beacon = {**beacon, "share": share}
             election_log.get(hass).add({**row, **({"beacon": beacon} if beacon else {}),
+                                        **({"anchor_steady_s": _anchor_steady_s(state, entity, now)} if anchor is not None else {}),
                                         **({"rp": replay_in} if replay_in is not None else {})}, row["updated"])
         # Feed the position history. Stored in METRES in this floor's frame, so
         # a later map re-export (which changes every pixel) cannot move the
@@ -9622,7 +9623,8 @@ def _elect_anchor(state, entity, floor_name, receivers, layout, now=None):
     if current is not None and current[0] <= release_m and not beaten and not (tied and st.get("away_since") and st.get("away_beaten")):
         # The steady clock (_anchor_steady) runs only while this proxy would win the anchor
         # afresh, cycle after cycle: from here after letting go, a restore or a gap in the cycles.
-        gap = now - st.get("held_at", now) > 2.5 * cycle_interval(now)
+        # One cycle missed is a gap: a blind cycle (the dark-floor grace) never gets here.
+        gap = now - st.get("held_at", now) > 1.5 * cycle_interval(now)
         if candidate is None:
             st["steady_since"] = None
         elif st.get("away_since") or gap or not isinstance(st.get("steady_since"), (int, float)):
@@ -9643,12 +9645,17 @@ def _elect_anchor(state, entity, floor_name, receivers, layout, now=None):
     return {"slug": st["slug"], "x": st["x"], "y": st["y"]}
 
 
-def _anchor_steady(state, entity, layout, now):
-    """Whether the thing's proxy has won its anchor afresh every cycle for anchor_secs (see _elect_anchor)."""
+def _anchor_steady_s(state, entity, now):
+    """Seconds the thing's proxy has won its anchor afresh every cycle (see _elect_anchor), None when it is not."""
     st = state.anchor_state.get(entity) or {}
     since = st.get("steady_since")
-    return (bool(st.get("slug")) and not st.get("away_since") and isinstance(since, (int, float))
-            and now - since >= _tuning(layout, "anchor_secs"))
+    return now - since if st.get("slug") and not st.get("away_since") and isinstance(since, (int, float)) else None
+
+
+def _anchor_steady(state, entity, layout, now):
+    """Whether that has gone on for anchor_secs."""
+    secs = _anchor_steady_s(state, entity, now)
+    return secs is not None and secs >= _tuning(layout, "anchor_secs")
 
 
 def _adopt_anchor(state, entity, floor_name, rx, now):

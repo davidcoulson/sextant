@@ -4407,6 +4407,14 @@ def test_an_anchor_is_steady_only_after_anchor_secs_on_one_proxy_without_letting
     assert sextant._anchor_steady(sextant._engine, "e", layout, 4 * secs + 2)
     sextant._elect_anchor(sextant._engine, "e", "F", near(0.3), layout, now=4 * secs + 200)            # cycles missed: starts again
     assert not sextant._anchor_steady(sextant._engine, "e", layout, 4 * secs + 200)
+    # One blind cycle (the floor briefly unsolved) starts it again too.
+    t = 4 * secs + 200
+    step = sextant.cycle_interval(t)
+    while not sextant._anchor_steady(sextant._engine, "e", layout, t):
+        t += step
+        sextant._elect_anchor(sextant._engine, "e", "F", near(0.3), layout, now=t)
+    sextant._elect_anchor(sextant._engine, "e", "F", near(0.3), layout, now=t + 2 * step)
+    assert not sextant._anchor_steady(sextant._engine, "e", layout, t + 2 * step)
     # Restored after a restart with no usable timestamps: steady only after a held reading and anchor_secs.
     sextant._engine.anchor_state["e"] = {"floor": "F", "slug": "p", "since": None, "pending": None, "away_since": None, "x": 0.0, "y": 0.0}
     assert not sextant._anchor_steady(sextant._engine, "e", layout, 1000.0)
