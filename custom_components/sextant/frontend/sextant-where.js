@@ -123,10 +123,8 @@ export function whereRows(states, entries, now) {
       id: e.entity, name, pronouns: e.pronouns || null, pet, away, outside, zone: !!zone, moving, place: zone ? null : place,
       // The entry's resting_picture while the collar says still, its moving_picture while fast (or plain moving from a
       // collar that cannot tell fast), else the person's photo: a pet walking about keeps her own face (David, 2026-12-01).
-      // Its holiday pictures (new_year_picture, christmas_picture) beat them all; away, its away_picture beats all
-      // but the New Year one. An add-on's picture resolver is asked before any of these.
+      // An add-on's picture resolver is asked before any of these (Sextant Pets Toybox: holiday and away pictures).
       picture: pictureFrom(e, { states, st, away: away && isAway(st), spot: (away ? null : heardSpot(st)) ?? null })
-        || holidayPicture(states?.[HOLIDAY]?.state, away ? null : heardSpot(st), e.new_year_picture, e.christmas_picture, away && isAway(st) ? e.away_picture : null)
         || (activity &&(activity.key === "still" ? e.resting_picture : activity.key === "shake" ? null : e.moving_picture))
         || person?.attributes?.entity_picture || null,
       where, room: away || !st || st.state === "unavailable" ? null : outside ? "Outside" : room, spot: away || !st || st.state === "unavailable" ? null : (a.spot || null),
@@ -268,39 +266,6 @@ export function floorColor(floor, colors = {}) {
   let h = 0;
   for (const c of String(floor)) h = (h * 31 + c.codePointAt(0)) >>> 0;
   return FLOOR_PALETTE[h % FLOOR_PALETTE.length];
-}
-
-/** The cat leaderboard's rows from sensor.sextant_cat_activity: [{slug, name, points, picture, person, location}], most
- *  first. span: "day" or "week". A row names its collar (entity) and the person the cat is (person); slug is the
- *  person's. A cat's picture is its holidayPicture from pictures ({christmas, new_year, away}: {slug: url}), else its
- *  person's. Empty when the sensor is missing. */
-export function catBoard(states, entity, span = "day", pictures = {}) {
-  const rows = states?.[entity]?.attributes?.[span];
-  return (Array.isArray(rows) ? rows : []).map((r) => {
-    const person = r.person || `person.${r.entity}`, slug = person.split(".")[1];
-    const location = `sensor.${slug}_sextant_pet_location`;
-    const pic = (kind) => { const m = pictures?.[kind]; return m && Object.hasOwn(m, slug) && typeof m[slug] === "string" ? m[slug] : null; };
-    return {
-      slug, name: r.name || r.entity,
-      points: Number(r.points) || 0,
-      person, location,
-      picture: holidayPicture(states?.[HOLIDAY]?.state, heardSpot(states?.[location]), pic("new_year"), pic("christmas"), isAway(states?.[location]) ? pic("away") : null)
-        || states?.[person]?.attributes?.entity_picture || null,
-    };
-  });
-}
-
-/** Sextant's holiday sensor: new_year (31 December, 1 January), christmas (24-26 December) or none, by the house's day. */
-export const HOLIDAY = "sensor.sextant_holiday";
-
-/** A pet's holiday picture, or null: its New Year one beats everything on New Year; its Christmas one shows on
- *  Christmas or whenever it is in a spot named for it, such as "Morning Room Christmas Tree" (a held last-known
- *  spot counts). holiday is sensor.sextant_holiday's state. away is its away picture while it is away (else
- *  null): it beats the Christmas one, since it says where the pet is not. */
-export function holidayPicture(holiday, spot, newYear, christmas, away = null) {
-  if (holiday === "new_year" && newYear) return newYear;
-  if (away) return away;
-  return christmas && (holiday === "christmas" || /christmas/i.test(spot || "")) ? christmas : null;
 }
 
 // A location sensor's spot while it places the pet at home: none while unknown, unavailable or away (it may keep the last one).

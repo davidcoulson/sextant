@@ -173,15 +173,15 @@ def test_a_removed_sensor_can_be_excused_and_a_stale_excuse_fails(versions, reco
     without = """
 _sensors = world.TICKS["platform.sensor"]
 async def _fewer(hass, entry, add):
-    await _sensors(hass, entry, lambda new, **k: add([e for e in new if e.entity_id != "sensor.sextant_holiday"], **k))
+    await _sensors(hass, entry, lambda new, **k: add([e for e in new if e.entity_id != "sensor.sextant_people_home"], **k))
 world.TICKS["platform.sensor"] = _fewer
 """
     gate = versions(head=without, module="sensor")
     assert gate(recorded[0]).returncode == 1
-    excuses = ("--allow", "state sensor.sextant_holiday", "--allow", "entity sensor.sextant_holiday")
+    excuses = ("--allow", "state sensor.sextant_people_home", "--allow", "entity sensor.sextant_people_home")
     done = gate(recorded[0], *excuses)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "Excused by 'entity sensor.sextant_holiday': 1 on the base, 0 on this checkout" in done.stdout
+    assert "Excused by 'entity sensor.sextant_people_home': 1 on the base, 0 on this checkout" in done.stdout
     stale = gate(recorded[0], *excuses, "--allow", "state sensor.long_gone")
     assert stale.returncode == 1 and "UNUSED: --allow 'state sensor.long_gone'" in stale.stdout
 
@@ -224,7 +224,7 @@ def _swapped(text, other):
     return change
 
 
-HOLIDAY = 'hass.data["sextant_sensors"]["sensor.sextant_holiday"]'
+PEOPLE = 'hass.data["sextant_sensors"]["sensor.sextant_people_home"]'
 
 
 @pytest.mark.parametrize("module, head, domain", [
@@ -232,11 +232,11 @@ HOLIDAY = 'hass.data["sextant_sensors"]["sensor.sextant_holiday"]'
     ("sensor", '\nSextantAccuracySensor._attr_native_unit_of_measurement = "ft"\n', "sensor"),
     ("sensor", '\nSextantAccuracySensor._attr_device_class = "distance"\n', "sensor"),
     ("binary_sensor", '\nSextantClassOccupancy._attr_device_class = "motion"\n', "binary_sensor"),   # made disabled
-    ("__init__", _each_cycle(f'{HOLIDAY}._attr_unique_id = "sextant_feast"; {HOLIDAY}.async_write_ha_state()'), "sensor"),   # in the middle of a run
+    ("__init__", _each_cycle(f'{PEOPLE}._attr_unique_id = "sextant_crowd"; {PEOPLE}.async_write_ha_state()'), "sensor"),   # in the middle of a run
 ], ids=["unique id", "unit", "device class", "of a disabled one", "during the run"])
 def test_a_change_to_what_home_assistant_keeps_of_an_entity_fails_the_gate(versions, recorded, module, head, domain):  # noqa: F811
     # The same write on both sides of the last one: only the id is to differ.
-    base = _each_cycle(f"{HOLIDAY}.async_write_ha_state()") if module == "__init__" else ""
+    base = _each_cycle(f"{PEOPLE}.async_write_ha_state()") if module == "__init__" else ""
     done = versions(base, head, module)(recorded[0])
     assert done.returncode == 1, done.stdout + done.stderr
     differing = {line.split(" x ")[1] for line in done.stdout.splitlines() if " x " in line}

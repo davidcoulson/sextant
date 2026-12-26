@@ -1,4 +1,4 @@
-"""The Repairs notice for an add-on that has an entry but is not running: its two sensors are then nobody's."""
+"""The Repairs notice for an add-on that has an entry but is not running: its features and sensors are then nobody's."""
 import json
 import types
 from pathlib import Path
@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 import sextant
+from homeassistant.core import CoreState
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange, ConfigEntryState
 from sextant.const import ADDON_CALIBRATION, ADDON_NAMES, ADDON_TOYBOX, FAMILY
 
@@ -98,12 +99,27 @@ def test_one_that_waited_for_the_core_gets_its_next_try(toybox):
 def test_one_not_loaded_once_home_assistant_has_started(toybox, components, raised):
     toybox.addons[0].state = ConfigEntryState.NOT_LOADED
     toybox.hass.config.components = components
+    toybox.hass.state = CoreState.starting   # is_running is true already
     assert _start(toybox) is None, "not during the start"
     assert _to(toybox, "NOT_LOADED") is None, "nor while it is being added"
     if started := toybox.listeners.get("homeassistant_started"):
         started(None)
     assert (NOTICE in issues(toybox.hass)) is raised
     assert _to(toybox, "LOADED") is None
+
+
+def test_a_core_set_up_after_home_assistant_started_says_at_once_that_the_code_did_not_load(toybox):
+    """A reload of Sextant: no start is coming to say it, and the add-on's entry changes no state."""
+    toybox.addons[0].state = ConfigEntryState.NOT_LOADED
+    toybox.hass.config.components = set()
+    assert toybox.hass.state is CoreState.running
+    assert _start(toybox)["translation_key"] == "addon_not_running"
+
+
+def test_one_waiting_to_retry_is_still_left_to_its_next_try_after_the_start(toybox):
+    toybox.addons[0].state = ConfigEntryState.SETUP_RETRY
+    toybox.hass.config.components = set()
+    assert toybox.hass.state is CoreState.running and _start(toybox) is None
 
 
 def test_one_that_waits_during_the_start_gets_its_next_try(toybox):
@@ -147,7 +163,7 @@ def test_removing_the_entry_clears_it(toybox):
     assert _start(toybox)
     gone = toybox.addons.pop()
     assert _to(toybox, "NOT_LOADED", change="REMOVED", entry=gone) is None
-    assert toybox.reloads == ["entry-1"], "and the core still makes the sensors"
+    assert toybox.reloads == ["entry-1"], "and the core sets itself up again"
 
 
 def test_one_running_entry_is_enough(toybox):
@@ -167,6 +183,9 @@ def test_the_text_and_the_names():
     texts = json.loads((root / "translations/en.json").read_text(encoding="utf-8"))["issues"]
     for key in ("addon_not_running", "addon_files_missing"):
         texts[key]["title"].format(name=""), texts[key]["description"].format(name="")   # no other placeholder
+        # Sextant makes none of an add-on's sensors itself any more, so removing the entry gives none back.
+        assert "back to Sextant" not in texts[key]["description"] and "receiver" not in texts[key]["description"].lower()
+        assert "stays" in texts[key]["description"]
     assert set(ADDON_NAMES) == set(FAMILY[1:])
     for domain, name in ADDON_NAMES.items():
         if domain == ADDON_CALIBRATION and not (root.parents[1] / "addons" / domain).exists():

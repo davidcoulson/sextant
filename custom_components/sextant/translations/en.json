@@ -45,11 +45,15 @@
     },
     "addon_files_missing": {
       "title": "{name} is not running",
-      "description": "The files of {name} are missing. The sensors it makes are unavailable, and Sextant does not make them in its place.\n\nInstall {name} again and restart Home Assistant, also if you want to remove it. Then, to remove it, first remove its entry under Settings > Devices & services, which gives the sensors back to Sextant as they are, and its files after that. If you remove the entry while the files are missing, the sensors lose the name and area you gave them.\n\nThis repair clears itself when {name} runs again."
+      "description": "The files of {name} are missing, so it cannot run. Its features and its sensors are not available until it is installed again, and Sextant does not provide them in its place. What it has stored stays, and so does the sensors' history.\n\nInstall {name} again and restart Home Assistant. If you no longer want it, remove its entry under Settings > Devices & services.\n\nThis repair clears itself when {name} runs again."
     },
     "addon_not_running": {
       "title": "{name} is not running",
-      "description": "The sensors {name} makes are unavailable while it is not running, and Sextant does not make them in its place.\n\nUnder Settings > Devices & services, enable {name} if it is disabled. If it has a notice of its own in Repairs, do what that says; otherwise its entry there and the log say why it does not start. To give the sensors back to Sextant, remove its entry there.\n\nThis repair clears itself when {name} runs again."
+      "description": "{name} has an entry but is not running. Its features and its sensors are not available until it runs again, and Sextant does not provide them in its place. What it has stored stays, and so does the sensors' history.\n\nUnder Settings > Devices & services, enable {name} if it is disabled. If it has a notice of its own in Repairs, do what that says; otherwise its entry there and the log say why it does not start. If you no longer want it, remove its entry there.\n\nThis repair clears itself when {name} runs again."
+    },
+    "moved_pets_toybox": {
+      "title": "The cat board and the holiday pictures moved to Sextant Pets Toybox",
+      "description": "Sextant itself no longer has the cat board (its card, sensor.sextant_cat_activity and each cat's place on it in the Sextant panel), the holiday sensor (sensor.sextant_holiday), or the Christmas, New Year and away pictures on the where card. They are in the add-on Sextant Pets Toybox now, and this house used at least one of them.\n\nInstall [Sextant Pets Toybox]({url}), restart Home Assistant, then add it under Settings > Devices & services and refresh the browser. The cards and the two sensors then work as before, and the sensors keep their history. Your dashboards need no change, with one exception: if you added the resource for sextant-cat-board.js in YAML yourself, remove it, since the add-on loads the card itself.\n\nThis repair clears itself when Sextant Pets Toybox is added. If you no longer want these features, ignore it."
     },
     "dead_receiver": {
       "title": "Proxy {name} is offline",
