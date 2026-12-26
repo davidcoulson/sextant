@@ -106,9 +106,9 @@ def _key(name, thing):
     return {"charging_asked": (thing, f"binary_sensor.{thing}_charging"), "together": (thing, f"{thing}_phone")}.get(name, thing)
 
 
-def _put(n, *names):
+def _put(n, *names, thing=None):
     for name in names or TABLES:
-        table, key = _table(name), _key(name, THINGS[n])
+        table, key = _table(name), _key(name, thing or THINGS[n])
         table.add(key) if name in SETS else table.__setitem__(key, _seeds(n)[name])
 
 
@@ -144,10 +144,16 @@ def _empty():
         _table(name).clear()
 
 
+def _refill(table, content):
+    table.clear()
+    table.extend(content) if isinstance(content, (list, deque)) else table.update(content)
+
+
 @pytest.fixture
 def clock(monkeypatch):
     """The time, to move; every table empty; and after, all the module holds as it was: what each of its names is bound to,
-    what is in its collections, and the attributes of its functions, those it did not have included."""
+    what is in its collections, and the attributes of its functions, but for the two empty tables _table makes."""
+    tables = {name: copy.copy(_table(name)) for name in TABLES}
     parts = [vars(sextant), vars(sextant._fingerprint_db), vars(sextant._truth_buffer)]
     parts += [vars(function) for function in vars(sextant).values() if isinstance(function, types.FunctionType)]
     before = [(part, dict(part), {name: copy.copy(value) for name, value in part.items()
@@ -165,9 +171,9 @@ def clock(monkeypatch):
             part.clear()
         part.update(bound)
         for name, content in contents.items():
-            table = part[name]
-            table.clear()
-            table.extend(content) if isinstance(content, (list, deque)) else table.update(content)
+            _refill(part[name], content)
+    for name, content in tables.items():   # wherever _table finds them
+        _refill(_table(name), content)
 
 
 @pytest.fixture
@@ -211,6 +217,8 @@ def test_a_plain_reload_merges_the_store_over_what_is_in_memory(hass, clock):
     assert asyncio.run(sextant.async_setup_entry(hass, entry)) is True
     _put(0), _put(2)
     assert asyncio.run(sextant.async_unload_entry(hass, entry)) is True
+    for n in (0, 2):
+        assert _holding(THINGS[n]) == set(TABLES) and _entries(THINGS[n], TABLES) == _expected(n, TABLES), "the unload empties no table"
     hass._store_backing[st.STORAGE_KEY_FP_GAINS] = _gain_store(0, 2)   # an unload does not save the gains
     _empty()
     _put(4), _put(3)
@@ -248,29 +256,54 @@ STORE = {
 
 def test_a_store_on_disk_is_read_into_these_tables_and_written_back_the_same(hass):
     hass._store_backing[st.STORAGE_KEY_RUNTIME] = copy.deepcopy(STORE)
-    for name in ("_gps_asked", "_person_sleep", "_sensor_bad_since", "_sensor_on_since"):
-        getattr(sextant, name).clear()
+    for name in ("gps_asked", "person_sleep", "sensor_bad_since", "sensor_on_since"):
+        _table(name).clear()
     asyncio.run(sextant._restore_runtime(hass))
-    for table, held in (
-            (sextant._floor_challenge, {"tag": {"floor": "Up", "led": NOW - 40, "since": NOW - 30}}),
-            (sextant._minor_counts, {"tag": Counter({1: 40, 2: 3})}),
-            (sextant._cat_activity, {"cat": {"1799996400": 5.5}}),
-            (sextant._gps_asked, {"person.robin": NOW - 500}),
-            (sextant._last_charging, {"watch": NOW - 600}),
-            (sextant._person_sleep, {"person.robin": {"night": "2027-01-15", "rooms": {"F|Kitchen": 60.0}, "places": {"F|Kitchen": ["F", "Kitchen"]},
-                                                      "place": ["F", "Kitchen"], "at": NOW - 70}}),
-            (sextant._sensor_bad_since, {"binary_sensor.gone": NOW - 700}),
-            (sextant._sensor_on_since, {"binary_sensor.stuck": [NOW - 800, None]}),
-            (sextant._door_seen, {"binary_sensor.door": ("off", NOW - 1000, True)}),
-            (sextant._shut_in, {"phone": ("F", "Dining", NOW - 1000)}),
-            (sextant._let_out, {"tag": ("F", "Kitchen", NOW - 1001)})):
-        assert _typed(table) == _typed(held)
+    for name, held in (
+            ("floor_challenge", {"tag": {"floor": "Up", "led": NOW - 40, "since": NOW - 30}}),
+            ("minor_counts", {"tag": Counter({1: 40, 2: 3})}),
+            ("cat_activity", {"cat": {"1799996400": 5.5}}),
+            ("gps_asked", {"person.robin": NOW - 500}),
+            ("last_charging", {"watch": NOW - 600}),
+            ("person_sleep", {"person.robin": {"night": "2027-01-15", "rooms": {"F|Kitchen": 60.0}, "places": {"F|Kitchen": ["F", "Kitchen"]},
+                                               "place": ["F", "Kitchen"], "at": NOW - 70}}),
+            ("sensor_bad_since", {"binary_sensor.gone": NOW - 700}),
+            ("sensor_on_since", {"binary_sensor.stuck": [NOW - 800, None]}),
+            ("door_seen", {"binary_sensor.door": ("off", NOW - 1000, True)}),
+            ("shut_in", {"phone": ("F", "Dining", NOW - 1000)}),
+            ("let_out", {"tag": ("F", "Kitchen", NOW - 1001)})):
+        assert _typed(_table(name)) == _typed(held)
     asyncio.run(sextant._save_runtime(hass))
     written = hass._store_backing[st.STORAGE_KEY_RUNTIME]
     same = set(STORE) - {"saved_at", "things", "doors"}
     assert _typed({key: written[key] for key in same}) == _typed({key: STORE[key] for key in same})
     assert written["doors"] == {**STORE["doors"], "seen": {}}, "a door that has not reported since is not saved again"
     assert written["things"]["tag"]["floor"]["challenge"] == {"floor": "Up", "led": NOW - 40, "since": NOW - 30}
+
+
+@pytest.mark.parametrize("section, tables", [
+    ("kf", {"kf_position_state"}), ("zone", {"zone_state"}), ("spot", {"subzone_state"}), ("arrived", {"arrivals"}), ("anchor", {"anchor_state"}),
+    ("floor", {"last_floor", "floor_since", "floor_probability", "floor_challenge"}), ("last", {"last_seen"}), ("collars", {"minor_counts"}),
+    ("activity", {"cat_activity"}), ("charging", {"last_charging"}), ("doors.seen", {"door_seen", "door_kept"}), ("doors.in", {"shut_in"}),
+    ("doors.out", {"let_out"}),
+])
+def test_what_the_store_lacks_of_a_thing_it_holds_stays_as_it_is_in_memory(hass, clock, section, tables):
+    """A pending anchor is never saved, for one."""
+    _put(0)
+    asyncio.run(sextant._save_runtime(hass, final=True))
+    stored = hass._store_backing[st.STORAGE_KEY_RUNTIME]
+    if section in stored["things"]["x"]:
+        del stored["things"]["x"][section]
+    else:
+        del (stored["doors"][section[6:]] if section.startswith("doors.") else stored[section])["x"]
+    _empty()
+    _put(4)
+    clock[0] += GAP
+    asyncio.run(sextant._restore_runtime(hass))
+    read = SAVED - {"habits"} - tables
+    assert _holding("x") == set(TABLES)
+    assert _entries("x", read) == _expected(0, read, **_restored(0, GAP))
+    assert _entries("x", set(TABLES) - read) == _expected(4, set(TABLES) - read)
 
 
 # --- forgetting a thing ------------------------------------------------------ #
@@ -375,6 +408,16 @@ def test_each_way_of_forgetting_clears_exactly_these_tables(hass, clock, monkeyp
     assert not _holding("new")
 
 
+def test_a_rename_leaves_what_the_new_name_has_learned_itself(hass, monkeypatch):
+    _put(0), _put(1), _put(2, *COLLAR_AND_GAINS, "last_seen", thing="new")
+    asyncio.run(_rename(hass, monkeypatch))
+    assert _holding("new") == COLLAR_AND_GAINS | {"last_seen"}
+    assert _entries("new", COLLAR_AND_GAINS) == _expected(2, COLLAR_AND_GAINS)
+    assert _entries("new", {"last_seen"}) == _expected(0, {"last_seen"}), "but not where it was last seen"
+    left = NEVER | COLLAR | GAINS
+    assert _holding("x") == left and _entries("x", left) == _expected(0, left), "the old name keeps what was not carried"
+
+
 @pytest.mark.parametrize("sign", ["kf_position_state", "zone_state", "subzone_state", "last_floor", "a row", "known to have left"])
 def test_each_sign_of_a_thing_gone_quiet_is_enough_alone(hass, sign):
     left, rows = (), []
@@ -404,3 +447,22 @@ def test_a_released_thing_is_forgotten_again_when_its_next_cycle_starts(hass, mo
         "floor": None, "zone": None, "since": NOW, "probs": {}, "challenge": None, "still_since": None, "moving_since": None,
         "away_since": None, "outvoted_since": None, "locked": False, "born": NOW, "probs_at": None, "clear": None, "park": None, "park_away": None}
     assert _holding("other") == set(TABLES) and _entries("other", TABLES) == _expected(1, TABLES)
+
+
+def test_a_thing_whose_floor_is_gone_is_elected_afresh(hass, monkeypatch):
+    """The election clears most of these itself by the end of the cycle, so they are looked at as it starts."""
+    before, held, elect = set(TABLES) - {"released"}, [], sextant._update_floor_probabilities
+    _put(1, *before)   # on "Up", which the layout does not have
+    monkeypatch.setattr(sextant, "_update_floor_probabilities", lambda *args, **kw: held.append(_holding("other")) or elect(*args, **kw))
+    proxies = [{"entity_id": f"r{i}", "distance": 5.0, "cords": {"x": x, "y": y, "r": 500.0}} for i, (x, y) in enumerate(((0, 0), (600, 0), (0, 800), (600, 800)))]
+    data = {"floor": [{"name": "F", "scale": 100.0, "receivers": proxies, "zones": [], "subzones": []}]}
+    asyncio.run(sextant.update_trilateration_and_zone(hass, [{"entity": "other", "data": data}], "other"))
+    gone = {"last_floor", "floor_since", "floor_probability", "floor_probability_at", "floor_challenge", "floor_dark_cycles", "floor_arrived"}
+    assert held == [before - gone]
+    fresh = {"last_floor": "F", "floor_since": NOW, "floor_probability": {"F": 1.0}, "floor_probability_at": NOW}
+    assert _holding("other") & gone == set(fresh) and _entries("other", fresh) == _typed(fresh)[1]
+
+
+def test_each_collar_heard_has_counts_of_its_own(clock):
+    sextant._activity("x", {"seen": [1]}), sextant._activity("other", {"seen": [2]})
+    assert _typed(_table("minor_counts")) == _typed({"x": Counter({1: 1}), "other": Counter({2: 1})})
