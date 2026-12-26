@@ -1,13 +1,18 @@
 """A small scripted house for real engine passes with a recording open: a 10 m square floor with a proxy in
 each corner, a phone and a tag that Bermuda tracks, the phone's owner, and the entities of a house around them."""
+import asyncio
+import copy
+import functools
 import math
+import os
 import sys
 import time
 import types
 
+from conftest import make_hass  # first: run as a script, nothing else has put the engine on the path
+
 import sextant
 from sextant import cycle_recorder, sensor, storage, world
-from conftest import make_hass
 from test_bermuda_source import _install_bermuda_api
 from test_cycle_recorder import _WINDOW, _state, _wire
 from test_positioning import _reset_thing_state, _square_layout
@@ -16,6 +21,7 @@ from test_positioning import _reset_thing_state, _square_layout
 PHONE_ID = "".join(f"{n:02x}" for n in range(0x10, 0x20))
 UNRELATED_KEY = "".join(f"{n:02x}" for n in range(0x30, 0x40))
 CAMERA_KEY = "".join(f"{n:02x}" for n in range(0x70, 0x80))
+TAG = "tag"   # the slug of the tag
 PERSON, GPS = "person.robin", "device_tracker.robins_phone"
 PHONE_WIFI = "device_tracker.robins_phone_wifi"
 
@@ -42,7 +48,7 @@ def _layout():
             "person_trackers": {PERSON: [GPS]}, "tuning": {"person_log_hours": 0.0}}
 
 
-def _snapshot(places):
+def _snapshot(places, stamp=None):
     """Bermuda's answer with each thing heard by all four corners from where it is."""
     devices = {}
     for (slug, address), (x, y) in places.items():
@@ -52,7 +58,22 @@ def _snapshot(places):
             scanners[receiver["address"]] = {"name": receiver["entity_id"], "slug": receiver["entity_id"], "address": receiver["address"],
                                              "unique_id": receiver["address"], "distance": d, "age": 0.5, "rssi": -60}
         devices[address] = {"name": slug, "slug": slug, "unique_id": address, "tracked": True, "scanners": scanners}
-    return {"version": 1, "stamp": time.monotonic(), "devices": devices}
+    return {"version": 1, "stamp": time.monotonic() if stamp is None else stamp, "devices": devices}
+
+
+def set_bermuda(hass, monkeypatch, on, x=2.0, stamp=None):
+    """Put Bermuda's API there, with the phone at `x`, or take it away."""
+    if not on:
+        for name in ("custom_components.bermuda", "custom_components.bermuda.api"):
+            monkeypatch.setitem(sys.modules, name, None)
+        sextant.bermuda_source.async_invalidate_cache(hass)
+        return
+    places = {("phone", PHONE_ID): (x, 3.0), (TAG, "02:00:00:00:03:01"): (8.0, 6.0)}
+    api = _install_bermuda_api(monkeypatch, _snapshot(places, stamp),
+                               types.SimpleNamespace(async_add_listener=lambda cb: lambda: None))
+    api.SNAPSHOT_FEATURES = ("tracked_devices",)
+    api.async_get_tracked_devices = lambda hass: {address: {"slug": slug, "unique_id": address} for slug, address in places}
+    sextant.bermuda_source.async_invalidate_cache(hass)
 
 
 async def open_house(tmp_path, monkeypatch):
@@ -85,19 +106,7 @@ async def open_house(tmp_path, monkeypatch):
     for clock in ("last_liveness", "last_selftest", "last_history_flush"):   # the slow jobs are not due
         monkeypatch.setattr(sextant.update_tracked_entities, clock, time.time(), raising=False)
 
-    def bermuda(on, x=2.0):
-        if not on:
-            for name in ("custom_components.bermuda", "custom_components.bermuda.api"):
-                monkeypatch.setitem(sys.modules, name, None)
-            sextant.bermuda_source.async_invalidate_cache(hass)
-            return
-        places = {("phone", PHONE_ID): (x, 3.0), ("tag", "02:00:00:00:03:01"): (8.0, 6.0)}
-        api = _install_bermuda_api(monkeypatch, _snapshot(places),
-                                   types.SimpleNamespace(async_add_listener=lambda cb: lambda: None))
-        api.SNAPSHOT_FEATURES = ("tracked_devices",)
-        api.async_get_tracked_devices = lambda hass: {address: {"slug": slug, "unique_id": address} for slug, address in places}
-        sextant.bermuda_source.async_invalidate_cache(hass)
-
+    bermuda = functools.partial(set_bermuda, hass, monkeypatch)
     bermuda(True)
     await cycle_recorder.async_open(hass, "1.2.3")
     asked = Asked(world._sink)
@@ -109,3 +118,124 @@ async def start(hass):
     """The start steps the first cycle needs: the layout, and the sensor platform."""
     await sextant._start_layout(hass)
     await sensor.async_setup_entry(hass, types.SimpleNamespace(entry_id="e", options={}, async_on_unload=lambda f: None), lambda *a, **k: None)
+
+
+# --- the same house on the runner's stand-in Home Assistant, for a process of its own --- #
+
+DOOR = "binary_sensor.dining_door"
+VACUUM = "vacuum.robo"
+GUEST, GUEST_WIFI, ACCESS_POINT = "person.sam", "device_tracker.sams_phone_wifi", "02:00:00:00:02:02"
+
+
+class _Registry:
+    """One of the stand-in's registries, with something in it: `found` holds the answers of its methods and its tables."""
+
+    def __init__(self, nothing, **found):
+        self._nothing = nothing
+        self.__dict__.update(found)
+
+    def __getattr__(self, name):
+        return getattr(self._nothing, name)
+
+
+def _device(device_id, **more):
+    return types.SimpleNamespace(**{"id": device_id, "name": None, "name_by_user": None, "area_id": None, "connections": (), **more})
+
+
+def _fill_registries(hass, monkeypatch):
+    """What the four readers of the registries look for, each found. Returns the devices, for the house to change."""
+    devices = {"d1": _device("d1"), "d2": _device("d2", name="Attic AP", connections={("mac", ACCESS_POINT)})}
+    entities = {"sensor.phone_area": types.SimpleNamespace(entity_id="sensor.phone_area", platform="bermuda", device_id="d1"),
+                VACUUM: types.SimpleNamespace(entity_id=VACUUM, platform="roborock", device_id=None)}
+    batteries = {("sensor", "sextant", f"sextant_battery_{TAG}"): f"sensor.{TAG}_sextant_battery"}
+    hass.data["_test_entity_registry"] = _Registry(
+        hass.data["_test_entity_registry"], async_get=entities.get, async_get_entity_id=lambda *asked: batteries.get(asked))
+    hass.data["_test_device_registry"] = _Registry(hass.data["_test_device_registry"], async_get=devices.get, devices=devices)
+    # Not in conftest, and without it no access point is looked up. This one's device is in no area.
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.area_registry", types.SimpleNamespace(async_get=lambda hass: None))
+    return devices
+
+
+async def house(config_dir, monkeypatch, write):
+    """(hass, drive): the house on tools/cycle_standin.py with a recording open and the engine started, step by step in
+    the order Home Assistant starts it. `write` gets each line it publishes, numbered as the tick that published it.
+    `await drive(ticks)` walks the phone from the Kitchen into the Dining room, whose door then shuts, and on the way
+    the plan is saved from the panel, the phone's device is given a name, and an access point's another: a cycle every five seconds of a clock that stands still inside each."""
+    import cycle_standin  # noqa: PLC0415 - tools/ is on the path of whoever calls this
+    hass = cycle_standin.build(config_dir, lambda line: write({"i": world._newest, **line}))
+    cycle_standin.install(hass)
+    from sextant import binary_sensor, device_tracker, switch  # noqa: PLC0415 - the tracker platform only imports after that
+    hass.clock.t, hass.clock.m = 1_800_000_000.0, 1_000.0
+    hass.clock.reach()   # before the recording opens: its header and its end are on this clock too
+
+    by_id = {st.entity_id: st for st in (
+        _state(PERSON, "home"), _state("zone.home", "zoning", friendly_name="Home"),
+        _state(GPS, "home", source_type="gps", latitude=1.0, longitude=2.0, gps_accuracy=10),
+        _state(PHONE_WIFI, "home", source_type="router", mac="02:00:00:00:01:01", ap_mac="02:00:00:00:02:01", friendly_name="Robin's phone"),
+        _state(GUEST, "home"), _state(GUEST_WIFI, "home", source_type="router", mac="02:00:00:00:01:02", ap_mac=ACCESS_POINT),
+        _state(DOOR, "on"))}
+    devices = _fill_registries(hass, monkeypatch)
+    # What the house holds, and beside it what the engine's own entities have written: at once, as in Home Assistant.
+    machine = hass.states
+
+    def all_states(domain=None):
+        return [st for st in (*by_id.values(), *machine.own.values())
+                if st is not None and (domain is None or st.entity_id.startswith(f"{domain}."))]
+
+    hass.states = types.SimpleNamespace(get=lambda entity_id: by_id.get(entity_id) or machine.own.get(entity_id), async_all=all_states,
+                                        write=machine.write, register=machine.register, async_remove=machine.async_remove)
+
+    async def step(name, function, *args):
+        await cycle_standin.step(hass, name, function, hass, *args)
+
+    layout = _layout()
+    layout["floor"][0]["zones"][1]["door"] = DOOR
+    layout["robots"] = {VACUUM: {"floor": "F", "fit": {"transform": {"scale": 1.0}}}}
+    layout["thing_owners"]["sams_phone"], layout["person_wifi"] = GUEST, {GUEST: [GUEST_WIFI]}   # known by Wi-Fi alone
+    hass._store_backing[storage.STORAGE_KEY_LAYOUT] = layout
+    hass._store_backing[_WINDOW] = {"until": hass.clock.t + 3600, "max_mb": 100}
+    set_bermuda(hass, monkeypatch, True, stamp=hass.clock.m)
+    await cycle_recorder.async_open(hass, "1.2.3")
+
+    # The functions as the engine calls them: world.TICKS holds them without the numbering a recording needs.
+    for name, start in (("start", sextant._start_engine), ("platform.sensor", sensor.async_setup_entry),
+                        ("platform.binary_sensor", binary_sensor.async_setup_entry), ("platform.switch", switch.async_setup_entry),
+                        ("platform.device_tracker", device_tracker.async_setup_entry), ("start.layout", sextant._start_layout)):
+        await step(name, start, *((hass.entry, hass.add) if name.startswith("platform.") else ()))
+    await step("bermuda_updated", sensor._bermuda_updated)
+
+    async def drive(ticks):
+        for n in range(ticks):
+            hass.clock.t += 5
+            hass.clock.m += 5
+            # A quarter of the time in the Kitchen, then half a metre a step to the far side of the Dining room.
+            set_bermuda(hass, monkeypatch, True, min(8.0, max(2.0, 2.0 + 0.5 * (n - ticks // 4))), hass.clock.m)
+            if n == ticks // 3:   # the plan is saved from the panel, outside every tick: a replay has it only from the layout line
+                edited = copy.deepcopy(storage.get_layout(hass))
+                edited["tuning"]["zone_switch_secs"] = 40.0
+                storage._bucket(hass)["layout"] = edited   # what storage.save_layout leaves in memory
+                storage._bump_layout_version(hass)
+            if n == ticks // 2:   # with a device more, which is what tells the engine to look the access points up again
+                devices["d1"].name_by_user, devices["d2"].name_by_user = "Robin's new phone", "Loft AP"
+                devices["d3"] = _device("d3")
+            if n == ticks * 3 // 4:
+                by_id[DOOR] = _state(DOOR, "off")   # shut. A new state, as Home Assistant makes one for every change
+            await step("cycle", sextant._cycle_once)
+
+    return hass, drive
+
+
+if __name__ == "__main__":   # cycle_house.py <folder> <ticks> [<the tag's slug>]: live the house there; live.jsonl is what it published
+    import pytest
+
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+    import cycle_standin
+
+    async def live(folder, ticks):
+        with open(os.path.join(folder, "live.jsonl"), "w") as f:
+            hass, drive = await house(folder, pytest.MonkeyPatch(), lambda line: f.write(cycle_standin.text(line) + "\n"))
+            await drive(ticks)
+            await cycle_recorder.async_close(hass)
+
+    TAG = (*sys.argv, TAG)[3]
+    asyncio.run(live(sys.argv[1], int(sys.argv[2])))
