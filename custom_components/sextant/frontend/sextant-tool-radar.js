@@ -150,6 +150,8 @@ function create({ lit: { html, nothing }, ui, editor }) {
           <span class="grow"></span>${cancel}</div></div>`;
       }
       if (c.stage === "place") {
+        // Choosing another tool drops a waiting tap, and this card still asks for one.
+        editor.awaitTap((pt) => this.calibAt(pt));
         return html`<div class="calib"><div class="small"><b>2.</b> Now tap the plan where you were standing (the orange dot is where it put you).</div>
           <div class="row"><span class="grow"></span>${cancel}</div></div>`;
       }

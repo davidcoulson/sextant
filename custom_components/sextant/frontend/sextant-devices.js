@@ -305,7 +305,7 @@ class SextantDevices extends LitElement {
     this._wizard = {
       new: true, config_value: c.config_value, address: c.address, slug: null,
       name: "", placeholder: c.name || c.address, thing_class: c.kind === "tile" ? "tag" : "", height: "", ref: "", icon: "", file: null,
-      extra: thingDraft(this.data?.layout, null, this._isAdmin(), c.kind === "tile" ? "tag" : ""),
+      extra: thingDraft(this.data?.layout, null, this._isAdmin()),
     };
   }
 

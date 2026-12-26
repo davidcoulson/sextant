@@ -79,12 +79,12 @@ function scene(mode) {
   const map = mapOf(mode);
   map.setOptions({ access_points: true, labels: true });
   map.setAccessPoints([{ mac: "aa", name: "Hall AP", clients: 3, online: true }, { mac: "bb", online: false }, { mac: "dd", clients: 1 }]);
-  map.setRadarInfo({ wall: { name: "Wall one", range_m: 4, fov_deg: 100 }, ceil: { range_m: 5 } });
+  map.setLayerData("radars", { wall: { name: "Wall one", range_m: 4, fov_deg: 100 }, ceil: { range_m: 5 } });
   map.setRadarTargets([
     { cords: [150, 450], state: "new" }, { cords: [250, 450], state: "held" }, { cords: [350, 450] }, { cords: [450, 450], thing: "phone" },
   ]);
-  map.setRadarLive({ radar_id: "r0", targets: [{ index: 1, cords: [120, 160] }, { index: 2, cords: [140, 180], outside: true, heightLabel: "1.2 m" }] });
-  map.setRadarCalib({ from: [100, 100], frozen: [200, 200], at: [220, 180] });
+  map.setLayerData("radar_live", { radar_id: "r0", targets: [{ index: 1, cords: [120, 160] }, { index: 2, cords: [140, 180], outside: true, heightLabel: "1.2 m" }] });
+  map.setLayerData("radar_calib", { from: [100, 100], frozen: [200, 200], at: [220, 180] });
   map.suggestions = [{ x: 300, y: 550, label: "add a proxy here" }];
   return map;
 }
@@ -367,4 +367,45 @@ test("the map redraws when an add-on arrives, until it is destroyed", () => {
   assert.equal(redraws, 1);
   map.destroy();
   assert.equal(listeners.size, 0);
+});
+
+/** An add-on layer on the list "cameras", on a floor with these items. */
+function cameras(more, items = [{ id: "b", cords: { x: 200, y: 200 } }, { id: "a", cords: { x: 100, y: 200 } }]) {
+  return (fn) => withLayers([{ id: "cams", list: "cameras", kind: "camera", radius: () => 10, itemId: (c) => c.id, draw() {}, ...more }],
+    (warnings) => { const floor = { name: "F", scale: 100, zones: [], cameras: items }; fn(mapOf("edit", floor), floor, warnings); });
+}
+
+test("a layer that sorts or shortens its items does not reorder the draft", () => {
+  cameras({ draw: (ctx, m) => { m.items.sort((a, b) => a.id.localeCompare(b.id)); m.items.shift(); } })((map, floor) => {
+    map.draw();
+    assert.deepEqual(floor.cameras.map((c) => c.id), ["b", "a"]);
+  });
+});
+
+test("a radius that is no finite number finds nothing and stops nothing; a number as text counts", () => {
+  const at = (radius, x) => { let hit; cameras({ radius })((map) => { hit = map.hitTest({ x, y: 200 }); }); return hit; };
+  assert.equal(at(() => ({ valueOf() { throw new Error("boom"); } }), 200)?.kind, undefined);
+  assert.equal(at(() => Infinity, 400)?.kind, undefined);
+  assert.equal(at(() => "10", 205)?.kind, "camera");
+});
+
+test("a label with a wrong glyph or size is left out, and its text is made a string inside the guard", () => {
+  const draw = (ctx, m) => {
+    m.label("glyph", 1, 1, { glyph: "mdi:tag" });
+    m.label("px", 1, 1, { px: "big" });
+    m.label({ toString: () => "made" }, 1, 1);
+    m.label("ok", 1, 1, { glyph: new globalThis.Path2D() });
+    m.label({ toString() { throw new Error("boom"); } }, 1, 1);
+  };
+  cameras({ draw })((map, floor, warnings) => {
+    const labels = [], inner = map._label.bind(map);
+    map._label = (...a) => { labels.push(a[1]); inner(...a); };
+    map.draw();
+    assert.deepEqual(labels.filter((t) => ["glyph", "px", "made", "ok"].includes(t)), ["made", "ok"]);
+    assert.equal(warnings.length, 1);
+  });
+});
+
+test("the map has no setter that only a test calls", () => {
+  for (const name of ["setRadarInfo", "setRadarLive", "setRadarCalib"]) assert.equal(mapOf("edit")[name], undefined, name);
 });

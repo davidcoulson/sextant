@@ -1246,6 +1246,7 @@ class SextantLive extends LitElement {
     if (changed.has("data") || changed.has("floor")) this._pushFloor();
     if (changed.has("positions") || changed.has("floor") || changed.has("data") || changed.has("_scrub") || changed.has("_history")) this._pushThings();
     if (changed.has("hass") && changed.get("hass")?.areas !== this.hass?.areas) this._map.setAreas(this.hass?.areas);
+    if (changed.has("hass") && this._map.isAdmin !== this._isAdmin()) { this._map.isAdmin = this._isAdmin(); this._map.invalidate(); }
     if (changed.has("floor") || changed.has("_marks") || changed.has("_options")) this._pushMarks();
     if (["_selected", "floor", "_pin"].some((k) => changed.has(k))) this._pushFocusRoom();
     if (changed.has("floor") || changed.has("_heat") || changed.has("data")) this._pushHeat();
@@ -1816,6 +1817,7 @@ class SextantLive extends LitElement {
   }
 
   render() {
+    this._badgeRegs = this._slot("liveBadges");   // once for all the rows
     const rows = this._allRows();
     const find = rows.length > 8 ? (this._find || "").trim().toLowerCase() : "";   // no box, no filter
     const shown = find ? rows.filter((p) => `${this._label(p.ent)} ${p.ent} ${p.zone || ""}`.toLowerCase().includes(find)) : rows;
@@ -2042,8 +2044,10 @@ class SextantLive extends LitElement {
   _slotArgs(thing) { return { lit, ui, thing, hass: this.hass, data: this.data }; }
 
   _liveBadges(p) {
+    const regs = this._badgeRegs ?? this._slot("liveBadges");
+    if (!regs.length) return [];
     const thing = this._frozen(p);
-    return this._slot("liveBadges").map((r) => drawn(r, "render", answered(r, "render", () => r.render(this._slotArgs(thing)), nothing) || nothing));
+    return regs.map((r) => drawn(r, "render", answered(r, "render", () => r.render(this._slotArgs(thing)), nothing) || nothing));
   }
 
   _liveDetails(sel) {

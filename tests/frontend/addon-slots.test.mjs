@@ -101,3 +101,16 @@ test("guarded returns the fallback and warns once", () => {
   guarded(r, "radius", fail);
   assert.equal(warnings.length, 2);
 });
+
+test("a replacement without an order keeps the earlier one's", () => {
+  add("layers", layer("a", { order: 10 }), layer("b", { order: 20 }), layer("a", { n: 2 }), layer("a", { n: 3 }));
+  assert.deepEqual(slot("layers").map((r) => [r.id, r.order, r.n]), [["a", 10, 3], ["b", 20, undefined]]);
+  assert.equal(slot("layers")[0], slot("layers")[0], "one object for as long as nothing changes");
+});
+
+test("a tool whose kind is one of the editor's own selection kinds is left out and warned about", () => {
+  add("tools", ...["receiver", "zone", "subzone", "pin", "remark"].map((kind) => ({ id: `t-${kind}`, kind, create() {} })), { id: "ok", kind: "camera", create() {} });
+  assert.deepEqual(ids("tools"), ["ap", "radar", "ok"]);
+  assert.deepEqual(ids("tools"), ["ap", "radar", "ok"]);
+  assert.equal(warnings.length, 5);
+});

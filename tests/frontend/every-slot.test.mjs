@@ -177,7 +177,7 @@ function checkGood(out) {
   assert.ok(out.pictureEntities.includes("sensor.every_good"));
   assert.match(out.sections, /section of good/);
   assert.match(out.options, /option of good/);
-  assert.equal(out.saved.every_good, "good");
+  assert.equal(out.saved.color, "good");
   assert.match(out.room, /room option of good/);
   assert.match(out.tools, /picker of good/);
   assert.match(out.tools, /card of good/);

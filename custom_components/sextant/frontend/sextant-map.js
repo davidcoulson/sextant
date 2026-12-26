@@ -12,7 +12,7 @@
  * "screen" = CSS pixels on the canvas. view = {k, tx, ty}: screen = map*k + t.
  */
 
-import { slot, answered } from "./sextant-addons.js";
+import { slot, answered, guarded } from "./sextant-addons.js";
 import "./sextant-layer-wifi.js";
 import { PX_PER_M_FALLBACK } from "./sextant-layer-radars.js";
 
@@ -1390,7 +1390,8 @@ export class SextantMap {
         const items = f[l.list];
         for (let i = items.length - 1; i >= 0; i--) {
           const q = items[i]?.cords;
-          if (q && Math.hypot(q.x - m.x, q.y - m.y) <= answered(l, "radius", () => l.radius(items[i])) / this.view.k) {
+          const radius = q && guarded(l, "radius", () => Number(answered(l, "radius", () => l.radius(items[i]))), NaN);
+          if (q && Number.isFinite(radius) && Math.hypot(q.x - m.x, q.y - m.y) <= radius / this.view.k) {
             return { kind: l.kind, index: i, id: answered(l, "itemId", () => l.itemId(items[i])) };
           }
         }
@@ -1570,9 +1571,13 @@ export class SextantMap {
     const m = {
       k: this.view.k, mode: this.mode === "edit" ? "edit" : "live", floor: f, scale: f.scale || PX_PER_M_FALLBACK,
       dark: this.dark, options: this.options, data: this.layerData.get(layer.id), thingRadius: THING_RADIUS,
-      items: Array.isArray(f[layer.list]) ? f[layer.list] : [],
+      items: Array.isArray(f[layer.list]) ? [...f[layer.list]] : [],   // sorting or cutting it must not reorder the draft
       selected: (i) => is(this.selection, i), hovered: (i) => is(this.hover, i),
-      label: (text, x, y, { px = 11, alpha, glyph, prio } = {}) => this._label(ctx, text, x, y, px, alpha, glyph, LABEL_PRIO[prio]),
+      // A label is painted after the layer's guard has been left: one that could not be is left out here.
+      label: (text, x, y, { px = 11, alpha, glyph, prio } = {}) => {
+        if (!Number.isFinite(px) || (glyph != null && !(globalThis.Path2D && glyph instanceof Path2D))) return;
+        this._label(ctx, String(text), x, y, px, alpha, glyph, LABEL_PRIO[prio]);
+      },
       css: (name, fallback) => this._css(name, fallback),
     };
     // Canvas does not tell how deep its saves are: they are counted while the layer draws, so that one that threw
@@ -1907,14 +1912,8 @@ export class SextantMap {
   /** Where the other floors say this floor's pins are, in this floor's px. */
   setPinGhosts(ghosts) { this.pinGhosts = ghosts || []; this.invalidate(); }
   setLayerData(layerId, value) { this.layerData.set(layerId, value); this.invalidate(); }
-  /** device_id -> {name, range_m, fov_deg}: how far each radar sees. */
-  setRadarInfo(info) { this.setLayerData("radars", info || {}); }
   /** mmWave targets on this floor: [{cords, thing, room, radar_name}]. */
   setRadarTargets(list) { this.setLayerData("radar_targets", list || []); }
-  /** The Edit page's selected radar, live: {radar_id, targets: [{index, cords}]}. */
-  setRadarLive(live) { this.setLayerData("radar_live", live || null); }
-  /** Lining a radar up: {from: [x, y] the sensor, frozen: [x, y], at: [x, y] | null}. */
-  setRadarCalib(calib) { this.setLayerData("radar_calib", calib || null); }
   /** The Advice page's error map for this floor, or null: {grid: {x0, y0
    * (first cell centre), step, w, h}, err, err_after (metres, row-major),
    * bad: [{x, y, size}], stars: [{x, y}], after (draw err_after)}. */

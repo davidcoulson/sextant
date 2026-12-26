@@ -48,11 +48,13 @@ class SextantMapCard extends LitElement {
       if (!this._unsub && !retryWait(this._subFailedAt, now)) this._subscribe();
     }
     let fresh = false;
-    if (!this._map) {
+    if (!this._map && this.isConnected !== false) {   // an answer after the card was removed builds no map
       const canvas = this.renderRoot.querySelector("canvas");
       if (canvas) { this._map = new SextantMap(canvas, { fetch: (url) => this.hass.fetchWithAuth(url) }); fresh = true; }
     }
     if (!this._map) return;
+    const admin = this.hass?.user?.is_admin === true;
+    if (!fresh && this._map.isAdmin !== admin) { this._map.isAdmin = admin; this._map.invalidate(); }
     // hass changes many times a second and none of it is drawn but the area
     // icons: repaint the whole map only when something drawn has changed.
     if (fresh || ["_data", "_positions", "_floor", "_config"].some((k) => changed.has(k))) this._push();

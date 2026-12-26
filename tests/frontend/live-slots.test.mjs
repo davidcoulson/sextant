@@ -206,3 +206,63 @@ test("the row is copied once, however many badges a thing or a card picture has"
   assert.equal(things[0], things[1]);
   assert.equal(cards[0], cards[1]);
 });
+
+test("Live's map follows a change of admin at once", () => {
+  const el = live();
+  let drawn = 0;
+  el._map = { isAdmin: true, invalidate: () => drawn++, setAreas() {}, setWifiHeat() {} };
+  const old = el.hass;
+  el.hass = hass({ user: { is_admin: false }, areas: old.areas });
+  el.updated(new Map([["hass", old]]));
+  assert.deepEqual([el._map.isAdmin, drawn], [false, 1]);
+  el.updated(new Map([["hass", old]]));
+  assert.equal(drawn, 1);
+});
+
+await import(`${FRONTEND}sextant-map-card.js`);
+function mapCard({ admin }) {
+  const el = new (elements.get("sextant-map-card"))();
+  el.performUpdate = () => {};
+  el.hass = hass({ user: { is_admin: admin } });
+  Object.assign(el, { _config: {}, _data: {}, _unsub: Promise.resolve(() => {}) });
+  return el;
+}
+
+test("the map card's map follows a change of admin at once", () => {
+  const el = mapCard({ admin: true });
+  let drawn = 0;
+  el._map = { isAdmin: true, invalidate: () => drawn++, setAreas() {} };
+  const old = el.hass;
+  el.hass = hass({ user: { is_admin: false }, areas: old.areas });
+  el.updated(new Map([["hass", old]]));
+  assert.deepEqual([el._map.isAdmin, drawn], [false, 1]);
+});
+
+test("an answer that comes after the map card was removed builds no map", () => {
+  const el = mapCard({ admin: true });
+  let asked = 0;
+  Object.defineProperty(el, "renderRoot", { value: { querySelector: () => { asked++; return null; } }, configurable: true });
+  el.isConnected = false;
+  el.updated(new Map([["_data", null]]));
+  assert.equal(asked, 0);
+});
+
+test("with no card badge no row is copied, and each list is looked up once per render", () => {
+  const badges = () => new (elements.get("sextant-where-card"))()._badges({ id: "sensor.meg", f() {} });   // a function cannot be copied
+  assert.doesNotThrow(badges);
+  let asked = 0;
+  const count = { id: "n", get admin() { return false; }, render: () => nothing };
+  register("cardBadges", count);
+  const el = card("tiles");
+  el._cardBadges = ((inner) => () => (asked++, inner.call(el)))(el._cardBadges);
+  el.hass = { ...el.hass, states: { ...el.hass.states, "sensor.meg_sextant_pet_location": el.hass.states["sensor.fry_sextant_pet_location"] } };
+  el.setConfig({ layout: "tiles", entities: ["sensor.fry_sextant_pet_location", "sensor.meg_sextant_pet_location"] });
+  flat(el.render());
+  assert.equal(asked, 1);
+  const panel = live();
+  panel.positions.positions.push({ ...panel.positions.positions[0], ent: "tag" });
+  let looked = 0;
+  panel._slot = ((inner) => (kind) => (kind === "liveBadges" && looked++, inner.call(panel, kind)))(panel._slot);
+  flat(panel.render());
+  assert.equal(looked, 1);
+});

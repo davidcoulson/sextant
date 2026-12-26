@@ -4,11 +4,6 @@ import { slot, guarded, answered, drawn } from "./sextant-addons.js";
 
 const forMe = (kind, isAdmin) => slot(kind).filter((r) => isAdmin || !r.admin);
 
-/** Call what may be async: a rejection is reported too. */
-const run = (r, what, fn) => guarded(r, what, () => {
-  fn()?.then?.(undefined, (err) => guarded(r, what, () => { throw err; }));
-});
-
 const applies = (r, on) => !!answered(r, "applies", () => !r.applies || r.applies(on), false);
 
 /** The Things page's sections: one instance for each registration drawn. Detaching the page only pauses them, so
@@ -20,6 +15,7 @@ export class Sections {
     this.ready = false;        // the page has loaded them: a section made from now on loads by itself
     this.stopped = false;      // the page is gone: nothing is made or loaded
     this.paused = new Set();   // those stop() was called on since their last load()
+    this.holds = new Map();    // each section's own host.busy
   }
 
   sync(isAdmin) {
@@ -28,16 +24,33 @@ export class Sections {
     for (const r of [...this.made.keys()]) if (!wanted.includes(r)) this.drop(r);
     for (const r of wanted) {
       if (this.made.has(r)) continue;
-      this.made.set(r, answered(r, "create", () => r.create(this.context()), null));
+      const context = this.context();
+      this.ownBusy(r, context?.host);
+      this.made.set(r, answered(r, "create", () => r.create(context), null));
       if (this.ready) this.loadOne(r);
     }
     return wanted;
   }
 
+  /** Give one section its own host.busy, so the page's buttons are not left held by a section that has gone or is
+   * paused. What it says while paused counts again when it is loaded. */
+  ownBusy(r, host) {
+    const real = host?.busy;
+    if (!real) return;
+    const hold = { dropped: false, wanted: false, told: false, tell: (v) => { hold.told = v; real(v); } };
+    host.busy = (v) => {
+      if (hold.dropped) return;
+      hold.wanted = v;
+      if (!this.paused.has(r)) hold.tell(v);
+    };
+    this.holds.set(r, hold);
+  }
+
   loadOne(r) {
-    const section = this.made.get(r);
+    const section = this.made.get(r), hold = this.holds.get(r);
     this.paused.delete(r);
-    if (section) run(r, "load", () => section.load());
+    if (hold?.wanted) hold.tell(hold.wanted);
+    if (section) answered(r, "load", () => section.load());
   }
 
   /** Load or reload every section. */
@@ -53,16 +66,20 @@ export class Sections {
   }
 
   pause(r) {
-    const section = this.made.get(r);
-    if (!section || this.paused.has(r)) return;
+    if (this.paused.has(r)) return;
     this.paused.add(r);
-    run(r, "stop", () => section.stop());
+    const section = this.made.get(r), hold = this.holds.get(r);
+    if (section) answered(r, "stop", () => section.stop());
+    if (hold?.told) hold.tell(null);
   }
 
   drop(r) {
     this.pause(r);
     this.paused.delete(r);
     this.made.delete(r);
+    const hold = this.holds.get(r);
+    if (hold) hold.dropped = true;
+    this.holds.delete(r);
   }
 
   stop() {
@@ -77,17 +94,14 @@ export class Sections {
 
 const UNREAD = Symbol("unread");
 
-/** An option's value in the dialog's draft, by id so a replaced option keeps it; read when first asked for. */
+/** An option's value in the dialog's draft, read when first asked for. By registration: a replacement reads what is
+ * stored, as the value one option holds could be wrong for another to write. */
 function valueOf(option, draft) {
-  if (draft.values.has(option.id)) return draft.values.get(option.id);
-  if (draft.unread.has(option)) return UNREAD;
-  const value = answered(option, "read", () => option.read(draft.stored), UNREAD);
-  if (value === UNREAD) draft.unread.add(option);
-  else draft.values.set(option.id, value);
-  return value;
+  if (!draft.values.has(option)) draft.values.set(option, answered(option, "read", () => option.read(draft.stored), UNREAD));
+  return draft.values.get(option);
 }
 
-// Where the layout keeps what sextant/thing/tune takes under each name; CLASS_STORES are by the thing's class.
+// Where the layout keeps what sextant/thing/tune takes of one thing under each name.
 const THING_STORES = {
   name: "thing_names", thing_class: "thing_classes", pronouns: "thing_pronouns", owner: "thing_owners",
   locates_owner: "thing_locates_owner", always_home: "thing_always_home", charging_entity: "thing_charging_entity",
@@ -95,15 +109,13 @@ const THING_STORES = {
   ref_offset_db: "thing_ref_offsets", icon: "thing_icons", estimator: "thing_estimators", fp_weight: "thing_fp_weights",
   color: "thing_colors",
 };
-const CLASS_STORES = ["class_always_home", "class_habit_gain", "class_habit_floor_weight"];
 
 /** The draft of a thing's options. read() gets its stored settings by the names Save sends. */
-export function thingDraft(layout, slug, isAdmin, thingClass = layout?.thing_classes?.[slug]) {
-  const stored = Object.fromEntries([
-    ...Object.entries(THING_STORES).map(([name, key]) => [name, layout?.[key]?.[slug]]),
-    ...CLASS_STORES.map((key) => [key, layout?.[key]?.[thingClass]]),
-  ]);
-  const draft = { stored, values: new Map(), unread: new WeakSet() };
+export function thingDraft(layout, slug, isAdmin) {
+  // A new thing has no slug yet, and nothing stored. Frozen: every option reads the same object.
+  const stored = Object.freeze(Object.fromEntries(Object.entries(THING_STORES)
+    .map(([name, key]) => [name, slug == null ? undefined : layout?.[key]?.[slug]])));
+  const draft = { stored, values: new Map() };
   for (const o of forMe("thingOptions", isAdmin)) valueOf(o, draft);
   return draft;
 }
@@ -113,18 +125,22 @@ const usable = (draft, thing, isAdmin) => forMe("thingOptions", isAdmin).filter(
 
 export function optionRows(draft, thing, isAdmin, args, changed) {
   return usable(draft, thing, isAdmin).map((o) => drawn(o, "render", answered(o, "render", () => o.render({
-    ...args, thing, value: draft.values.get(o.id), set: (v) => { draft.values.set(o.id, v); changed(); },
+    ...args, thing, value: draft.values.get(o), set: (v) => { draft.values.set(o, v); changed(); },
   }), "")));
 }
 
-/** Save's settings with the options' in them; the core's keys win, and type and entity are the command's own. */
+/** Save's settings with the options' in them; the core's keys win. A name Sextant does not take is left out: the
+ * command would refuse the whole Save. */
 export function saveSettings(core, draft, thing, isAdmin) {
   const added = {};
   for (const o of usable(draft, thing, isAdmin)) {
-    const out = answered(o, "write", () => o.write(draft.values.get(o.id)), null);
-    if (out && typeof out === "object") guarded(o, "write", () => Object.assign(added, { ...out }));
+    const out = answered(o, "write", () => o.write(draft.values.get(o)), null);
+    if (out && typeof out === "object") guarded(o, "write", () => {
+      const refused = [];
+      for (const [name, v] of Object.entries(out)) Object.hasOwn(THING_STORES, name) ? (added[name] = v) : refused.push(name);
+      if (refused.length) throw new Error(`Sextant takes no setting ${refused.join(", ")}`);
+    });
   }
-  delete added.type; delete added.entity; delete added.id;
   return { ...added, ...core };
 }
 

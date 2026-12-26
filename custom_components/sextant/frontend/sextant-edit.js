@@ -15,7 +15,7 @@ import "./sextant-room-mmwave.js";
 import { optionMatcher } from "./sextant-find.js";
 import { sharedStyles, widgetStyles, toast, callWS, confirmAsync, fmtNum, fmtLen, uiField, uiSelect, uiSwitch, uiButton, uiIconButton, uiMenu, uiSegmented, proxyName, lenUnit, toDisplayLen, fromDisplayLen, fmtScale, isImperial, THING_CLASSES, CLASS_FAMILIES, mapOverlayStyles, renderScaleBar, uiColour, mapUrlFor } from "./sextant-ui.js";
 import * as ui from "./sextant-ui.js";
-import { slot, guarded, answered, drawn, said, toolRows, mapTool } from "./sextant-addons.js";
+import { slot, answered, drawn, said, toolRows, mapTool } from "./sextant-addons.js";
 import "./sextant-addon-box.js";
 import "./sextant-tool-wifi.js";
 import "./sextant-tool-radar.js";
@@ -25,8 +25,6 @@ import { ROOM_STEPS, areaEntities, suggestions, picked, toggled } from "./sextan
 /** The Anchor tool's "New anchor" choice (not a name any anchor can have). */
 const NEW_PIN = "\u0000new";
 
-// Fields on the draft that are drawn or derived, never edited (see _serial).
-const DERIVED_KEYS = new Set(["linked", "miss", "missLabel", "label", "unmatched"]);
 // The editor's own tools: [id, label under the icon, icon, tooltip, order]. Registered ones (mmWave 85, Wi-Fi 90,
 // add-ons 100 unless they say) take their places by order.
 const TOOLS = [
@@ -149,7 +147,7 @@ class SextantEdit extends LitElement {
    * proxy's label, whether Bermuda knows it) - a scanner update rewrites those
    * without anyone editing the plan, and must not make a proposal look stale. */
   _serial() {
-    return JSON.stringify(this._draft, (k, v) => (DERIVED_KEYS.has(k) ? undefined : v));
+    return layoutKey(this._draft);   // without what _cleanDraft drops; an add-on's own fields stay
   }
 
   _snapshot() {
@@ -334,7 +332,7 @@ class SextantEdit extends LitElement {
     clearTimeout(this._alignTimer);
     clearInterval(this._autosaveTimer);
     window.removeEventListener("sextant-addons", this._onAddons);
-    for (const { reg, tool } of this._made?.values() || []) this._call(reg, "stop", () => tool?.stop?.());
+    for (const { reg, tool } of this._made?.values() || []) answered(reg, "stop", () => tool?.stop?.());
     this._tap = null;
     window.removeEventListener("beforeunload", this._warnUnload);
     window.removeEventListener("keydown", this._keys);
@@ -373,7 +371,7 @@ class SextantEdit extends LitElement {
 
   // Before the render, which starts what the new selection needs (a radar's live targets).
   willUpdate(changed) {
-    if (changed.has("_selection")) for (const { reg, tool } of this._made.values()) this._call(reg, "stop", () => tool?.stop?.(this._selection));
+    if (changed.has("_selection")) for (const { reg, tool } of this._made.values()) answered(reg, "stop", () => tool?.stop?.(this._selection));
   }
 
   updated(changed) {
@@ -570,19 +568,11 @@ class SextantEdit extends LitElement {
   /** The registered tools this user has; none may take one of the editor's own ids. */
   _toolRegs() { return slot("tools").filter((r) => (this._admin() || !r.admin) && !TOOLS.some(([id]) => id === r.id)); }
 
-  /** Add-on code, caught and reported once - a promise that rejects too. */
-  _call(reg, what, fn, fallback) {
-    const out = guarded(reg, what, fn, fallback);
-    if (typeof out?.then === "function") out.then(null, (err) => guarded(reg, what, () => { throw err; }));
-    return out;
-  }
-
   /** A tool's piece of the page, ready for the template; a promise counts as nothing. */
   _view(reg, what, fn) {
     // Lit still renders a page that has gone, and drawing a tool can start its poll.
     if (this.isConnected === false) return null;
-    const out = this._call(reg, what, fn, null);
-    return typeof out?.then === "function" ? null : drawn(reg, what, out);
+    return drawn(reg, what, answered(reg, what, fn, null));
   }
 
   /** What the tool's create() answered, asked once per registration. */
@@ -590,9 +580,10 @@ class SextantEdit extends LitElement {
     if (!reg) return null;
     let made = this._made.get(reg.id);
     if (made?.reg !== reg) {
-      if (made) this._call(made.reg, "stop", () => made.tool?.stop?.());
-      made = { reg, tool: this._call(reg, "create", () => reg.create({ lit, ui, editor: this._editor(reg) }), null) };
-      this._made.set(reg.id, made);
+      if (made) answered(made.reg, "stop", () => made.tool?.stop?.());
+      made = { reg, tool: null, started: false };
+      this._made.set(reg.id, made);   // before create(): the editor it is handed works already
+      made.tool = answered(reg, "create", () => reg.create({ lit, ui, editor: this._editor(reg) }), null);
     }
     return made.tool;
   }
@@ -602,13 +593,15 @@ class SextantEdit extends LitElement {
     const regs = this._toolRegs();
     for (const [id, { reg, tool }] of this._made) {
       if (regs.some((r) => r.id === id)) continue;
-      this._call(reg, "stop", () => tool?.stop?.());
+      answered(reg, "stop", () => tool?.stop?.());
       this._made.delete(id);
     }
     if (this._tool !== "select" && !this._toolRows().some((t) => t.id === this._tool)) this._setTool("select");
     for (const reg of regs) {
-      const had = this._made.get(reg.id)?.reg === reg, tool = this._toolFor(reg);
-      if (all || !had) this._call(reg, "start", () => tool?.start?.());
+      const tool = this._toolFor(reg), made = this._made.get(reg.id);
+      if (!all && made.started) continue;   // a render may have made it first: it is started all the same
+      made.started = true;
+      answered(reg, "start", () => tool?.start?.());
     }
   }
 
@@ -620,40 +613,62 @@ class SextantEdit extends LitElement {
 
   _mapTap(pt) {
     const tap = this._waiting();
-    if (tap) this._call(tap.reg, "tap", () => tap.fn(pt));
+    if (!tap) return;
+    this._tap = null;   // one tap: fn may ask for the next
+    answered(tap.reg, "tap", () => tap.fn(pt));
   }
 
   /** What a tool gets of the editor: not the element. */
   _editor(reg) {
     const el = this;
+    // Nothing is done for a tool replaced or removed, or a page taken off; attached again, a tool in use works again.
+    const act = (fn) => (...args) => (el.isConnected !== false && el._made.get(reg.id)?.reg === reg ? fn(...args) : undefined);
+    const own = () => el._selection?.kind === reg.kind;
     return {
       get data() { return el.data; },
       get hass() { return el.hass; },
       floor: () => el._floorObj(),
       floors: () => el._draft?.floor || [],
       selection: () => el._selection,
-      edit: (key, value) => el._edit(key, value),
-      change: (fn) => {   // one undo step
+      edit: act((key, value) => { if (own()) el._edit(key, value); }),
+      change: act((fn) => {   // one undo step; a change that throws leaves no trace
+        const { _undo: undo, _redo: redo, _editedAt: editedAt, _selection: selection } = el, dirty = el._dirty, was = el._serial();
         el._snapshot();
-        try { fn(); } finally { el._dirty = true; el._map?.invalidate(); el.requestUpdate(); }
-      },
-      select: (kind, index) => { el._selection = { kind, index }; el._map?.setSelection(el._selection); },
-      remove: () => el._deleteSelection(),
-      useSelect: () => { el._setTool("select"); el._map?.setTool("select"); },
-      awaitTap: (fn) => {
+        try {
+          const out = fn();
+          answered(reg, "change", () => out);   // a rejected promise is reported
+        } catch (err) {
+          if (el._serial() !== was) {
+            el._restore(was);
+            el._selection = selection;
+            el._map?.setSelection(selection);
+          }
+          Object.assign(el, { _undo: undo, _redo: redo, _editedAt: editedAt, _dirty: dirty });
+          el.requestUpdate();
+          throw err;
+        }
+        el._dirty = true;
+        el._map?.invalidate();
+        el.requestUpdate();
+      }),
+      select: act((kind, index) => { el._selection = { kind, index }; el._map?.setSelection(el._selection); }),
+      remove: act(() => (own() ? el._deleteSelection() : undefined)),
+      useSelect: act(() => { el._setTool("select"); el._map?.setTool("select"); }),
+      awaitTap: act((fn) => {
         if (fn) el._tap = { reg, fn };
         else if (el._tap?.reg === reg) el._tap = null;
-      },
-      message: (text, ms) => toast(el, text, ms),
-      refresh: () => el.requestUpdate(),
-      map: { setLayerData: (id, value) => el._map?.setLayerData(id, value) },
+      }),
+      message: act((text, ms) => toast(el, text, ms)),
+      refresh: act(() => el.requestUpdate()),
+      map: { setLayerData: act((id, value) => el._map?.setLayerData(id, value)) },
     };
   }
 
   _setTool(tool) {
     const left = tool !== this._tool && this._made.get(this._tool);
-    if (left) this._call(left.reg, "left", () => left.tool?.left?.());
+    if (left) answered(left.reg, "left", () => left.tool?.left?.());
     if ((tool === "circle") !== (this._tool === "circle")) this._map?.cancelDraft();   // a room's corners are not a round spot's centre
+    if (tool !== this._tool && tool !== this._tap?.reg.id) this._tap = null;   // its own tool keeps it
     this._tool = tool;
     this._measure = null;
     if (tool !== "receiver") this._placing = null;
@@ -672,9 +687,9 @@ class SextantEdit extends LitElement {
 
   _placeWithTool(e) {
     const reg = this._toolRegs().find((r) => r.id === this._tool), tool = this._toolFor(reg);
-    if (!tool?.place || (reg.kind && this._map.hover?.kind === reg.kind)) return;   // a click on one selects it
     const failed = (err) => { toast(this, `${reg.label || reg.id}: ${said(err)}`); throw err; };
-    this._call(reg, "place", () => {
+    answered(reg, "place", () => {
+      if (!tool?.place || (reg.kind && this._map.hover?.kind === reg.kind)) return;   // a click on one selects it
       try {
         const out = tool.place(this._mapPoint(e));
         return typeof out?.then === "function" ? out.then(null, failed) : out;
@@ -1038,7 +1053,7 @@ class SextantEdit extends LitElement {
     // An empty note has nothing to name and nothing to lose: no dialog for it.
     const own = item.entity_id ?? item.name ?? item.text;
     // A name() that fails still asks; one that answers nothing does not.
-    const named = tool?.name ? answered(reg, "name", () => tool.name(item), own || what) : own;
+    const named = answered(reg, "name", () => (tool?.name ? tool.name(item) : own), own || what);
     if (named && !(await confirmAsync(`Delete ${what} "${named}"?`, { ok: "Delete", danger: true }))) return;
     this._snapshot();
     list.splice(sel.index, 1);
@@ -1070,7 +1085,7 @@ class SextantEdit extends LitElement {
         const from = item.entity_id;
         for (const reg of this._toolRegs()) {
           const tool = this._toolFor(reg);
-          this._call(reg, "renamedRoom", () => tool?.renamedRoom?.(from, value, f));
+          answered(reg, "renamedRoom", () => tool?.renamedRoom?.(from, value, f));
         }
       }
       item.entity_id = value;
@@ -1333,7 +1348,7 @@ class SextantEdit extends LitElement {
               .sort((a, b) => placedAddr.has(a[0]) - placedAddr.has(b[0])) /* unplaced first; stable, so still by name */
               .map(([addr, s]) => html`<option value=${addr} ?selected=${addr === this._placing} ?disabled=${placedAddr.has(addr)}>${s.name || s.slug}${placedAddr.has(addr) ? " (placed)" : ""}${s.area ? ` · ${s.area}` : ""}</option>`)}
           </select></div>` : nothing}
-        ${(chosen?.renderPicker && this._view(reg, "renderPicker", () => chosen.renderPicker())) || nothing}
+        ${this._view(reg, "renderPicker", () => chosen?.renderPicker?.()) || nothing}
         ${this._tool === "select" && !sel ? html`<div class="hint passive">Click a proxy, room or spot to edit it; drag it to move it.${locked.length ? ` Locked: ${locked.join(", ")} (the padlock in the toolbar).` : ""}${this._locks.zone ? " A locked room still opens its settings." : ""}</div>` : nothing}
         ${this._tool === "remark" ? html`<div class="hint">Click where the note goes, then type it in the side panel.</div>` : nothing}
         ${this._tool === "measure" ? html`<div class="hint">
@@ -1459,7 +1474,7 @@ class SextantEdit extends LitElement {
   /** A layer's item: its tool's card, else its name and Delete. */
   _renderLayerItem(sel, item, f) {
     const reg = this._toolRegs().find((r) => r.kind === sel.kind), tool = this._toolFor(reg);
-    const card = tool?.renderSelection ? this._view(reg, "renderSelection", () => tool.renderSelection(item, f)) : null;
+    const card = this._view(reg, "renderSelection", () => tool?.renderSelection?.(item, f));
     if (card) return card;
     const layer = this._layerFor(sel.kind);
     const name = item.entity_id ?? item.name ?? item.text ?? answered(layer, "itemId", () => layer.itemId?.(item)) ?? sel.kind;
@@ -1467,6 +1482,16 @@ class SextantEdit extends LitElement {
       <h4>${drawn(layer, "itemId", name)}</h4>
       <div class="row"><span class="grow"></span>${uiButton({ label: "Delete", kind: "danger", onClick: () => this._deleteSelection() })}</div>
     </div>`;
+  }
+
+  /** The add-ons' and the built-in room options. edit() writes only to the room they were drawn for: a field can report
+   * its change after another room was picked. */
+  _renderRoomOptions(room) {
+    const edit = (field, value) => {
+      const sel = this._selection;
+      if (sel?.kind === "zone" && this._floorObj()?.zones[sel.index] === room) this._edit(field, value);
+    };
+    return roomRows(this.hass?.user?.is_admin === true, { lit, ui, room, edit, data: this.data, hass: this.hass });
   }
 
   _renderSelection(sel, f) {
@@ -1534,7 +1559,7 @@ class SextantEdit extends LitElement {
       ${sel.kind === "zone" && !item.no_go ? html`<div class="row">${uiColour({ host: this, value: item.color || null, auto: "Automatic (from the name)", autoSwatch: `hsl(${thingHue(item.entity_id || "")}, 60%, 55%)`, custom: this._customColourFor === item, onCustom: (on) => { this._customColourFor = on ? item : null; this.requestUpdate(); }, onChange: (v) => this._edit("color", v || undefined) })}</div>` : nothing}
       ${item.no_go ? nothing : html`<div class="muted small">A thing in a room linked to an area reports the area's id (<code>area_id</code> on its room and location sensors), so an automation can act on the area itself.</div>`}
       ${sel.kind === "zone" && !item.no_go ? this._renderOccupancyOptions(item, "rest") : nothing}
-      ${sel.kind === "zone" && !item.no_go ? roomRows(this.hass?.user?.is_admin === true, { lit, ui, room: item, edit: (field, value) => this._edit(field, value), data: this.data, hass: this.hass }) : nothing}
+      ${sel.kind === "zone" && !item.no_go ? this._renderRoomOptions(item) : nothing}
       </details>` : nothing}
       ${sel.kind === "subzone" ? html`
         <div class="row">

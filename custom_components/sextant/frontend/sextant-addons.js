@@ -33,7 +33,7 @@
 //   ((globalThis.sextantAddons ||= { interface: 1, pictures: [] }).layers ||= []).push(mine);
 // A registration is an object (a plain one or a class instance) with
 //   id       a non-empty string; of two with one id the later wins, in the earlier one's place, also over a built-in
-//   order    optional number, 100 when absent; equal ones stay in registration order
+//   order    optional number; when absent the replaced one's, else 100. Equal ones stay in registration order
 //   admin    optional true or false (false when absent): for administrators only
 // and these, which must be functions: layers draw; tools and thingsSections create; thingOptions render, read and
 // write; roomOptions, liveBadges and cardBadges render; liveDetails rows. A registration without them, or with a wrong
@@ -46,6 +46,9 @@
 // one inside it are display: contents and have no shadow root, so layout and the page's styles are as without them,
 // except that child, sibling and :nth selectors see the two elements.
 //
+// The objects a page hands a function (m and its items, a tool's item and floor, a room option's room) are read-only:
+// change the draft only through edit() or change().
+//
 // thingsSections, thingOptions and roomOptions (sextant-settings.js calls them; lit and ui are the panel's own). All of
 // them are drawn, in order: sections after the Things page's own, option rows in a thing's dialog, room rows under the
 // room's. render is asked at every render; read when the dialog opens, write at Save (of two that write one key, the
@@ -54,13 +57,16 @@
 //             has hass, data, callWS(message), refresh() (draw again), busy(value) (holds the page's other buttons),
 //             layoutChanged(), and renderRoot for ui.toast(host, ...). load() may be async, and is called when the page
 //             loads. stop() ends timers and listeners: it is called when the page goes, after which load() may be
-//             called again on the same section, and when another registration takes the id.
+//             called again on the same section, and when another registration takes the id. A section stopped or
+//             dropped while busy no longer holds the page; a stopped one's last busy() counts again at its load(),
+//             a dropped one's later calls do nothing.
 //   thingOptions    a row under More options in a thing's settings. read(settings) gives the dialog's value, from
-//             the thing's stored settings by the names Save sends; render({ lit, ui, value, set, thing, hass, data })
-//             draws it; write(value) gives the settings Save adds. The core's keys win, and Sextant refuses a key
-//             sextant/thing/tune does not have. applies(thing), optional.
+//             the thing's stored settings by the names Save sends (frozen; a replaced option reads them
+//             afresh); render({ lit, ui, value, set, thing, hass, data })
+//             draws it; write(value) gives the settings Save adds: only those sextant/thing/tune takes of one thing
+//             (no class_*), others are dropped with a warning. The core's keys win. applies(thing), optional.
 //   roomOptions     rows under a room's More options: render({ lit, ui, room, edit, data, hass }), edit(field, value)
-//             being one undo step. applies(room), optional.
+//             being one undo step; it writes only while the room it was drawn for is selected. applies(room), optional.
 //
 // A layer draws on the map at every redraw: { id, order, place, modes, draw(ctx, m) }. All are drawn, in order.
 //   place   "plan" (the default): after the notes; "live": after every plan layer. Both under the advice scrim,
@@ -68,9 +74,10 @@
 //   modes   ["live", "edit"]; both when absent
 //   draw    is inside a save/restore pair. ctx is in floor pixels; divide screen sizes by m.k. Change nothing in m.
 //   m       k (zoom), mode, floor, scale (floor pixels per metre), dark, options (the map's), thingRadius,
-//           data (the host's last map.setLayerData(id, value)), items (floor[list], or []), selected(i), hovered(i),
+//           data (the host's last map.setLayerData(id, value)), items (a copy of floor[list], or []), selected(i),
+//           hovered(i),
 //           label(text, x, y, { px, alpha, prio }) (placed with the map's own; prio "focus", "thing", "place" or
-//           "proxy"), css(name, fallback)
+//           "proxy"), css(name, fallback). glyph is a Path2D and px a finite number, else the label is left out.
 // For points on the floor that can be pointed at, dragged and carried with a room, also:
 //   list    the floor's key for them, each with cords {x, y}
 //   kind    the name of a selected one; not thing, receiver, pin, remark, zone or subzone, nor another layer's
@@ -78,9 +85,11 @@
 //   itemId(item)  its id
 //   hit     "before": found before the notes, as access points are; else after them, as mmWave sensors are
 // toggle: { option, label, tip, icon } gives it a switch in Live; there it is drawn and found only while on.
+// A registered layer is not drawn in the 2.5D view.
 //
 // A tool is one of the editor's toolbar buttons: { id, order, admin, label, icon, tip, kind, noun, basic,
-// create({ lit, ui, editor }) }. kind is a layer's: selecting one of its items shows this tool's card. noun names one
+// create({ lit, ui, editor }) }. kind is a layer's, not one the map handles itself (as above; such a tool is left
+// out): selecting one of its items shows this tool's card. noun names one
 // in "Delete ...?". basic keeps the button in the toolbar; others are under More. The editor's own ids are refused.
 // Built-in orders: 10 to 80, mmWave 85, Wi-Fi 90, Note 95.
 // create is asked once per editor and registration, and answers an object; every method is optional:
@@ -95,7 +104,10 @@
 //   stop(next)           the selection changed (next is the new one), or the tool or the editor goes: end polls
 // editor: data, hass, floor(), floors(), selection(), edit(key, value), change(fn) (one undo step), select(kind, index),
 // remove() (delete the selection), useSelect(), awaitTap(fn or null) (the next tap on the plan), message(text, ms),
-// refresh() (render again), map.setLayerData(layerId, value).
+// refresh() (render again), map.setLayerData(layerId, value). edit() and remove() act only while the selection is of
+// the tool's kind. change(fn) that throws is undone and leaves no undo step. awaitTap is one tap (ask again for more),
+// and is dropped when a tool other than the asking one is chosen. Once the registration is replaced or removed, or the
+// editor is off the page, everything but the reading functions does nothing.
 //
 // liveBadges, liveDetails and cardBadges draw on a thing. They answer at once (a promise counts as nothing), are asked
 // at every render, and are handed a frozen copy of the row. All of a slot's registrations are drawn, in order.
@@ -228,9 +240,9 @@ function copy(kind, r) {
       }
     }
     const d = Object.fromEntries(fields);
-    d.order ??= 100;
+    d.order ??= undefined;   // slot() gives it one: that of the registration it replaces, or 100
     d.admin ??= false;
-    if (!(text(d.id) && typeof d.order === "number" && !Number.isNaN(d.order) && typeof d.admin === "boolean"
+    if (!(text(d.id) && (d.order === undefined || (typeof d.order === "number" && !Number.isNaN(d.order))) && typeof d.admin === "boolean"
       && REQUIRED[kind].every((f) => typeof d[f] === "function"))) throw new Error("a field is missing or wrong");
     if (kind === "layers") checkLayer(d);
     copies[kind].set(r, Object.freeze(d));
@@ -254,13 +266,35 @@ export function builtin(kind, registration) {
   builtins[known(kind)].push(registration);
 }
 
+const placed = new WeakMap();
+/** A registration with its order; the same object for as long as the order stays the same. */
+function at(r, order = 100) {
+  if (r.order !== undefined) return r;
+  let p = placed.get(r);
+  if (p?.order !== order) {
+    p = Object.freeze({ ...r, order });
+    if (core.has(r)) core.add(p);
+    placed.set(r, p);
+  }
+  return p;
+}
+
 /** What is registered of one kind, checked, in the order to use it. Admin-only ones too: the page leaves them out. */
 export function slot(kind) {
   const mine = builtins[known(kind)].map((r) => copy(kind, r)).filter(Boolean);
   mine.forEach((r) => core.add(r));
   const all = [...mine, ...list(kind).map((r) => copy(kind, r)).filter(Boolean)];
-  const out = [...new Map(all.map((r) => [r.id, r])).values()].sort((a, b) => a.order - b.order);
-  return kind === "layers" ? ownKinds(out) : out;
+  const byId = new Map();
+  for (const r of all) byId.set(r.id, at(r, byId.get(r.id)?.order));
+  const out = [...byId.values()].sort((a, b) => a.order - b.order);
+  return kind === "layers" ? ownKinds(out) : kind === "tools" ? out.filter(toolKind) : out;
+}
+
+/** A tool may not take a kind the map handles itself: selecting a room would show its card, and Delete ask its way. */
+function toolKind(t) {
+  if (!MAP_KINDS.includes(t.kind)) return true;
+  warnOnce(t, "left out of tools", new Error(`the kind ${t.kind} is taken`), "left out");
+  return false;
 }
 
 /** Without the layers whose kind is the map's or another layer's: an item found by its kind must lead to one list.

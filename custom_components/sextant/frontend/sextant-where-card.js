@@ -206,7 +206,7 @@ class SextantWhereCard extends LitElement {
   _cardBadges() { return slot("cardBadges").filter((r) => !r.admin || this.hass?.user?.is_admin !== false); }
 
   _badgeEntities(entry) {
-    return this._cardBadges().flatMap((b) => {
+    return (this._badgeRegs ?? this._cardBadges()).flatMap((b) => {
       const ids = answered(b, "entities", () => b.entities?.(entry), []);
       return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];
     });
@@ -214,8 +214,10 @@ class SextantWhereCard extends LitElement {
 
   // Over the picture's corner; nothing at all when no add-on draws one.
   _badges(r) {
+    const regs = this._badgeRegs ?? this._cardBadges();
+    if (!regs.length) return nothing;
     const row = Object.freeze(structuredClone(r));
-    const badges = this._cardBadges().map((b) => {
+    const badges = regs.map((b) => {
       const t = answered(b, "render", () => b.render({ lit, row, hass: this.hass }), nothing);
       return t == null || t === nothing || t === "" ? null : drawn(b, "render", t);
     }).filter((t) => t !== null);
@@ -410,6 +412,7 @@ class SextantWhereCard extends LitElement {
 
   render() {
     if (!this._config || !this.hass) return nothing;
+    this._badgeRegs = this._cardBadges();   // once for all the rows
     const rows = whereRows(this.hass.states, this._config.entities, Date.now() / 1000);
     const body = { tiles: this._tiles, rooms: this._rooms, strip: this._strip, rings: this._rings, pets: this._pets, glance: this._glance, faces: this._faces }[this._config.layout].call(this, rows);
     // tiles, strip and glance sit straight on the dashboard like the tile and chips cards; the others get a card.

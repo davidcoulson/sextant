@@ -15,13 +15,16 @@ const { slot, guarded, answered, said, toolRows, mapTool } = addonsJs;
 await import(root + "sextant-tool-wifi.js");
 await import(root + "sextant-tool-radar.js");
 
-const said_ = [], asked = [];
+const { roomRows } = await import(root + "sextant-settings.js");
+
+const said_ = [], asked = [], heard = {};
 const source = readFileSync(new URL(root + "sextant-edit.js", import.meta.url), "utf8");
 const { SextantEdit, TOOLS, BASIC_TOOLS } = runInNewContext(source.replace(/^import .*;$/gm, "") + "\n({ SextantEdit, TOOLS, BASIC_TOOLS });", {
-  LitElement: class { connectedCallback() {} disconnectedCallback() {} }, window: { addEventListener() {}, removeEventListener() {} }, clearTimeout, answered, css: () => "", sharedStyles: "", widgetStyles: "", mapOverlayStyles: "",
+  LitElement: class { connectedCallback() {} disconnectedCallback() {} }, window: { addEventListener: (name, fn) => { heard[name] = fn; }, removeEventListener() {} },
+  roomRows, ROOM_STEPS: [], mapUrlFor: () => null, proxyName: String, uiSwitch: (o) => o, uiColour: (o) => o, uiField: (o) => o, thingHue: () => 0, sameName: () => false, slugTwin: () => null, clearTimeout, answered, css: () => "", sharedStyles: "", widgetStyles: "", mapOverlayStyles: "",
   customElements: { get: () => true }, performance, setTimeout, setInterval, clearInterval, slot, guarded, drawn: addonsJs.drawn, said, toolRows, mapTool, nothing: "",
   lit: { html: (s, ...v) => ({ s, v }), nothing: "" },
-  ui: { uiButton: (o) => o }, html: (s, ...v) => ({ s, v }), uiButton: (o) => o, uiSelect: (o) => o, fmtLen: String,
+  ui: { uiButton: (o) => o, uiIconButton: (o) => o, uiSelect: (o) => o, uiSwitch: (o) => o, uiField: (o) => o, fmtLen: String, lenUnit: () => "m", toDisplayLen: (v) => v, fromDisplayLen: Number, isImperial: () => false }, html: (s, ...v) => ({ s, v }), uiButton: (o) => o, uiSelect: (o) => o, fmtLen: String,
   toast: (_el, text) => said_.push(text), confirmAsync: async (text) => { asked.push(text); return true; },
 });
 
@@ -32,7 +35,7 @@ const rows = (opts = {}) => toolRows(core(), slot("tools"), { admin: true, basic
 
 function editor(floor) {
   const el = new SextantEdit();
-  const map = { layers: {}, setSelection() {}, invalidate() {}, setTool(t) { this.tool = t; }, cancelDraft() {}, setLayerData(id, v) { this.layers[id] = v; }, destroy() {} };
+  const map = { layers: {}, setSelection() {}, invalidate() {}, setTool(t) { this.tool = t; }, cancelDraft() {}, setLayerData(id, v) { this.layers[id] = v; }, destroy() {}, setFloor() {}, setOffline() {}, setPinGhosts() {} };
   Object.assign(el, { _map: map, _draft: { floor: [floor] }, floor: floor.name, hass: { user: { is_admin: true }, areas: {}, callWS: async () => null }, data: {}, requestUpdate() {} });
   el._floorObj = () => floor;
   el._mapPoint = (e) => ({ x: e.x, y: e.y });
@@ -167,11 +170,12 @@ test("the mmWave tool places, polls and renders with only what it is handed, and
     ? { devices: [{ device_id: "d1", name: "R", range_m: 6, has_z: false }] }
     : { targets: [{ index: 1, cords: [1, 2] }], room: "Den" });
   const o = () => "";
-  const radar = slot("tools").find((t) => t.id === "radar").create({
+  const reg = slot("tools").find((t) => t.id === "radar"), radar = reg.create({
     lit: { html: (s, ...v) => ({ s, v }), nothing: "" },
     ui: { uiButton: o, uiIconButton: o, uiSelect: o, uiSwitch: o, uiField: o, fmtLen: o, lenUnit: o, toDisplayLen: () => 1, fromDisplayLen: o, isImperial: () => false },
-    editor: el._editor(),
+    editor: el._editor(reg),
   });
+  el._made.set(reg.id, { reg, tool: radar });
   await radar.start();
   assert.ok(el._map.layers.radars.d1);
   radar.place({ x: 1, y: 2 });
@@ -273,4 +277,189 @@ test("delete still asks when the tool's name() fails, and not when it answers no
     await el._deleteSelection();
     assert.deepEqual(asked, want ? [want] : []);
   }
+});
+
+/** A tool "cams" and the editor it was handed. */
+function handed(more = {}) {
+  let api;
+  register("tools", { id: "cams", kind: "camera", create: ({ editor }) => (api = editor, {}), ...more });
+  register("layers", addonLayer);
+  const floor = { name: "F", zones: [{ entity_id: "Den" }], cameras: [{ id: "c1", cords: { x: 1, y: 1 } }] };
+  const el = editor(floor);
+  el._floorObj = () => el._draft.floor[0];
+  el._refreshAlignment = () => {};
+  el._startTools(true);
+  return { el, api, floor };
+}
+
+test("a change() that throws puts the draft back: no undo step, nothing unsaved, redo kept", () => {
+  const { el, api, floor } = handed();
+  el._redo = ["kept"];
+  const before = JSON.stringify(floor);
+  assert.throws(() => api.change(() => { api.floor().cameras.length = 0; api.floor().zones = []; throw new Error("half"); }), /half/);
+  assert.equal(JSON.stringify(el._draft.floor[0]), before);
+  assert.deepEqual([el._undo.length, el._redo.length, el._redo[0], !!el._dirty], [0, 1, "kept", false]);
+});
+
+test("a change() that answers a rejected promise is reported", async () => {
+  const { api } = handed();
+  const warn = console.warn, warnings = []; console.warn = (...a) => warnings.push(a.join(" "));
+  try {
+    api.change(async () => { throw new Error("later"); });
+    await new Promise((r) => setTimeout(r));
+    assert.match(warnings.join(), /cams: change/);
+  } finally { console.warn = warn; }
+});
+
+test("an editor whose tool was replaced, removed or taken off the page does nothing", () => {
+  const all = (api) => {
+    api.change(() => { api.floor().zones = []; });
+    api.select("zone", 0);
+    api.awaitTap(() => {});
+    api.message("hello");
+    api.refresh();
+    api.useSelect();
+    api.map.setLayerData("cams", 1);
+  };
+  const untouched = (el) => assert.deepEqual([el._draft.floor[0].zones.length, el._selection, el._tap, said_.length, el._undo.length, el._map.layers.cams, el._tool],
+    [1, null, null, 0, 0, undefined, "cams"]);
+  for (const end of [
+    (el) => { globalThis.sextantAddons.tools[0] = { id: "cams", create: () => ({}) }; el._startTools(false); },
+    (el) => { globalThis.sextantAddons.tools.length = 0; el._startTools(false); el._tool = "cams"; },
+    (el) => { el.isConnected = false; el.disconnectedCallback(); },
+  ]) {
+    globalThis.sextantAddons = undefined; said_.length = 0;
+    const { el, api } = handed();
+    el._tool = "cams";
+    let asked = 0; el.requestUpdate = () => asked++;
+    end(el);
+    asked = 0;
+    all(api);
+    untouched(el);
+    assert.equal(asked, 0);
+  }
+  globalThis.sextantAddons = undefined;
+  const { el, api } = handed();
+  el.isConnected = false; el.disconnectedCallback(); el.isConnected = true;
+  api.map.setLayerData("cams", 2);
+  assert.equal(el._map.layers.cams, 2, "attached again, it works again");
+});
+
+test("edit() and remove() act only on a selection of the tool's own kind", async () => {
+  const { el, api } = handed();
+  el._selection = { kind: "zone", index: 0 };
+  api.edit("entity_id", "Other");
+  await api.remove();
+  assert.deepEqual([el._draft.floor[0].zones.map((z) => z.entity_id), asked.length], [["Den"], 0]);
+  el._selection = { kind: "camera", index: 0 };
+  api.edit("name", "Porch");
+  assert.equal(el._draft.floor[0].cameras[0].name, "Porch");
+  await api.remove();
+  assert.equal(el._draft.floor[0].cameras.length, 0);
+});
+
+test("a room option's edit() acts only on the room it was drawn for", () => {
+  let edit;
+  register("roomOptions", { id: "r", render: (ctx) => (edit = ctx.edit, "") });
+  const floor = { name: "F", zones: [{ entity_id: "Den" }, { entity_id: "Hall" }] };
+  const el = editor(floor);
+  el._renderSelection({ kind: "zone", index: 0 }, floor);
+  el._selection = { kind: "zone", index: 1 };
+  edit("hold_s", 5);
+  assert.deepEqual(floor.zones.map((z) => z.hold_s), [undefined, undefined]);
+  el._selection = { kind: "zone", index: 0 };
+  edit("hold_s", 5);
+  assert.deepEqual(floor.zones.map((z) => z.hold_s), [5, undefined]);
+});
+
+test("a tool whose members or answers throw when read stops neither setup, drawing nor teardown", () => {
+  const boom = (name) => Object.defineProperty({}, name, { get() { throw new Error(name); }, enumerable: true });
+  const warn = console.warn; console.warn = () => {};
+  try {
+    for (const made of [...["then", "start", "stop", "left", "place", "placing", "name", "renamedRoom", "renderPicker", "renderSelection"].map(boom),
+      { start: () => boom("then"), stop: () => boom("then"), renderPicker: () => boom("then") }]) {
+      globalThis.sextantAddons = undefined;
+      const { el, floor } = handed({ create: () => made });
+      register("tools", { id: "next", create: () => ({ start: () => { floor.started = true; } }) });
+      el._startTools(false);
+      el._setTool("cams");
+      el._onCanvasClick({ x: 5, y: 5 });
+      el._renderLayerItem({ kind: "camera", index: 0 }, floor.cameras[0], floor);
+      el.render?.toString();
+      el._renamedByTools?.();
+      el._selection = { kind: "zone", index: 0 };
+      el._edit("entity_id", "Study");
+      el._waiting(); el.atRest;
+      el._setTool("select");
+      el.willUpdate(new Map([["_selection", null]]));
+      el.disconnectedCallback();
+      assert.ok(floor.started);
+      assert.equal(el._tap, null);
+    }
+  } finally { console.warn = warn; }
+});
+
+test("a tap is taken once, and choosing another tool clears it", () => {
+  let got = 0;
+  const { el, api } = handed();
+  el._tool = "cams";
+  api.awaitTap(() => { got++; throw new Error("boom"); });
+  const warn = console.warn; console.warn = () => {};
+  try { el._mapTap({ x: 0, y: 0 }); el._mapTap({ x: 0, y: 0 }); } finally { console.warn = warn; }
+  assert.equal(got, 1);
+  api.awaitTap(() => got++);
+  el._setTool("cams");
+  assert.ok(el._waiting(), "the same tool again keeps it");
+  el._setTool("remark");
+  assert.ok(!el._waiting());
+});
+
+test("lining an mmWave sensor up still takes its tap after another tool was chosen", async () => {
+  const { el, floor, radar, render } = await radarSelected();
+  el._floorObj = () => floor;
+  radar.calibStart();
+  el._selection = { kind: "radar", index: 0 };
+  radar.calibFreeze({ index: 1, cords: [1, 1], x_m: 0, y_m: 2 });
+  el._setTool("remark");
+  render();
+  assert.ok(el._waiting());
+  el._mapTap({ x: 4, y: 4 });
+  assert.equal(radar.calib.stage, "done");
+  radar.stop();
+});
+
+test("undo and redo keep an add-on's own fields, and drop only what a save drops", () => {
+  const floor = { name: "F", receivers: [{ entity_id: "p", label: "shown", unmatched: true }], pins: [{ name: "a", linked: true, miss: 1, missLabel: "x" }],
+    cameras: [{ label: "Door", linked: "yes", miss: 2, missLabel: "m", unmatched: false }] };
+  const el = editor(floor);
+  const back = JSON.parse(el._serial()).floor[0];
+  assert.deepEqual(back.cameras, floor.cameras);
+  assert.deepEqual([back.receivers, back.pins], [[{ entity_id: "p" }], [{ name: "a" }]]);
+});
+
+test("a tool a render made first is started, once", () => {
+  let starts = 0;
+  const el = editor({ name: "F" });
+  el._startTools(true);
+  register("tools", { id: "cams", create: () => ({ start: () => starts++ }) });
+  el._toolFor(slot("tools").find((t) => t.id === "cams"));
+  el._startTools(false);
+  el._startTools(false);
+  assert.equal(starts, 1);
+});
+
+test("an add-on arriving in Edit leaves unsaved edits, the selection, undo and the tool", () => {
+  const floor = { name: "F", zones: [{ entity_id: "Den" }] };
+  const el = editor(floor);
+  el.connectedCallback();
+  el._selection = { kind: "zone", index: 0 };
+  el._edit("entity_id", "Study");
+  el._setTool("measure");
+  const had = [el._draft, el._selection, el._undo, el._dirty, el._tool];
+  let started = 0;
+  register("tools", { id: "cams", create: () => ({ start: () => started++ }) });
+  heard["sextant-addons"]();
+  assert.equal(started, 1);
+  [el._draft, el._selection, el._undo, el._dirty, el._tool].forEach((now, i) => assert.equal(now, had[i]));
+  assert.equal(floor.zones[0].entity_id, "Study");
 });

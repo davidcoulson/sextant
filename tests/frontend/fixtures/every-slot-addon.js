@@ -75,7 +75,7 @@ export function register(how = "throws") {
 
   each("thingOptions", ["applies", "read", "write", "render"], (id, bad) => ({
     id: `every-${id}`, applies: () => true, read: () => id,
-    render: ({ lit: { html } }) => html`<div>option of ${id}</div>`, write: (v) => ({ [`every_${id}`]: v }), ...bad,
+    render: ({ lit: { html } }) => html`<div>option of ${id}</div>`, write: (v) => ({ [id === "good" ? "color" : "icon"]: v }), ...bad,   // only names Sextant takes are sent
   }));
 
   each("roomOptions", ["applies", "render"], (id, bad) => ({
