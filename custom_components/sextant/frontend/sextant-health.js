@@ -1,9 +1,8 @@
 /**
- * Proxies, Calibration and Tuning modes (one element, three sections).
+ * Proxies and Tuning modes (one element, two sections). Calibration is the add-on Sextant Calibration's page.
  *
  * section="proxies":     every placed proxy grouped by floor and room, with
  *                        a health count per group, plus the self-test.
- * section="calibration": proxy calibration runs and their corrections.
  * section="tuning":      the stability KPI with baselines, live tuning, and
  *                        history retention.
  */
@@ -178,7 +177,6 @@ class SextantHealth extends LitElement {
     section: { type: String },
     _receivers: { state: true },
     _tfilter: { state: true },
-    _cal: { state: true },
     _selftest: { state: true },
     _report: { state: true },
     _logUse: { state: true },
@@ -200,7 +198,6 @@ class SextantHealth extends LitElement {
     _linking: { state: true },
     _busy: { state: true },
     _tuning: { state: true },
-    _calDuration: { state: true },
     _open: { state: true },
   };
 
@@ -208,7 +205,6 @@ class SextantHealth extends LitElement {
     super();
     this.section = "proxies";
     this._receivers = null;
-    this._cal = null;
     this._selftest = recall("selftest");
     this._advice = recall("advice");
     this._kpi = null;
@@ -224,7 +220,6 @@ class SextantHealth extends LitElement {
     this._busy = null;
     this._tuning = {};
     this._tfilter = "";
-    this._calDuration = 600;
     this._open = new Set();   // expanded floor/room groups
   }
 
@@ -300,12 +295,7 @@ class SextantHealth extends LitElement {
 
   async _refresh() {
     if (!this.hass) return;
-    const [rx, cal] = await Promise.all([
-      this.hass.callWS({ type: "sextant/receivers" }).catch(() => null),
-      this.hass.callWS({ type: "sextant/calibration/status" }).catch(() => null),
-    ]);
-    this._receivers = rx;
-    this._cal = cal;
+    this._receivers = await this.hass.callWS({ type: "sextant/receivers" }).catch(() => null);
     this._loadBaselines();
     this._loadWifiHeat();
   }
@@ -328,25 +318,8 @@ class SextantHealth extends LitElement {
 
   async _poll() {
     if (!this.hass) return;
-    const cal = await this.hass.callWS({ type: "sextant/calibration/status" }).catch(() => null);
-    if (cal) this._cal = cal;
-    if (this._cal?.state === "sampling" || this._cal?.mode === "auto") return;
     const rx = await this.hass.callWS({ type: "sextant/receivers" }).catch(() => null);
     if (rx) this._receivers = rx;
-  }
-
-  /** The floor calibration acts on: the one picked in the header. */
-  get _calFloor() { return this.floor || this._cal?.floor || this.data?.layout?.floor?.[0]?.name || null; }
-
-  async _calAction(action, extra = {}) {
-    this._busy = action;
-    const r = await callWS(this, this.hass, { type: "sextant/calibration/action", action, ...extra });
-    this._busy = null;
-    if (r) {
-      this._cal = r;
-      if (action === "apply") { toast(this, `Applied corrections to ${r.applied} proxy(ies)`); this.dispatchEvent(new CustomEvent("layout-changed")); }
-      else if (action === "reset") { toast(this, `Reset ${r.reset} proxy(ies)`); this.dispatchEvent(new CustomEvent("layout-changed")); }
-    }
   }
 
   async _runSelftest() {
@@ -459,8 +432,6 @@ class SextantHealth extends LitElement {
 
   render() {
     switch (this.section) {
-      case "calibration":
-        return html`<div class="page"><div class="cols">${this._renderCalibration()}</div></div>`;
       case "tuning":
         return html`<div class="page"><div class="cols">${this._renderKpi()}${this._renderTuning()}
           <details class="fold"><summary>Experiments and history: accuracy against pins, try a setting, forget history</summary><div class="cols">${this._renderAccuracy()}${this._renderReplay()}${this._renderHistory()}</div></details></div></div>`;
@@ -759,8 +730,8 @@ class SextantHealth extends LitElement {
     const unsolved = st?.result?.unsolved || [];
     const cell = (m) => (m != null ? fmtLen(m, this.hass, 2) : "—");
     // A floor whose every proxy is unsolved with nobody hearing it has no
-    // calibration samples at all (the window holds the last manual run's
-    // floor unless Auto calibration is on), which is a different message
+    // calibration samples at all (Sextant Calibration is not installed, or its
+    // window holds the last manual run's floor), which is a different message
     // from "the geometry did not converge".
     const noSamples = new Set((bd?.floors || []).filter((f) => !f.solved && f.unsolved
       && unsolved.filter((u) => u.floor === f.floor).every((u) => !u.heard_by)).map((f) => f.floor));
@@ -769,7 +740,7 @@ class SextantHealth extends LitElement {
       : html`<span class="muted small">no proxy</span>`);
     return html`<section class="card">
       <h3>Proxy self-test</h3>
-      <p class="small muted">Leave-one-out: each proxy is located from the others' ranges to it and compared with where it is placed. Read it by room: a whole-house figure hides which rooms the proxies place well and which they do not. It works from the calibration sample window, so a floor only has figures once it has been sampled: turn on <b>Auto calibration</b> below to keep every floor sampled.</p>
+      <p class="small muted">Leave-one-out: each proxy is located from the others' ranges to it and compared with where it is placed. Read it by room: a whole-house figure hides which rooms the proxies place well and which they do not. It works from the samples of the add-on <a href="https://github.com/davidcoulson/sextant-calibration" target="_blank" rel="noopener">Sextant Calibration</a>, so a floor only has figures once that has sampled it: turn on <b>Auto calibration</b> on its Calibration page to keep every floor sampled.</p>
       <div class="row">${uiButton({ label: this._busy === "selftest" ? "Running…" : st ? "Refresh" : "Run self-test", kind: stale(st) || !st ? "primary" : "outline", disabled: this._busy === "selftest", onClick: () => this._runSelftest() })}
         ${stale(st) ? html`<span class="pill warn">over an hour old</span>` : nothing}
         ${st && st.state != null ? html`<span class="muted small">${st.at ? `run ${fmtAge((Date.now() - st.at) / 1000)} ago · ` : ""}whole house</span> ${this._accPill(Number(st.state))}` : nothing}</div>
@@ -838,55 +809,6 @@ class SextantHealth extends LitElement {
       ${Object.keys(h.field?.models || {}).length ? html`<p class="small muted">The Live page's estimate between the measured squares is a model of each placed access point fitted to them, each Wi-Fi band on its own once it has a dozen squares: ${Object.entries(h.field.models).map(([b, m]) => `${b === "mixed" ? "all bands together" : `${b} GHz`}, walls ${fmtNum(m.wall, 1)} dB and a floor ${fmtNum(m.floor, 0)} dB, typically ${fmtNum(m.rms, 0)} dB off (${m.used} squares)`).join("; ")}. Most of what is left is the devices: a proxy's own transmit strength differs from the next by as much, and one that never moves cannot be told apart from where it is. Phones and watches walking about pin it down.</p>` : nothing}
       <div class="row small muted">${fmtNum(h.samples || 0, 0)} samples so far${offsets.length ? html` · learned offsets: ${offsets.map(([n, v]) => `${n} ${v > 0 ? "+" : ""}${fmtNum(v, 1)} dB`).join(", ")}` : nothing}
         <span class="grow"></span>${uiButton({ label: "Start over", kind: "text", onClick: () => this._clearWifiHeat(), title: "Drop every sample: after moving or replacing access points" })}</div>
-    </section>`;
-  }
-
-  // --- Calibration ---------------------------------------------------------------
-
-  _renderCalibration() {
-    const cal = this._cal;
-    const results = cal?.results || {};
-    const sampling = cal?.state === "sampling";
-    const floor = this._calFloor;
-    const cur = results[floor];
-    // "Worse" = the self-test says this solve would not place the floor's
-    // proxies better than what is in place (or than nothing); without a
-    // verdict, the fit's own error factor decides.
-    const judged = (r) => (r?.selftest ? r.selftest.new_m > Math.min(r.selftest.none_m, r.selftest.current_m ?? Infinity) : !!r && r.error_factor_after > r.error_factor_before);
-    const worse = judged(cur);
-    const verdict = (r) => (r?.selftest ? html` <span class="muted small">self-test median: none ${fmtLen(r.selftest.none_m, this.hass, 2)}${r.selftest.current_m != null ? ` · in place ${fmtLen(r.selftest.current_m, this.hass, 2)}` : ""} · this solve ${fmtLen(r.selftest.new_m, this.hass, 2)}${r.selftest.truth ? html`<br>truth marks (${r.selftest.truth.marks}), report only: none ${fmtLen(r.selftest.truth.none_m, this.hass, 2)}${r.selftest.truth.current_m != null ? ` · in place ${fmtLen(r.selftest.truth.current_m, this.hass, 2)}` : ""} · this solve ${fmtLen(r.selftest.truth.new_m, this.hass, 2)}` : nothing}</span>` : nothing);
-    const decision = (name) => { const d = cal?.auto_decisions?.[name]; return d ? html` <span class="pill ${d.action === "apply" ? "ok" : d.action === "revert" ? "warn" : ""}" title=${d.reason}>auto: ${d.action === "apply" ? "applied" : d.action === "revert" ? "removed its corrections" : "held back"}</span>` : nothing; };
-    return html`<section class="card wide">
-      <h3>Proxy calibration <span class="muted small">${floor ? `for ${floor}, picked in the header` : ""}</span></h3>
-      <p class="small muted">Every proxy hears every other proxy's beacon at a known distance; a run collects those readings and solves one range correction per proxy. Apply only when the error factor after is lower than before, otherwise the corrections are absorbing placement error, not radio bias.</p>
-      ${cal ? html`
-        <div class="row">
-          <span class="pill ${sampling ? "warn" : cal.mode === "auto" ? "ok" : ""}">${cal.mode === "auto" ? `auto${cal.started_at ? ` · sampling for ${fmtAge(Date.now() / 1000 - cal.started_at)}` : ""}${cal.started_at && !cal.last_solved_at && cal.first_solve_after ? ` · first solve in ${fmtAge(Math.max(0, cal.started_at + cal.first_solve_after - Date.now() / 1000))}` : ""}` : cal.state}${sampling && cal.seconds_left != null ? ` · ${fmtAge(cal.seconds_left)} left` : ""}</span>
-          <span class="muted small">${Object.keys(cal.pair_counts || {}).length} pairs sampled · ${cal.receiver_count} proxies${cal.last_solved_at ? ` · solved ${fmtAge(Date.now() / 1000 - cal.last_solved_at)} ago` : ""}</span>
-          ${cal.error ? html`<span class="pill bad">${cal.error}</span>` : nothing}
-        </div>
-        <div class="row">
-          ${uiField({ label: "Duration (s)", type: "number", min: 60, max: 3600, step: 30, value: this._calDuration, onChange: (v) => { this._calDuration = Number(v); }, style: "width: 130px" })}
-          ${uiButton({ label: "Start run", kind: "primary", disabled: sampling || !!this._busy, onClick: () => this._calAction("start", { floor, duration: this._calDuration }) })}
-          ${uiButton({ label: "Cancel", kind: "text", disabled: !!this._busy, onClick: () => this._calAction("cancel") })}
-          <span class="chips">${uiSwitch({ label: "Auto calibration", checked: cal.mode === "auto", onChange: (v) => this._calAction("auto", { enabled: v }) })}</span>
-        </div>
-        <div class="row">
-          ${uiButton({ label: "Solve now", disabled: !!this._busy, onClick: () => this._calAction("solve", { floor }) })}
-          ${uiButton({ label: worse ? "Apply anyway" : "Apply corrections", kind: worse ? "danger" : "outline", icon: worse ? "mdi:alert" : undefined, disabled: !!this._busy || !cur,
-            title: worse ? `This solve made ${floor} worse (×${fmtNum(cur.error_factor_before, 2)} → ×${fmtNum(cur.error_factor_after, 2)}); the corrections are absorbing placement error` : cur ? `Store the ${floor} factors with the layout` : "Solve a floor first",
-            onClick: async () => { if (!worse || await confirmAsync(`This solve made ${floor} worse: error ×${fmtNum(cur.error_factor_before, 2)} → ×${fmtNum(cur.error_factor_after, 2)}. Corrections that make the fit worse are absorbing placement error, not radio bias. Apply anyway?`, { ok: "Apply anyway", danger: true })) this._calAction("apply", { floor }); } })}
-          ${uiButton({ label: "Reset", kind: "danger", disabled: !!this._busy, onClick: async () => { if (await confirmAsync(`Reset corrections on ${floor}?`, { ok: "Reset", danger: true })) this._calAction("reset", { floor }); } })}
-        </div>
-        ${Object.entries(results).map(([name, r]) => html`<details ?open=${name === floor}>
-          <summary>${name}: ${r.pairs_used} pairs, error ×${fmtNum(r.error_factor_before, 2)} → ×${fmtNum(r.error_factor_after, 2)}${judged(r) ? html` <span class="pill warn">would not help: do not apply</span>` : nothing}${r.low_confidence?.length ? html` <span class="pill warn">${r.low_confidence.length} low confidence</span>` : nothing}${decision(name)}${verdict(r)}</summary>
-          <div class="wrap"><table><tr><th>Proxy</th><th class="num">Factor</th><th class="num">≈ dB</th></tr>
-            ${Object.entries(r.receivers || {}).sort((a, b) => Math.abs(b[1] - 1) - Math.abs(a[1] - 1)).map(([slug, f]) => html`<tr><td>${proxyName(this.data, slug)}${(r.low_confidence || []).includes(slug) ? html` <span class="pill warn">low</span>` : nothing}</td><td class="num">${fmtNum(f, 3)}</td><td class="num">${fmtNum(r.rx_bias_db_equident?.[slug], 1)}</td></tr>`)}
-          </table></div>
-          ${(r.missing_no_data || []).length ? html`<p class="small muted">No samples: ${r.missing_no_data.join(", ")}</p>` : nothing}
-          ${(r.missing_unmatched || []).length ? html`<p class="small muted">Unmatched: ${r.missing_unmatched.join(", ")}</p>` : nothing}
-        </details>`)}
-      ` : html`<div class="muted">Loading…</div>`}
     </section>`;
   }
 

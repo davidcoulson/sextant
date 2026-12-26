@@ -76,7 +76,7 @@ The rest of this page goes into the details.
 | Room stability | n/a | none | none | margin, dwell, stationary lock |
 | Near-field anchor | no | no | no | yes |
 | Smoothing | per distance | 3-sample average | Kalman | Kalman |
-| Proxy calibration | manual rssi offset | no | probes calibrate each other | same, with 3D heights, written into Bermuda if you like |
+| Proxy calibration | manual rssi offset | no | probes calibrate each other | same, with 3D heights, written into Bermuda if you like (the add-on Sextant Calibration) |
 | Proxy and thing heights | no | no | proxy heights | proxy heights and per-thing carry heights |
 | No-go areas | no | no | yes | yes |
 | Position history | no | session trail | scrubber, hours to days | scrubber, hours to days |
@@ -121,7 +121,8 @@ where people are. What it adds, and what Sextant has in its place:
 - Alignment anchors that say how the floors stack, with an elevation per
   floor: shared named points on every plan, fitted into one house frame,
   with misplaced pins found and named and each floor's scale audited.
-- Proxy calibration with 3D heights, written into Bermuda if you like.
+- Proxy calibration with 3D heights, written into Bermuda if you like, in
+  the add-on [Sextant Calibration](https://github.com/davidcoulson/sextant-calibration).
 - Location pins: say where a thing really is and Sextant finds the settings
   that fit it, and reports accuracy in metres.
 - People: things given an owner place that person, by whichever of them is

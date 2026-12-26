@@ -373,23 +373,6 @@ async def save_layout(hass, data, source: str = "sextant", also=()) -> list:
     return losses
 
 
-# --- Calibration state -------------------------------------------------------
-
-async def load_calib_state(hass):
-    """The persisted calibration state, or None on first run / if unreadable."""
-    try:
-        return await _calib_store(hass).async_load()
-    except Exception as e:
-        _LOGGER.warning("Could not load calibration state; starting cold: %s", e)
-        return None
-
-
-async def save_calib_state(hass, payload) -> None:
-    await _calib_store(hass).async_save(payload)
-
-
-# --- Stability (KPI) baselines -----------------------------------------------
-
 def _kpi_store(hass) -> Store:
     bucket = _bucket(hass)
     store = bucket.get("_kpi_store")

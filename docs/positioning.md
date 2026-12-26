@@ -58,7 +58,12 @@ counts for less (`fp.trust`, zero at a factor of three). A floor with only
 one or two proxies can compete on its fingerprint. Any thing can opt out
 from its dialog on the Things page: **Positioning** is the estimator for
 that thing alone, so a tag the fingerprint makes worse can be geometric
-only.
+only. The references are sampled from the proxies' own beacons, and a proxy
+set up to forward those only during a calibration run (it follows
+`binary_sensor.sextant_calibrating`) sends none otherwise: a home with such
+proxies on the fused or fingerprint estimator wants the add-on
+[Sextant Calibration](calibration.md) installed, with auto-calibration on.
+Proxies that forward them all the time need no add-on for this.
 
 **Smoothing.** A constant-velocity Kalman filter on the position, in
 metres so it behaves the same on any plan resolution; it resets on a floor
@@ -256,7 +261,9 @@ reads the thing closer, for `anchor_secs`.
 when both proxies have heights) solve a per-proxy multiplier, normalised so
 they never rescale everything at once. A multiplier is exactly a
 per-scanner RSSI offset in Bermuda's model, which is how
-`calibration_target: bermuda` writes it.
+`calibration_target: bermuda` writes it. The runs and the solve are the
+add-on [Sextant Calibration](calibration.md)'s; Sextant itself matches the
+proxies, hands it their ranges and stores the factors it hands back.
 
 ## Routine: where a thing usually is
 

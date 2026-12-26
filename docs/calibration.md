@@ -2,6 +2,18 @@
 
 # Calibration
 
+> Calibration is the add-on
+> [Sextant Calibration](https://github.com/davidcoulson/sextant-calibration):
+> install it from the Marketplace, restart Home Assistant and add it under
+> Settings > Devices & services. It brings the Calibration page, the runs,
+> auto-calibration, `binary_sensor.sextant_calibrating` and the five
+> calibration services (`sextant.start_calibration` and the rest, under the
+> names they always had). Sextant alone keeps applying the corrections
+> already stored and measures no new ones; the self-test, Advice's noise fit
+> and `sensor.sextant_position_accuracy` have no samples without it. A house
+> that calibrated before gets a notice in Repairs saying so. The rest of
+> this page describes what the add-on does.
+
 ![The Calibration page: a run's per-proxy factors with a before and after error and a warning not to apply a worse solve](../img/screenshots/sextant-calibration.png)
 
 Proxies calibrate each other: every proxy hears every other proxy's beacon

@@ -11,6 +11,7 @@ import math
 import pytest
 
 import sextant
+from sextant import api as api_mod
 from sextant import calibration as cal_mod
 from conftest import make_hass
 
@@ -312,7 +313,7 @@ def _hass_with(receivers, samples, scale=SCALE, floor="F"):
     hass.data.setdefault("sextant", {})["layout"] = {
         "floor": [{"name": floor, "scale": scale, "receivers": recs}]
     }
-    hass.data["sextant"]["calibration"] = {"samples": samples}
+    api_mod._registered(hass, "window")[object()] = lambda: samples   # as Sextant Calibration gives its window
     return hass
 
 
@@ -1312,7 +1313,7 @@ def _cycle(hass, layout, x_m, y_m):
 
 def _reset_thing_state():
     for d in (sextant._floor_probability, sextant._floor_probability_at, sextant._floor_challenge, sextant._floor_dark_cycles, sextant._floor_since,
-              sextant._kf_position_state, sextant._zone_state, sextant._subzone_state):
+              sextant._kf_position_state, sextant._zone_state, sextant._subzone_state, sextant._last_seen):
         d.clear()
     sextant.apitricords = []
     for attr in ("last_r_values", "last_floor"):
