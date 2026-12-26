@@ -3787,6 +3787,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         # range. The zone/floor sensors keep their last value (historical
         # behavior), but nearest-zone explicitly reports unknown.
         update_sextant_sensor_state(hass, f"sensor.{entity}_sextant_nearest_room", "unknown")
+        _anchor_unsteady(state, entity)
         return
 
     # Get previous r-values for this entity
@@ -3960,6 +3961,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
     if not solved:
         # No candidate floor has three converging receivers (historical
         # behavior: sensors keep their last value until pruned).
+        _anchor_unsteady(state, entity)
         return
 
     valid_floors = {f["name"] for f in (layout or {}).get("floor", [])}
@@ -3993,6 +3995,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         dark_since = state.floor_dark_cycles.setdefault(entity, time.time())
         _behind_since.pop(entity, None)  # a blind cycle breaks the "led every cycle" run _door_let_out needs
         if time.time() - dark_since < FLOOR_DARK_GRACE_S:
+            _anchor_unsteady(state, entity)
             return
         incumbent = None  # dark beyond grace: incumbency lapses
     state.floor_dark_cycles.pop(entity, None)
@@ -4091,6 +4094,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
     else:
         state.floor_challenge[entity] = challenge
     if lowest_floor_name is None:
+        _anchor_unsteady(state, entity)
         return  # nothing electable this cycle: keep last values
 
     came_from = state.last_floor.get(entity)
@@ -4221,6 +4225,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
             kf_for_election, zone_polys, scale, layout, now=now,
             hold=(state.floor_challenge.get(entity) or {}).get("since") is not None,  # a margin challenge, not a small lead
             anchor_point=Point(anchor["x"], anchor["y"]) if anchor is not None else None,
+            anchor_steady=anchor is not None and _anchor_steady(state, entity, layout, now),
             closed=closed, doors_shut=doors_shut,
             new_floor=came_from is not None and came_from != lowest_floor_name,
             still=_still_hold(state, entity, activity, now, layout, test_point, scale, floor=lowest_floor_name),
@@ -4323,6 +4328,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
             if share is not None:
                 beacon = {**beacon, "share": share}
             election_log.get(hass).add({**row, **({"beacon": beacon} if beacon else {}),
+                                        **({"anchor_steady_s": _anchor_steady_s(state, entity, now)} if anchor is not None else {}),
                                         **({"rp": replay_in} if replay_in is not None else {})}, row["updated"])
         # Feed the position history. Stored in METRES in this floor's frame, so
         # a later map re-export (which changes every pixel) cannot move the
@@ -8872,7 +8878,7 @@ def _doors_shut(hass, zone_polys, now=None):
 CROSS_GAP_S = 15.0       # a gap in the readings this long ends a running challenge
 
 
-def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, scale, layout, now=None, hold=False, anchor_point=None, closed=(), new_floor=False, doors_shut=None, still=False, unattended=False, parks=False, slot=None, near_point=None):
+def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, scale, layout, now=None, hold=False, anchor_point=None, closed=(), new_floor=False, doors_shut=None, still=False, unattended=False, parks=False, slot=None, near_point=None, anchor_steady=False):
     """The zone to PUBLISH for a thing this cycle. Returns
     (zone, locked, speed_m_s).
 
@@ -9125,6 +9131,11 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     # extra switch or bounce; 0.1 m added 33 bounces.
     # The proxy's own position, not the filtered point: the filter lags it and
     # a snap can move it. Before habit learning, so the room left gains nothing.
+    # Under the collar's still hold only a steady anchor (anchor_steady: on the
+    # same proxy anchor_secs, not letting go) moves it: Willow, still in the Fish
+    # Bed and anchored on the proxy under it, 2026-12-15, was held two minutes in
+    # the Foyer her fix had put her in before. A takeover by another proxy is at
+    # once, and a released anchor stays up to anchor_secs, so neither alone.
     inset = _tuning(layout, "zone_anchor_inset_m")
     lone_secs = _tuning(layout, "unattended_move_secs") if unattended else 0.0
     park_px = _tuning(layout, "park_move_m") * (scale if isinstance(scale, (int, float)) and scale > 0 else 1.0)
@@ -9133,7 +9144,7 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     if parks and st["locked"] and not st.get("park"):   # locked before parking existed (a reload)
         st["park"], st["park_away"] = [center[0], center[1]], None
     parked = bool(parks and park_px > 0 and st["locked"])   # no clear-move shortcut for it either (a proxy anchor still moves it)
-    if anchor_point is not None and inset > 0 and not hold and not still and not lone_secs and (incumbent != home or fresh) and not _point_in_no_go(anchor_point, zone_polys):
+    if anchor_point is not None and inset > 0 and not hold and (anchor_steady or not still) and not lone_secs and (incumbent != home or fresh) and not _point_in_no_go(anchor_point, zone_polys):
         az = next((zid for zid, p, _b, no_go in zone_polys if not no_go and p.covers(anchor_point)), None)
         if az is not None and az != incumbent and az not in closed and _inset_m(zone_polys, az, anchor_point, scale) >= inset:
             if incumbent == home:
@@ -9603,9 +9614,19 @@ def _elect_anchor(state, entity, floor_name, receivers, layout, now=None):
     tied = current is not None and rival is not None and not beaten and rival < current[0] * 1.1
     # Only a clock a rival started survives a tie; one the release distance started does not.
     if current is not None and current[0] <= release_m and not beaten and not (tied and st.get("away_since") and st.get("away_beaten")):
+        # The steady clock (_anchor_steady) runs only while this proxy would win the anchor
+        # afresh, cycle after cycle: from here after letting go, a restore or a gap in the cycles.
+        # One cycle missed is a gap; one that ran but ended before this is _anchor_unsteady's.
+        gap = now - st.get("held_at", now) > 1.5 * cycle_interval(now)
+        if candidate is None:
+            st["steady_since"] = None
+        elif st.get("away_since") or gap or not isinstance(st.get("steady_since"), (int, float)):
+            st["steady_since"] = now
+        st["held_at"] = now
         st["away_since"] = None
         return _place(current[1])
     # Reading gone, opened past the release distance, or beaten: let go after the dwell.
+    st["steady_since"] = None
     if not st.get("away_since"):
         st["away_since"], st["away_beaten"] = now, beaten
     if now - st["away_since"] >= dwell:
@@ -9617,9 +9638,29 @@ def _elect_anchor(state, entity, floor_name, receivers, layout, now=None):
     return {"slug": st["slug"], "x": st["x"], "y": st["y"]}
 
 
+def _anchor_unsteady(state, entity):
+    """A cycle that ends before _elect_anchor has not seen the anchor's proxy win: the steady run is broken."""
+    st = state.anchor_state.get(entity)
+    if st:
+        st["steady_since"] = None
+
+
+def _anchor_steady_s(state, entity, now):
+    """Seconds the thing's proxy has won its anchor afresh every cycle (see _elect_anchor), None when it is not."""
+    st = state.anchor_state.get(entity) or {}
+    since = st.get("steady_since")
+    return now - since if st.get("slug") and not st.get("away_since") and isinstance(since, (int, float)) else None
+
+
+def _anchor_steady(state, entity, layout, now):
+    """Whether that has gone on for anchor_secs."""
+    secs = _anchor_steady_s(state, entity, now)
+    return secs is not None and secs >= _tuning(layout, "anchor_secs")
+
+
 def _adopt_anchor(state, entity, floor_name, rx, now):
     state.anchor_state[entity] = {
-        "floor": floor_name, "slug": rx.get("entity_id"), "since": now, "pending": None, "away_since": None,
+        "floor": floor_name, "slug": rx.get("entity_id"), "since": now, "steady_since": now, "held_at": now, "pending": None, "away_since": None,
         "x": float(rx["cords"]["x"]), "y": float(rx["cords"]["y"]), "m": rx.get("distance"),
     }
     return {"slug": rx.get("entity_id"), "x": float(rx["cords"]["x"]), "y": float(rx["cords"]["y"])}

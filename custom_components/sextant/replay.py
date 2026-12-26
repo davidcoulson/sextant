@@ -68,6 +68,7 @@ def load_rows(dirpath: str, hours: float, now: float | None = None) -> list:
             was = r["settings"].get("layout") if isinstance(r["settings"], dict) else None
         elif r.get("cords") and r.get("floor") and r.get("zone_raw"):
             rows.append({**{k: r.get(k) for k in ("t", "ent", "floor", "cords", "zone_raw", "zone", "anchor", "rms_m", "speed", "activity", "beacon", "closed", "floor_cands", "floors")},
+                         **({"anchor_steady_s": r["anchor_steady_s"]} if "anchor_steady_s" in r else {}),
                          "crossed": cross_was_on(was, r)})
     rows.sort(key=lambda r: r["t"])
     return rows
@@ -116,6 +117,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
     elect = _elector(core, core._habits if habits is None else habits)
     state = elect.__globals__["_engine"]   # the replay's own
     out = {}
+    held = {}    # thing -> (anchor proxy, steady since, last row): the replay's steady-anchor clock
 
     def still_hold(ent, activity, t, lay, point, scale, floor):
         return core._still_hold(state, ent, activity, t, lay, point, scale, floor=floor, cycle=float(core.secToUpdate))
@@ -134,6 +136,22 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
             kf = {"floor": r["floor"], "P": np.diag([sig * sig, sig * sig, 1.0, 1.0]),
                   "x": np.array([x, y, (r.get("speed") or 0.0) * scale, 0.0])}
         heard = ((r.get("floor_cands") or {}).get(r["floor"]) or {}).get("heard") or []
+        # The live steady clock (_anchor_steady_s) is in the row. A log from before it was kept: the anchor's
+        # proxy winning it afresh (within anchor_max_m and anchor_release_m, every other anchor_ratio farther) row
+        # after row, with no gap, stands in, on the logged centimetres and the configured interval.
+        mine = next((m for n, m in heard if str(n) == str(r.get("anchor"))), None)
+        rival = min((m for n, m in heard if str(n) != str(r.get("anchor"))), default=None)
+        holding = (anchor is not None and mine is not None and mine <= min(core._tuning(lay, "anchor_max_m"), core._tuning(lay, "anchor_release_m"))
+                   and (rival is None or mine * core._tuning(lay, "anchor_ratio") <= rival))
+        prev = held.get(r["ent"])
+        if not holding:
+            held.pop(r["ent"], None)
+        elif prev is None or prev[0] != r["anchor"] or r["t"] - prev[2] > 1.5 * float(core.secToUpdate):
+            held[r["ent"]] = (r["anchor"], r["t"], r["t"])
+        else:
+            held[r["ent"]] = (prev[0], prev[1], r["t"])
+        secs = r["anchor_steady_s"] if "anchor_steady_s" in r else r["t"] - held[r["ent"]][1] if holding else None
+        steady = anchor is not None and secs is not None and secs >= core._tuning(lay, "anchor_secs")
         near = (proxies.get(str(min(heard, key=lambda h: h[1])[0]))
                 if heard and (lay.get("thing_classes") or {}).get(r["ent"]) in ("phone", "watch") else None)
         state.tag_activity[r["ent"]] = r.get("activity")   # the row's collar and floor odds, not today's
@@ -143,7 +161,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
                                      still=still_hold(r["ent"], r.get("activity"), r["t"], lay, Point(x, y), scale, r["floor"]),
                                      parks=(lay.get("thing_classes") or {}).get(r["ent"]) in core.UNATTENDED_CLASSES,
                                      slot=core._slot_says(r.get("activity"), r.get("beacon")),
-                                     near_point=near)
+                                     near_point=near, anchor_steady=steady)
         out.setdefault(r["ent"], []).append((r["t"], r["floor"], zone))
     return out
 

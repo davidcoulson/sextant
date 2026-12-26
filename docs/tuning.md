@@ -74,7 +74,7 @@ distances in metres.
 | `zone_prob_smoothing` | 0.6 | weight kept on the previous room shares per 15 s (a faster refresh compounds it, so the smoothing is the same in seconds) |
 | `zone_switch_margin` | 0.15 | lead a challenger room needs |
 | `zone_switch_secs` | 20 | held that long before switching |
-| `motion_hold` | true | a thing whose collar has motion slots keeps its room while the collar says it is still, unless another room leads for `motion_hold_secs` (see `activity` in [automation](automation.md)) |
+| `motion_hold` | true | a thing whose collar has motion slots keeps its room while the collar says it is still, unless another room leads for `motion_hold_secs`; a proxy anchor moves it too, but only once that proxy has gone on winning the anchor for another `anchor_secs` after it was taken up, and a break in that starts the time again (see `activity` in [automation](automation.md)) |
 | `motion_settle_secs` | 60 | how long the collar must have said still before that hold starts, so a walk into the next room is followed first |
 | `motion_hold_secs` | 180 | how long another room must lead while the collar says still before the thing moves anyway: a collar whose motion slot fires only on a hard shake says still through a gentle walk |
 | `motion_hold_release_m` | 4 | the still hold also ends when the fix sits this far (m) from where the collar last said moving, for `motion_hold_release_secs`: a cat's soft walk can stay under the collar's shake threshold. 0 = off |
