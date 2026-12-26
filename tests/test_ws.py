@@ -4,6 +4,8 @@ import json
 import sys
 import types
 
+import pytest
+
 import sextant
 from sextant import ws
 from sextant import storage as st
@@ -454,6 +456,63 @@ def test_a_pin_reload_walks_the_samples_off_the_event_loop(tmp_path, monkeypatch
     finally:
         sextant._set_truth_marks([])
     assert on_loop == []
+
+
+@pytest.mark.parametrize("error", [ValueError("a bad pin"), asyncio.CancelledError()], ids=["fails", "cancelled"])
+def test_pins_that_were_saved_are_the_ones_used_when_their_rebuild_stops(tmp_path, monkeypatch, error):
+    """The file has the new pins by then: the matcher must not go on with the old ones."""
+    hass = _hass_with_layout(tmp_path, {"floor": [{"name": "F", "scale": 100.0, "receivers": []}]})
+
+    def stop(*_a):
+        raise error
+
+    monkeypatch.setattr(sextant, "_build_mark_refs", stop)
+    try:
+        sextant._set_truth_marks([{"id": 1}, {"id": 2}])
+        with pytest.raises(type(error)):
+            run(sextant._replace_truth_marks(hass, [{"id": 2}]))
+        assert sextant._truth_marks == [{"id": 2}] and sextant._mark_ref_cache["key"] is None
+    finally:
+        sextant._set_truth_marks([])
+
+
+def test_two_reads_of_the_pins_at_once_do_not_share_them(tmp_path, monkeypatch):
+    """Home Assistant's Store hands overlapping loads one object, and the rename and the callers change it."""
+    from sextant import storage
+    hass = _hass_with_layout(tmp_path, {"floor": []})
+    run(storage.save_truth(hass, {"marks": [{"id": 1}], "next_id": 2}))
+    store = storage._truth_store(hass)
+    real, loading = store.async_load, []
+
+    async def shared():
+        if not loading:
+            loading.append(asyncio.ensure_future(real()))
+        data = await loading[0]
+        await asyncio.sleep(0)
+        loading.clear()
+        return data
+
+    monkeypatch.setattr(store, "async_load", shared)
+
+    async def both():
+        return await asyncio.gather(storage.load_truth(hass), storage.load_truth(hass))
+
+    a, b = run(both())
+    assert a == b and a is not b
+
+
+def test_a_start_waits_for_a_pin_change_in_progress(tmp_path, monkeypatch):
+    """Read without the lock, the older pins could replace the ones just saved."""
+    hass = _hass_with_layout(tmp_path, {"floor": []})
+    held = []
+
+    async def load(_hass):
+        held.append(sextant.TRUTH_LOCK.locked())
+        raise ValueError("enough")
+
+    monkeypatch.setattr(sextant, "load_truth", load)
+    run(sextant._start_engine(hass))
+    assert held == [True]
 
 
 def test_every_websocket_handler_is_registered():

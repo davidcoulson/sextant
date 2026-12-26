@@ -1551,14 +1551,18 @@ def _set_truth_marks(marks):
 async def _replace_truth_marks(hass, marks):
     """_set_truth_marks with the references rebuilt off the event loop first (most of
     a quarter second for 130 pins), then both swapped at once. Callers hold TRUTH_LOCK,
-    so a later reload cannot be overtaken by this one."""
+    so a later reload cannot be overtaken by this one, and have saved the marks: they
+    are swapped in also when the rebuild fails or is cancelled."""
     marks, layout = list(marks or []), get_layout(hass)
     key, refs = None, []
-    if marks and _tuning(layout, "fingerprint_marks"):
-        key = _mark_basis(layout)
-        refs = await hass.async_add_executor_job(_build_mark_refs, layout, marks)
-    _set_truth_marks(marks)
-    _mark_ref_cache.update(key=key, refs=refs)
+    try:
+        if marks and _tuning(layout, "fingerprint_marks"):
+            basis = _mark_basis(layout)
+            refs = await hass.async_add_executor_job(_build_mark_refs, layout, marks)
+            key = basis
+    finally:
+        _set_truth_marks(marks)
+        _mark_ref_cache.update(key=key, refs=refs)
 
 
 _kept_pin_tried = {}   # mark id -> when it last tried fresh readings
@@ -11881,8 +11885,8 @@ async def _start_engine(hass):
     """Restore the saved state, before the platforms and the first cycle."""
     # Truth marks double as fingerprint references; load them before the first cycle.
     try:
-        store = await load_truth(hass)
-        _set_truth_marks(store.get("marks", []))
+        async with TRUTH_LOCK:   # a reload of the entry leaves the pages able to edit them
+            _set_truth_marks((await load_truth(hass)).get("marks", []))
         _restore_fp_gains(await load_fp_gains(hass))
     except Exception as e:  # noqa: BLE001
         _LOGGER.warning("Truth marks or learned gains not loaded: %s", e)
