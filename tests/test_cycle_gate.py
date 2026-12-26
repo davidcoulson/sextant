@@ -505,7 +505,9 @@ def test_a_recording_that_changes_while_it_is_compared_gives_no_verdict(versions
 def test_a_run_that_fails_is_named_also_when_the_recording_changed(versions, recorded, tmp_path, change):  # noqa: F811
     recording = shutil.copytree(recorded[0], tmp_path / "growing")
     done = versions(head=f"\n{change.format(str(recording / 'new.jsonl.zst'))}\nraise SystemExit(7)\n")(recording)
-    assert done.returncode == 4 and "the head run failed (exit 7)" in done.stderr and "the recording changed" in done.stderr, done.stderr
+    # The base run reads the recording at the same time: it may meet the new file, and be the one that failed first.
+    failed = "the head run failed (exit 7)" in done.stderr or "the base run failed (exit 1)" in done.stderr
+    assert done.returncode == 4 and failed and "the recording changed" in done.stderr, done.stderr
 
 
 def test_a_file_no_run_reads_is_no_change_of_the_recording(versions, recorded, tmp_path):  # noqa: F811

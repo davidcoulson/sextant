@@ -81,7 +81,7 @@ const TUNING_LABELS = {
   zone_clear_inset_m: ["Clear move depth (m)", "how far in from that room's walls the fix has to be"],
   park_move_m: ["Parked move distance (m)", "a bag, laptop or case whose room has locked leaves it only when its point stays this far from where it parked; a creep over the room line no longer moves it. 0 turns it off"],
   zone_agree_secs: ["Agreed move after (s)", "a phone or watch changes room once its fix and its nearest proxy have both been in the new room this long; 0 turns it off"],
-  nearest_proxy_secs: ["Nearest proxy sensor holds for (s)", "another proxy takes over the nearest-proxy sensor only after it has read 20% closer this long without a break, or the one shown has not been heard this long; 0 turns the hold off"],
+  nearest_proxy_secs: ["Nearest proxy sensor holds for (s)", "another proxy takes over the nearest-proxy sensor only after it has been the closest (by 20% if the one shown is heard too) this long without a break, or once the one shown has not been heard this long; 0 turns the hold off"],
   park_move_secs: ["Parked move after (s)", "how long the point must stay that far away before a parked thing changes room"],
   unattended_move_secs: ["Put-down move after (s)", "a bag, laptop or case with no person's phone or watch on its floor changes room only after another room leads this long without a break; 0 turns it off"],
   subzone_switch_secs: ["Spot switch dwell (s)", "a spot change waits this long"],

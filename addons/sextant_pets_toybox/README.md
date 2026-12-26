@@ -139,8 +139,8 @@ day. The cat board and where card show their holiday pictures by it.
   takes it over, but the cards read `sensor.sextant_holiday` and
   `sensor.sextant_cat_activity`. Rename it back, or the holiday pictures and
   the cat board stop.
-- **Disabling Toybox stops both sensors** until you enable it again. Sextant
-  does not run them while Toybox is disabled.
+- **Disabling Toybox stops both sensors** until you enable it again. Disabling
+  it does not hand them to Sextant.
 
 ## Removing
 
