@@ -27,6 +27,17 @@
 // The panel reads a tab's fields once: to change a tab, register a new object under its id.
 // The panel sets hass, data (the answer of sextant/layout/get), floor, expert and narrow on the element, before it is
 // shown and at every change. The element fires "layout-changed", bubbling and composed, after it changes the layout.
+//
+// The other things Sextant's pages draw are lists too: layers, tools, thingsSections, thingOptions, roomOptions,
+// liveBadges, liveDetails and cardBadges. Push into one as into tabs, making it first:
+//   ((globalThis.sextantAddons ||= { interface: 1, pictures: [] }).layers ||= []).push(mine);
+// A registration is an object (a plain one or a class instance) with
+//   id       a non-empty string; of two with one id the later wins, in the earlier one's place, also over a built-in
+//   order    optional number, 100 when absent; equal ones stay in registration order
+//   admin    optional true or false (false when absent): for administrators only
+// and these, which must be functions: layers draw; tools and thingsSections create; thingOptions render, read and
+// write; roomOptions, liveBadges and cardBadges render; liveDetails rows. A registration without them, or with a wrong
+// field, is skipped with a warning. Every field is read once, into a frozen copy: register a new object to change one.
 
 export function addons() {
   return (globalThis.sextantAddons ||= { interface: 1, pictures: [], tabs: [] });
@@ -38,11 +49,13 @@ const list = (kind) => {
   try { const p = addons()[kind]; return Array.isArray(p) ? [...p] : []; } catch { return []; }
 };
 
-const warned = new WeakSet();
-/** Report a resolver's first failure only: a card asks it for every row, at every render. */
-function warnOnce(r, what, err) {
-  if (warned.has(r)) return;
-  warned.add(r);
+const warned = new WeakMap();
+/** Report a registration's first failure only, or its first under each `once`: a card asks for every row, at every
+ * render. */
+function warnOnce(r, what, err, once = "") {
+  const seen = warned.get(r) ?? new Set();
+  if (seen.has(once)) return;
+  warned.set(r, seen.add(once));
   let id = "with an unreadable id";
   try { id = String(r.id); } catch { /* its id is a getter that throws */ }
   try { console.warn(`sextant add-on ${id}: ${what}`, err); } catch { /* an error that cannot be printed */ }
@@ -87,6 +100,78 @@ const describe = (t) => {
 /** The well-formed tabs as plain copies, the later of two with one id. */
 export function tabs() {
   return [...new Map(list("tabs").map(describe).filter(Boolean).map((t) => [t.id, t])).values()];
+}
+
+const REQUIRED = {
+  layers: ["draw"],
+  tools: ["create"],
+  thingsSections: ["create"],
+  thingOptions: ["render", "read", "write"],
+  roomOptions: ["render"],
+  liveBadges: ["render"],
+  liveDetails: ["rows"],
+  cardBadges: ["render"],
+};
+export const SLOTS = Object.keys(REQUIRED);
+
+const builtins = Object.fromEntries(SLOTS.map((kind) => [kind, []]));
+// One cache per kind: one object may be in two lists, which require different things of it.
+const copies = Object.fromEntries(SLOTS.map((kind) => [kind, new WeakMap()]));
+
+function known(kind) {
+  if (!SLOTS.includes(kind)) throw new Error(`sextant has no list of add-on ${String(kind)}`);
+  return kind;
+}
+
+/** A checked, frozen copy of every field of one registration, or null. Methods stay bound to the object itself. */
+function copy(kind, r) {
+  if (!r || typeof r !== "object") return null;
+  if (copies[kind].has(r)) return copies[kind].get(r);
+  const must = ["id", "order", "admin", ...REQUIRED[kind]];
+  try {
+    const keys = new Set(must);
+    for (let o = r; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) Object.getOwnPropertyNames(o).forEach((k) => keys.add(k));
+    keys.delete("constructor");
+    const fields = [];
+    for (const key of keys) {
+      try {
+        const v = r[key];
+        fields.push([key, typeof v === "function" ? v.bind(r) : v]);
+      } catch (err) {
+        if (must.includes(key)) throw err;
+        warnOnce(r, key, err);
+      }
+    }
+    const d = Object.fromEntries(fields);
+    d.order ??= 100;
+    d.admin ??= false;
+    if (!(text(d.id) && typeof d.order === "number" && !Number.isNaN(d.order) && typeof d.admin === "boolean"
+      && REQUIRED[kind].every((f) => typeof d[f] === "function"))) throw new Error("a field is missing or wrong");
+    copies[kind].set(r, Object.freeze(d));
+    return d;
+  } catch (err) {
+    warnOnce(r, `left out of ${kind}`, err, "left out");
+    return null;
+  }
+}
+
+/** A core file's own registration, ahead of the add-ons', so an add-on with its id replaces it. */
+export function builtin(kind, registration) {
+  builtins[known(kind)].push(registration);
+}
+
+/** What is registered of one kind, checked, in the order to use it. Admin-only ones too: the page leaves them out. */
+export function slot(kind) {
+  const all = [...builtins[known(kind)], ...list(kind)].map((r) => copy(kind, r)).filter(Boolean);
+  return [...new Map(all.map((r) => [r.id, r])).values()].sort((a, b) => a.order - b.order);
+}
+
+/** fn's answer, or fallback when it throws, which is reported once. */
+export function guarded(registration, what, fn, fallback) {
+  try { return fn(); } catch (err) {
+    warnOnce(registration, what, err, what);
+    return fallback;
+  }
 }
 
 /** The panel's tables of its tabs ({ modes, setup, floors, admin }) with the add-ons' tabs in them, and those by id. */
