@@ -1759,7 +1759,7 @@ class SextantEdit extends LitElement {
     .toolbar button.tool.chip > span:not(.lockicons) { display: inline; position: static; font-size: 13px; white-space: nowrap; }
     .toolbar button.tool { display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; min-width: 0; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--primary-text-color); cursor: pointer; }
     .toolbar button.tool > span:not(.lockicons) { display: none; }
-    .toolbar button.tool:hover:not([disabled]) { background: var(--secondary-background-color, rgba(0,0,0,0.06)); }
+    .toolbar button.tool:hover:not([disabled], .active) { background: var(--secondary-background-color, rgba(0,0,0,0.06)); }
     .toolbar button.tool[disabled] { opacity: 0.4; cursor: default; }
     .toolbar button.tool:focus-visible, .zoom button:focus-visible { outline: 2px solid var(--primary-color, #03a9f4); outline-offset: 1px; }
     .toolbar button.tool ha-icon { --mdc-icon-size: 21px; }
