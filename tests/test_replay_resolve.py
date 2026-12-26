@@ -210,7 +210,7 @@ def test_a_cycle_logged_with_a_cross_over_floor_says_so(tmp_path, monkeypatch):
         if row.get("ent"):
             row["rp"]["el"]["xo"] = "U"
     got = list(replay.resolve_rows(sextant, rows))
-    assert got and all(out["xo"] == "U" and out["floor"] == out["pick"] for _row, out in got)
+    assert got and all(out["xo"] == "U" and out["floor"] == out["pick"] == row["floor"] for row, out in got)
     assert all(out["xo"] is None for _row, out in replay.resolve_rows(sextant, _logged(tmp_path, monkeypatch)[1]))
 
 
