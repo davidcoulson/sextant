@@ -439,7 +439,7 @@ async def load_truth(hass, strict=False) -> dict:
         return {"marks": [], "next_id": 1}
     if not isinstance(data, dict):
         return {"marks": [], "next_id": 1}
-    rename_thing_keys(data)
+    await hass.async_add_executor_job(rename_thing_keys, data)   # every sample of every pin
     data.setdefault("marks", [])
     data.setdefault("next_id", 1)
     return data

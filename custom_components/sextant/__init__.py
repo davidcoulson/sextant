@@ -1548,6 +1548,19 @@ def _set_truth_marks(marks):
     _auto_pin_declined.clear()
 
 
+async def _replace_truth_marks(hass, marks):
+    """_set_truth_marks with the references rebuilt off the event loop first (most of
+    a quarter second for 130 pins), then both swapped at once. Callers hold TRUTH_LOCK,
+    so a later reload cannot be overtaken by this one."""
+    marks, layout = list(marks or []), get_layout(hass)
+    key, refs = None, []
+    if marks and _tuning(layout, "fingerprint_marks"):
+        key = _mark_basis(layout)
+        refs = await hass.async_add_executor_job(_build_mark_refs, layout, marks)
+    _set_truth_marks(marks)
+    _mark_ref_cache.update(key=key, refs=refs)
+
+
 _kept_pin_tried = {}   # mark id -> when it last tried fresh readings
 
 
@@ -1583,7 +1596,7 @@ async def _refresh_kept_pins(hass, entity, ids, now):
                 _LOGGER.debug("Kept pin %s for %s: drift %.2f, %s", mark.get("id"), entity, d, "stale" if mark.get("stale") else "refreshed")
         if changed:
             await save_truth(hass, store)
-            _set_truth_marks(store["marks"])
+            await _replace_truth_marks(hass, store["marks"])
 
 
 def _raw_vector(layout):
@@ -1840,14 +1853,19 @@ def _all_mark_refs(layout):
         return None
     key = _mark_basis(layout)
     if key != _mark_ref_cache["key"]:
-        refs = []
-        for mark in _truth_marks:
-            ref = truth_mod.mark_reference(mark, samples=_rebased_samples(layout, mark))
-            if ref:
-                ref["entity"] = mark.get("entity")   # whose mark it is: see fingerprint_marks_scope
-                refs.append(ref)
-        _mark_ref_cache.update(key=key, refs=refs)
+        _mark_ref_cache.update(key=key, refs=_build_mark_refs(layout, _truth_marks))
     return _mark_ref_cache["refs"] or None
+
+
+def _build_mark_refs(layout, marks):
+    """Pure CPU: the references of ``marks`` under ``layout``'s corrections."""
+    refs = []
+    for mark in marks:
+        ref = truth_mod.mark_reference(mark, samples=_rebased_samples(layout, mark))
+        if ref:
+            ref["entity"] = mark.get("entity")   # whose mark it is: see fingerprint_marks_scope
+            refs.append(ref)
+    return refs
 
 
 def _election_log_settings(layout, version):
@@ -4793,7 +4811,7 @@ async def carry_renamed_thing_settings(hass, tracked, ids):
             if hit:
                 # shortcut: a failed write here leaves these pins on the old slug for good (the layout has already moved); add a retry if it is ever seen.
                 await save_truth(hass, store)
-                _set_truth_marks(store["marks"])
+                await _replace_truth_marks(hass, store["marks"])
 
 
 def _findmy_not_all_tracked(hass):
@@ -5619,7 +5637,7 @@ async def _add_auto_pin(hass, ent, target, scale, now, frame=None):
             drop = {id(m) for m in loose[:extra]}
             store["marks"] = [m for m in marks if id(m) not in drop]
         await save_truth(hass, store)
-        _set_truth_marks(store["marks"])
+        await _replace_truth_marks(hass, store["marks"])
     _LOGGER.info("mmWave pin for %s on %s at (%.0f, %.0f) from %s", ent, target["floor"], x, y,
                  ", ".join(_radar_names(target)))
     return True

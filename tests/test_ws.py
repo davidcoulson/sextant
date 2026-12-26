@@ -425,6 +425,37 @@ def test_truth_marks_are_recorded_evaluated_listed_applied_and_deleted(tmp_path,
     assert conn.results[-1][1]["removed"] == 1 and sextant._truth_marks == []
 
 
+def test_a_pin_reload_walks_the_samples_off_the_event_loop(tmp_path, monkeypatch):
+    """Reading the pins back and rebuilding their references took most of a second on the loop."""
+    import threading
+    from sextant import storage, truth
+    layout = {"floor": [{"name": "F", "scale": 100.0, "receivers": [{"entity_id": "r0", "address": "aa", "cords": {"x": 0, "y": 0}}]}]}
+    hass = _hass_with_layout(tmp_path, layout)
+    sample = {"t": 1.0, "gain": 1.0, "thing_vec": {"aa": 2.0, "bb": 3.0}, "floors": {}}
+    mark = {"id": 1, "entity": "phone", "floor": "F", "x": 1.0, "y": 1.0, "samples": [sample, sample]}
+    run(storage.save_truth(hass, {"marks": [mark], "next_id": 2}))
+    hass.async_add_executor_job = asyncio.to_thread
+    on_loop = []
+    for mod, name in ((truth, "rebase"), (storage, "rename_thing_keys")):
+        real = getattr(mod, name)
+
+        def spy(*a, _real=real, _name=name):
+            if threading.current_thread() is threading.main_thread():
+                on_loop.append(_name)
+            return _real(*a)
+
+        monkeypatch.setattr(mod, name, spy)
+    conn = _Conn()
+    try:
+        run(ws.ws_truth_keep(hass, conn, {"id": 1, "type": "sextant/truth/keep", "mark_id": 1, "keep": True}))
+        assert not conn.errors, conn.errors
+        refs = sextant._all_mark_refs(sextant.get_layout(hass))   # the next cycle
+        assert [r["slug"] for r in refs] == ["mark:1"] and refs[0]["vector"] == {"aa": 2.0, "bb": 3.0}
+    finally:
+        sextant._set_truth_marks([])
+    assert on_loop == []
+
+
 def test_every_websocket_handler_is_registered():
     handlers = {name for name in dir(ws) if name.startswith("ws_")}
     registered = {fn.__name__ for fn in ws.COMMANDS}
