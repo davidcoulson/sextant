@@ -112,18 +112,12 @@ def test_get_for_edit_returns_a_copy(tmp_path):
 
 
 # --- calibration state ------------------------------------------------------
-def test_calib_state_roundtrip(tmp_path):
-    hass = make_hass(tmp_path)
-    run(st.save_calib_state(hass, {"results": {"F": 1}, "saved_at": 123}))
-    assert run(st.load_calib_state(hass)) == {"results": {"F": 1}, "saved_at": 123}
-
-
 def test_calib_state_migrates_and_removes_legacy(tmp_path):
     hass = make_hass(tmp_path)
     legacy = _legacy_calib(hass)
     legacy.write_text('{"results": {"F": 2}}')
     run(st.migrate_legacy(hass))
-    assert run(st.load_calib_state(hass)) == {"results": {"F": 2}}
+    assert hass._store_backing["sextant_calibration_state"] == {"results": {"F": 2}}   # Sextant Calibration's now
     assert not legacy.exists()
 
 
@@ -137,7 +131,6 @@ def test_corrupt_store_starts_empty_not_crash(tmp_path):
     run(st.migrate_legacy(hass))                 # must not raise
     run(st.load_layout(hass))                  # must not raise
     assert st.get_layout(hass) == []
-    assert run(st.load_calib_state(hass)) is None
     # Corrupt store: don't touch the possibly-recoverable legacy file.
     assert _legacy_layout(hass).exists()
 

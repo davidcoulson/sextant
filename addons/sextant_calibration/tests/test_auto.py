@@ -7,8 +7,8 @@ import pytest
 
 import sextant.api
 import sextant.bermuda_source
-from house import ADDR, house, rounds, sampled
-from sextant import calibration as core_cal
+from house import ADDR, house, sampled
+from test_run import CORE, plain
 from sextant import storage as st
 from sextant_calibration import calibration
 
@@ -82,7 +82,7 @@ def _bermuda(monkeypatch):
     pushes = []
     monkeypatch.setattr(sextant.bermuda_source, "async_get_rssi_offsets", lambda hass: {"attenuation": 3.0, "offsets": {}})
     monkeypatch.setattr(sextant.bermuda_source, "async_get_scanner_addresses_by_slug", lambda hass: ADDR)
-    monkeypatch.setattr(sextant.bermuda_source, "async_set_rssi_offsets", lambda hass, offsets: pushes.append(dict(offsets)))
+    monkeypatch.setattr(sextant.bermuda_source, "async_set_rssi_offsets", lambda hass, offsets: pushes.append(dict(offsets)) or offsets)   # the map, as Bermuda answers
     return pushes
 
 
@@ -181,7 +181,7 @@ def test_a_manual_apply_to_bermuda_starts_those_windows_over_too(tmp_path, monke
     written = {}
     monkeypatch.setattr(sextant.bermuda_source, "async_get_rssi_offsets", lambda hass: {"attenuation": 3.0, "offsets": {}})
     monkeypatch.setattr(sextant.bermuda_source, "async_get_scanner_addresses_by_slug", lambda hass: ADDR)
-    monkeypatch.setattr(sextant.bermuda_source, "async_set_rssi_offsets", lambda hass, offsets: written.update(offsets))
+    monkeypatch.setattr(sextant.bermuda_source, "async_set_rssi_offsets", lambda hass, offsets: written.update(offsets) or written)
     run(calibration.action(hass, {"action": "solve", "floor": "F"}))
     assert "selftest" not in cal["results"]["F"]   # offsets that live in Bermuda cannot be judged
     updated = run(calibration.apply(hass, "F"))
@@ -288,8 +288,10 @@ def test_auto_decision_rules():
     fit_ok = {"error_factor_before": 1.4, "error_factor_after": 1.3}
     fit_bad = {"error_factor_before": 1.4, "error_factor_after": 1.5}
 
+    decisions, notes = iter(CORE["auto_decisions"]), iter(CORE["truth_notes"])
+
     def decide(judge, result):
-        assert calibration.auto_decision(judge, result) == core_cal._auto_decision(judge, result)
+        assert list(calibration.auto_decision(judge, result)) == next(decisions)
         return calibration.auto_decision(judge, result)[0]
     assert decide(None, fit_ok) == "apply"
     assert decide(None, fit_bad) == "hold"
@@ -305,7 +307,8 @@ def test_auto_decision_rules():
     assert decide({**beaten, "current_auto": True}, fit_ok) == "revert"
     assert decide({**beaten, "current_auto": False}, fit_ok) == "hold"
     for truth in (None, {"marks": 3, "none_m": 1.0, "new_m": 0.8}, {"marks": 3, "none_m": 1.0, "current_m": 0.9, "new_m": 0.8}):
-        assert calibration._truth_note({"truth": truth}) == core_cal._truth_note({"truth": truth})
+        assert calibration._truth_note({"truth": truth}) == next(notes)
+    assert not list(decisions) and not list(notes)
 
 
 def test_auto_writes_again_what_the_layout_lost(tmp_path, monkeypatch):
@@ -423,9 +426,7 @@ def test_the_verdict_is_the_core_s(tmp_path, monkeypatch, in_place):
     hass._store_backing[st.STORAGE_KEY_TRUTH] = {"marks": [{"floor": "F"}]}
     result, held = run(calibration._solve_judged(hass, cal, "F"))
     mine = run(calibration.judge(hass, sextant.api.get(hass).proxies(), "F", result, held))
-    layout = st.get_layout(hass)
-    theirs = run(core_cal._judge_by_selftest(hass, cal, layout, layout["floor"][0], result, held))
-    assert mine == theirs and scored[0] == scored[1]
+    assert mine == CORE[f"verdict_{in_place}"] and scored == [CORE[f"scored_{in_place}"]]
     assert mine["current_auto"] is in_place and ("current_m" in mine["truth"]) is in_place and mine["solved"] == 5
 
 
@@ -550,45 +551,31 @@ def _without_times(answer):
 
 
 def test_every_action_answers_as_the_core_s_does(tmp_path, monkeypatch):
-    mine, my_cal = sampled(tmp_path / "mine", monkeypatch)
-    theirs = house(tmp_path / "theirs")
-    their_cal = core_cal.get_calibration_state(theirs)
-    layout = st.get_layout(theirs)
-    their_cal["receivers"], their_cal["all_placed_slugs"] = core_cal._build_receiver_map(layout), set(ADDR)
-    for devices in rounds():
-        core_cal._ingest_dump(their_cal, devices)
-    their_cal["sample_source"] = "dump"
-    # and the same tuning, which sampled() writes
-    _change(theirs, lambda layout: layout["tuning"].update(calibration_target="sextant"))
-    for hass in (mine, theirs):
-        _no_tasks(hass)
-
-    offered = []
+    mine, my_cal = sampled(tmp_path, monkeypatch)
+    _no_tasks(mine)
+    offered, theirs = [], iter(CORE["actions"])   # the core's answer to each, and its layout after it
 
     def both(**msg):
-        answers = []
-        for act, hass in ((calibration.action, mine), (core_cal.async_calibration_action, theirs)):
-            try:
-                answers.append(_without_times(run(act(hass, dict(msg)))))
-            except ValueError as err:
-                answers.append(str(err))
-        # The add-on's own: which results can still be applied. The core applies any result, any number of times.
-        offered.append(answers[0].pop("appliable") if isinstance(answers[0], dict) else None)
-        assert answers[0] == answers[1], msg
-        layouts = [st.get_layout_for_edit(hass) for hass in (mine, theirs)]
-        for floor in (f for lay in layouts for f in lay["floor"] if "calibration" in f):
+        try:
+            answer = _without_times(run(calibration.action(mine, dict(msg))))
+        except ValueError as err:
+            answer = str(err)
+        # The add-on's own: which results can still be applied. The core applied any result, any number of times.
+        offered.append(answer.pop("appliable") if isinstance(answer, dict) else None)
+        layout = st.get_layout_for_edit(mine)
+        for floor in (f for f in layout["floor"] if "calibration" in f):
             assert floor["calibration"].pop("applied_at")
-        assert layouts[0] == layouts[1], msg
-        return answers[0]
+        assert [plain(answer), plain(layout)] == next(theirs), msg
+        return answer
 
     assert both(action="apply", floor="F") == "No calibration result to apply for this floor."
     assert both(action="solve", floor="F")["results"]["F"]["selftest"]["solved"] == 5
     assert both(action="apply", floor=" f ")["applied"] == 5
     assert offered == [None, ["F"], []]
-    assert my_cal["applied"] == their_cal["applied"] and set(my_cal["applied"]) == {"F"}
+    assert my_cal["applied"] == CORE["applied"] and set(my_cal["applied"]) == {"F"}
     assert both(action="solve", floor=" f ")["results"][" f "]["selftest"]["current_m"] is not None
     assert both(action="reset", floor=" f ")["reset"] == 5
-    assert my_cal["applied"] == their_cal["applied"] == {}
+    assert my_cal["applied"] == {}
     assert both(action="reset", floor="Attic") == 'No floor named "Attic".'
     assert "Only 0 usable proxy pairs" in both(action="solve", floor="Attic")
     assert both(action="start", floor="Attic") == 'No floor named "Attic".'
@@ -604,16 +591,14 @@ def test_every_action_answers_as_the_core_s_does(tmp_path, monkeypatch):
     assert both(action="cancel")["state"] == "idle"
     assert both(action="dance") == "Unknown action 'dance'"
 
-    for hass in (mine, theirs):
-        _change(hass, lambda layout: layout["floor"][0].update(receivers=layout["floor"][0]["receivers"][:2]))
+    _change(mine, lambda layout: layout["floor"][0].update(receivers=layout["floor"][0]["receivers"][:2]))
     assert both(action="start", floor="F") == "At least three placed proxies are needed to calibrate."
-    for hass in (mine, theirs):
-        _change(hass, lambda layout: layout["floor"][0].update(scale=None))
+    _change(mine, lambda layout: layout["floor"][0].update(scale=None))
     assert both(action="start", floor="F") == "The floor has no scale; set it before calibrating."
     my_cal["results"]["Old"] = {**my_cal["results"]["F"], "floor": "Old"}
-    their_cal["results"]["Old"] = {**their_cal["results"]["F"], "floor": "Old"}
     my_cal["appliable"]["Old"] = sextant.api.get(mine).proxies()["version"]   # the add-on applies only a result it solved
     assert both(action="apply", floor="Old") == 'Floor "Old" no longer exists.'
+    assert not list(theirs)
 
 
 def test_the_actions_refuse_without_a_layout_or_the_core(tmp_path):

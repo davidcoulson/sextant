@@ -1,135 +1,32 @@
-"""Receiver auto-calibration from probe-to-probe BLE measurements.
+"""What the core keeps of proxy calibration: matching Bermuda's scanners to the placed proxies, one round of the
+ranges between them, and writing correction factors to the layout or into Bermuda.
 
-Each ESPHome probe advertises an iBeacon from the same Bluetooth MAC its
-scanner uses, so every sibling probe ranges it and Bermuda accumulates the
-measurements on the scanner's own device — for all devices, tracked or not.
-The bermuda.dump_devices service exposes those adverts with raw distances.
-
-Combined with the receivers' known positions on the floor plan (and the
-floor's pixels-per-meter scale) this yields a measured-vs-true matrix over
-receiver pairs. A robust least-squares fit decomposes the log-space error
-into a receive-side bias per receiver (rx) and a transmit-side bias per
-beacon (tx):
-
-    log10(measured_ij / true_ij) ~= rx_j + tx_i
-
-The per-receiver correction factor 10^(-rx_j) multiplies every distance that
-receiver reports (see update_receiver_radii). Because Bermuda's distance
-model is exponential in RSSI, a multiplicative distance factor is exactly
-equivalent to an additive per-scanner RSSI offset, so nothing is lost by
-correcting in distance space. Corrections are normalized to a geometric mean
-of 1: they encode only how receivers differ from each other. A bias shared by
-the whole fleet is dominated by the beacons' TX power, which says nothing
-about the phones and watches actually being tracked — applying it would
-uniformly rescale every thing distance and shift all positions (learned the
-hard way: zones all went "unknown" the moment the first corrections landed).
+The runs, the solve, its judging and auto mode live in the add-on Sextant Calibration, which gets the ranges
+and hands back the factors through api.py. Each proxy advertises an iBeacon from the Bluetooth address its
+scanner uses, so the other proxies range it; a proxy's factor multiplies every distance it reports
+(update_receiver_radii), which in Bermuda's path-loss model is the same as an RSSI offset on that scanner.
 """
 
-from .const import DOMAIN, INVALID_RANGE_M
 import asyncio
-import json
 import logging
 import math
 import re
 import time
-from array import array
 from datetime import datetime, timezone
 
-import numpy as np
 from homeassistant.util import slugify
-from .solver_numpy import least_squares_bounded
+
+from . import bermuda_source
+from .const import INVALID_RANGE_M
+from .storage import LAYOUT_LOCK, get_layout, get_layout_for_edit, get_layout_version, save_layout
 
 _LOGGER = logging.getLogger(__name__)
 
-# Layout + calibration state now live in HA's Store (see storage.py). The
-# shared write lock lives there too so both modules serialize on one lock
-# without an import cycle.
-from . import bermuda_source
-from .storage import (
-    LAYOUT_LOCK,
-    get_layout,
-    get_layout_for_edit,
-    get_layout_version,
-    save_layout,
-    load_calib_state,
-    load_truth,
-    save_calib_state,
-)
-
-SAMPLE_INTERVAL = 10  # seconds between sample rounds (manual run)
-DEFAULT_DURATION = 600  # seconds of sampling (manual run)
-MIN_DURATION = 60
-MAX_DURATION = 3600
-MAX_CONSECUTIVE_FAILURES = 6
-AUTO_SAMPLE_INTERVAL = 30  # seconds between sample rounds in continuous mode
-# On stock Bermuda the samples come from its dump_devices service, which
-# serialises every configured device on the event loop (several MB, a good
-# part of a second) - work Sextant cannot move off the loop. Those rounds are
-# spaced this many times further apart; the solve needs the spread over the
-# window, not the count.
-DUMP_INTERVAL_FACTOR = 4
-AUTO_SOLVE_INTERVAL = 900  # seconds between re-solves in continuous mode
-AUTO_MIN_WINDOW = 300  # seconds of data before the first auto solve
-APPLY_EPSILON = 0.01  # relative correction change worth persisting
 DUMP_DEVICES_TIMEOUT_S = 10  # cap on a single bermuda.dump_devices call
-SAMPLES_MAXLEN = 720  # rolling window per pair (6 h at the auto interval)
-STATE_SAMPLES_PER_PAIR = 100  # samples persisted per pair (a solve needs 5; 100 is 50 min)
-STATE_MAX_AGE = SAMPLES_MAXLEN * AUTO_SAMPLE_INTERVAL  # drop older windows
 STALE_ADVERT_SECS = 30  # ignore readings older than this within a sample round
-MIN_SAMPLES_PER_PAIR = 5
-MIN_TRUE_DISTANCE_M = 0.3  # closer pairs carry no path-loss information
-MIN_PAIRS = 4
+# The range a solve is kept to, and so the factors an add-on may store (api.apply_corrections).
 CORRECTION_MIN = 0.2
 CORRECTION_MAX = 5.0
-GAUGE_WEIGHT = 10.0
-DIFF_WEIGHT = 2.0  # direction-difference equations are wall-free; trust them
-# Asymmetric loss on absolute equations: walls only lengthen measurements, so
-# a measurement above prediction is cheap to leave unexplained (positive
-# side), while below prediction is physically impossible and expensive.
-POS_SCALE = 0.12  # log10 units before wall-side residuals stop growing much
-NEG_SLOPE = 3.0
-NEG_SCALE = 0.4
-
-
-class SampleWindow:
-    """A bounded window of raw distances as a packed array of doubles.
-
-    A deque of Python floats costs about 32 bytes a sample (the float object
-    plus the deque's pointer to it); a packed double costs 8. A house-sized
-    install holds a few thousand pairs, so at the 720-sample cap that is a
-    16 MB window instead of 64 MB. It behaves like the deque it replaced for
-    everything the module does with one: append, len, iterate, slice,
-    list(). Trimming moves at most a few KB per append.
-    """
-
-    __slots__ = ("_buf", "maxlen")
-
-    def __init__(self, values=(), maxlen=SAMPLES_MAXLEN):
-        self.maxlen = int(maxlen)
-        self._buf = array("d", values)
-        self._trim()
-
-    def _trim(self):
-        excess = len(self._buf) - self.maxlen
-        if excess > 0:
-            del self._buf[:excess]
-
-    def append(self, value):
-        self._buf.append(float(value))
-        self._trim()
-
-    def __len__(self):
-        return len(self._buf)
-
-    def __iter__(self):
-        return iter(self._buf)
-
-    def __getitem__(self, index):
-        return self._buf[index]
-
-    def __repr__(self):
-        return f"SampleWindow({list(self._buf)!r}, maxlen={self.maxlen})"
-
 
 
 def _normalize(value):
@@ -182,66 +79,6 @@ def _token_matches_address(token, address):
         return False
 
 
-async def save_calibration_state(hass, held: dict | None = None) -> None:
-    """Persist the latest solves and the sample window across restarts.
-
-    The applied corrections live in bpsdata.txt and always survive; this file
-    only keeps the panel's matrix and the rolling window warm so a reboot does
-    not blank the display and restart the window from zero.
-
-    ``held`` is the state the caller took before it waited: nothing is written when that is no longer the core's.
-    """
-    cal = hass.data.get(DOMAIN, {}).get("calibration")
-    # Not a new, empty one: after the hand-over the saved window is the add-on's.
-    if cal is None or (held is not None and not _still_ours(hass, held)):
-        return
-    payload = {
-        "saved_at": time.time(),
-        "results": cal["results"],
-        "applied": cal["applied"],
-        # To the millimetre: the readings are RSSI-derived and good to decimetres
-        # at best, and 17-digit floats made this file 5 MB for a 58-proxy house.
-        "samples": {
-            key: [round(v, 3) for v in list(values)[-STATE_SAMPLES_PER_PAIR:]]
-            for key, values in cal["samples"].items()
-        },
-    }
-    try:
-        await save_calib_state(hass, payload)
-    except Exception as e:
-        _LOGGER.warning("Could not persist calibration state: %s", e)
-
-
-async def async_restore_calibration_state(hass) -> None:
-    """Reload the persisted solves and sample window at startup."""
-    cal = get_calibration_state(hass)
-    if cal["mode"] != "off":
-        return
-    payload = await load_calib_state(hass)
-    if not isinstance(payload, dict):
-        return  # first run, or nothing persisted: start cold
-
-    if isinstance(payload.get("results"), dict):
-        cal["results"] = payload["results"]
-    if isinstance(payload.get("applied"), dict):
-        cal["applied"] = payload["applied"]
-
-    saved_at = payload.get("saved_at")
-    fresh = isinstance(saved_at, (int, float)) and time.time() - saved_at <= STATE_MAX_AGE
-    if fresh and isinstance(payload.get("samples"), dict):
-        for key, values in payload["samples"].items():
-            if isinstance(values, list):
-                cal["samples"][key] = SampleWindow(
-                    float(v) for v in values if isinstance(v, (int, float))
-                )
-    _LOGGER.info(
-        "Restored calibration state (%d floor results, %d sample pairs%s)",
-        len(cal["results"]),
-        len(cal["samples"]),
-        "" if fresh else ", window too old — dropped",
-    )
-
-
 async def _read_coords(hass):
     """The current layout as a fresh dict to mutate, or None if there is none.
 
@@ -257,42 +94,6 @@ def _find_floor(coords, floor_name):
         if _normalize(floor.get("name")) == _normalize(floor_name):
             return floor
     return None
-
-
-def _still_ours(hass, cal: dict) -> bool:
-    """Whether this state is still the one the core runs on: asked after a wait, which the hand-over to Sextant
-    Calibration (or a reload) can have come in."""
-    from .api import calibration_yielded  # noqa: PLC0415 - it imports us
-
-    return hass.data.get(DOMAIN, {}).get("calibration") is cal and not calibration_yielded(hass)
-
-
-def _admit(hass, cal: dict) -> None:
-    if not _still_ours(hass, cal):
-        raise ValueError("Calibration changed hands while this waited. Nothing was done.")
-
-
-def get_calibration_state(hass) -> dict:
-    hass.data.setdefault(DOMAIN, {})
-    return hass.data[DOMAIN].setdefault(
-        "calibration",
-        {
-            "state": "idle",  # idle | sampling | done | error
-            "mode": "off",  # off | manual | auto
-            "floor": None,  # manual runs are floor-scoped
-            "started_at": None,
-            "ends_at": None,
-            "duration": None,
-            "samples": {},  # "tx|rx" -> SampleWindow of raw distances (meters)
-            "receivers": {},  # slug -> {"x", "y", "scale", "floor"}
-            "results": {},  # floor name -> latest solve result
-            "applied": {},  # floor name -> corrections last written to disk
-            "last_solved_at": None,
-            "auto_decisions": {},  # floor name -> what the last auto solve did and why
-            "error": None,
-            "task": None,
-        },
-    )
 
 
 def _build_receiver_map(coords, floor_name=None) -> dict:
@@ -481,7 +282,7 @@ def _ingest_dump(cal: dict, devices: dict) -> None:
             distance = advert.get("rssi_distance_raw")
             if not isinstance(distance, (int, float)) or not math.isfinite(distance) or distance < INVALID_RANGE_M:
                 continue
-            cal["samples"].setdefault(f"{tx_slug}|{rx_slug}", SampleWindow()).append(distance)
+            cal["samples"].setdefault(f"{tx_slug}|{rx_slug}", []).append(float(distance))
 
 
 def _scanner_devices_from_directory(directory) -> dict:
@@ -526,7 +327,7 @@ def _ingest_ranging(cal: dict, ranging, directory) -> None:
             distance = reading.get("distance_raw")
             if not isinstance(distance, (int, float)) or not math.isfinite(distance) or distance < INVALID_RANGE_M:
                 continue
-            cal["samples"].setdefault(f"{tx_slug}|{rx_slug}", SampleWindow()).append(distance)
+            cal["samples"].setdefault(f"{tx_slug}|{rx_slug}", []).append(float(distance))
 
 
 def _true_distance_m(cal: dict, slug_a: str, slug_b: str):
@@ -544,248 +345,6 @@ def _true_distance_m(cal: dict, slug_a: str, slug_b: str):
     if a.get("height") is not None and b.get("height") is not None:
         return math.hypot(horizontal, a["height"] - b["height"])
     return horizontal
-
-
-def solve_snapshot(cal: dict) -> dict:
-    """A private copy of everything solve() reads, taken ON the event loop.
-
-    solve() is handed to an executor (it is the single longest blocking call in
-    the integration - tens of milliseconds on a desktop, hundreds on a Pi-class
-    box, per floor). But cal["samples"] is a dict of windows the ingest path
-    appends to on the loop, so iterating it off-thread races that ingest: a new
-    pair key raises "dictionary changed size during iteration", and a window
-    growing under np.median silently returns a median of a moving set. Copying
-    the two structures it reads is cheap next to the solve and removes the race
-    entirely - the same discipline run_selftest already uses.
-    """
-    return {
-        "samples": {k: list(v) for k, v in (cal.get("samples") or {}).items()},
-        "receivers": dict(cal.get("receivers") or {}),
-    }
-
-
-async def async_solve(hass, cal: dict, floor_name: str, snap=None):
-    """solve() off the event loop, against a snapshot taken on it (or ``snap``)."""
-    snap = snap or solve_snapshot(cal)
-    return await hass.async_add_executor_job(solve, snap, floor_name)
-
-
-HOLDOUT_SHARE = 3  # the newest 1/HOLDOUT_SHARE of each pair's window judges the fit
-# Readings dropped between the two sides: an advert that stops refreshing is
-# re-read for up to STALE_ADVERT_SECS, three rounds of a timed run.
-HOLDOUT_GAP = 3
-
-
-def split_holdout(samples: dict) -> tuple[dict, dict]:
-    """(fit, judge) from a snapshot's {"tx|rx": [distances]}, oldest first.
-
-    A fit judged on the readings it was fitted to always looks better than it
-    is, so the newest third of each pair's window is kept out of the fit and
-    the verdict is taken on it alone. A pair too short to split (fewer than
-    two solves' worth and the gap) goes to both, as before.
-    """
-    fit, judge = {}, {}
-    for key, values in samples.items():
-        held = max(MIN_SAMPLES_PER_PAIR, len(values) // HOLDOUT_SHARE)
-        if len(values) - held - HOLDOUT_GAP < MIN_SAMPLES_PER_PAIR:
-            fit[key] = judge[key] = values
-        else:
-            fit[key], judge[key] = values[:-(held + HOLDOUT_GAP)], values[-held:]
-    return fit, judge
-
-
-async def _solve_judged(hass, cal: dict, floor_name: str):
-    """(result, judge samples): a solve fitted on the older readings, and the
-    newer ones it never saw for the self-test (see split_holdout)."""
-    snap = solve_snapshot(cal)
-    fit, held = split_holdout(snap["samples"])
-    result = await async_solve(hass, cal, floor_name, {**snap, "samples": fit})
-    return result, held
-
-
-def solve(cal: dict, floor_name: str):
-    """Fit per-receiver corrections for one floor from the collected samples.
-
-    Returns a result dict, or raises ValueError when there is not enough data.
-    """
-    pairs = []  # (tx_slug, rx_slug, true_m, measured_m, n_samples)
-    for key, values in cal["samples"].items():
-        if len(values) < MIN_SAMPLES_PER_PAIR:
-            continue
-        tx_slug, rx_slug = key.split("|", 1)
-        tx_info = cal["receivers"].get(tx_slug)
-        if not tx_info or _normalize(tx_info["floor"]) != _normalize(floor_name):
-            continue
-        true_m = _true_distance_m(cal, tx_slug, rx_slug)
-        if true_m is None or true_m < MIN_TRUE_DISTANCE_M:
-            continue
-        measured = float(np.median(values))
-        if measured <= 0:
-            continue
-        pairs.append((tx_slug, rx_slug, true_m, measured, len(values)))
-
-    # Placed receivers absent from the matrix, split by cause so the report
-    # can say WHY (issue #63): never matched to any Bermuda scanner (identity
-    # drift — a rename left the device name out of sync with the frozen
-    # entity-id slug) vs matched but no usable adverts (not beaconing, or too
-    # few/too-close samples). Computed BEFORE the too-few-pairs gate so the
-    # strongest mismatch case (so few matches the solve can't even run) still
-    # names its culprits. "Matched" counts only recent matches, so a match
-    # that broke mid-window ages out instead of masking the drift.
-    participating = {p[0] for p in pairs} | {p[1] for p in pairs}
-    matched = cal.get("matched_placed")
-    if not isinstance(matched, dict):
-        matched = {}
-    cutoff = time.time() - STATE_MAX_AGE
-    matched_fresh = {
-        s for s, ts in matched.items() if isinstance(ts, (int, float)) and ts >= cutoff
-    }
-    placed_on_floor = sorted(
-        s for s, r in cal["receivers"].items()
-        if _normalize(r["floor"]) == _normalize(floor_name)
-    )
-    missing_unmatched = [s for s in placed_on_floor if s not in participating and s not in matched_fresh]
-    missing_no_data = [s for s in placed_on_floor if s not in participating and s in matched_fresh]
-
-    if len(pairs) < MIN_PAIRS:
-        hint = ""
-        if missing_unmatched:
-            hint = (
-                " Placed proxies with no matching Bermuda scanner (renamed device?): "
-                + ", ".join(missing_unmatched) + "."
-            )
-        raise ValueError(
-            f"Only {len(pairs)} usable proxy pairs (need at least {MIN_PAIRS}). "
-            "Sample longer, or check that the probes are advertising their iBeacon."
-            + hint
-        )
-
-    participants = sorted({p[0] for p in pairs} | {p[1] for p in pairs})
-    index = {slug: i for i, slug in enumerate(participants)}
-    n = len(participants)
-
-    y = np.array([math.log10(p[3] / p[2]) for p in pairs])
-    # Distant pairs cross more walls; the exponential model amplifies their
-    # error, so weight them down.
-    weights = np.array([1.0 / (1.0 + p[2]) for p in pairs])
-    tx_idx = np.array([index[p[0]] for p in pairs])
-    rx_idx = np.array([index[p[1]] for p in pairs])
-
-    # Wall attenuation is a property of the PATH, so it cancels exactly in
-    # the difference between the two directions of a pair:
-    #   y_ab - y_ba = (rx_b + tx_a) - (rx_a + tx_b)
-    # These wall-free equations pin the receivers' relative biases.
-    by_key = {(p[0], p[1]): k for k, p in enumerate(pairs)}
-    diff_rows = []
-    for (a, b), k_ab in by_key.items():
-        k_ba = by_key.get((b, a))
-        if k_ba is not None and a < b:
-            diff_rows.append((k_ab, k_ba))
-    diff_ab = np.array([d[0] for d in diff_rows], dtype=int)
-    diff_ba = np.array([d[1] for d in diff_rows], dtype=int)
-
-    def residuals(x):
-        rx = x[:n]
-        tx = x[n:]
-        # Absolute equations, asymmetric: e > 0 means the pair measures long,
-        # which a wall explains — compress it so walls stay cheap. e < 0 is
-        # physically impossible (walls cannot shorten a path), so it stays
-        # expensive; the node biases end up tracking each node's cleanest
-        # (line-of-sight) paths instead of averaging its walls in.
-        e = y - (rx[rx_idx] + tx[tx_idx])
-        e_pos = np.clip(e, 0.0, None)
-        e_neg = np.clip(-e, 0.0, None)
-        res = (
-            POS_SCALE * np.log1p(e_pos / POS_SCALE)
-            - NEG_SLOPE * NEG_SCALE * np.log1p(e_neg / NEG_SCALE)
-        ) * weights
-        if len(diff_rows):
-            pred_diff = (rx[rx_idx[diff_ab]] + tx[tx_idx[diff_ab]]) - (rx[rx_idx[diff_ba]] + tx[tx_idx[diff_ba]])
-            meas_diff = y[diff_ab] - y[diff_ba]
-            res = np.append(res, DIFF_WEIGHT * (pred_diff - meas_diff))
-        return np.append(res, GAUGE_WEIGHT * np.mean(tx))
-
-    # Pure numpy (solver_numpy): the same bounded Levenberg-Marquardt descent
-    # the trilateration uses, with a linear loss and a forward-difference
-    # Jacobian - exactly what the scipy call here used to do, without the
-    # dependency.
-    fit = least_squares_bounded(
-        residuals,
-        np.zeros(2 * n),
-        bounds=(-1.0, 1.0),  # each side capped at a 10x factor
-    )
-    rx = fit.x[:n]
-    tx = fit.x[n:]
-
-    # Corrections must encode RELATIVE receiver differences only. Any bias
-    # shared by the whole fleet — typically the beacons' TX power differing
-    # from the ref_power Bermuda's thing calibration assumes — would rescale
-    # every thing distance at once and shift all trilaterated positions
-    # (points drift out of their zones). Normalize to a geometric mean of 1
-    # so the absolute scale stays with Bermuda's own calibration.
-    # (Cast to plain floats: numpy scalars are not JSON serializable.)
-    raw_factors = {slug: float(10 ** (-rx[i])) for slug, i in index.items()}
-    log_mean = float(np.mean([math.log10(f) for f in raw_factors.values()]))
-    corrections = {
-        slug: round(min(CORRECTION_MAX, max(CORRECTION_MIN, f / (10 ** log_mean))), 4)
-        for slug, f in raw_factors.items()
-    }
-
-    # A node with no line-of-sight path absorbs its walls into the fitted
-    # bias, and that is locally invisible — the residuals look clean. The
-    # honest observable warning sign is an aggressive correction (genuine
-    # hardware gain differences are small) or hardly any pairs to fit from.
-    pair_count = {}
-    for p in pairs:
-        pair_count[p[0]] = pair_count.get(p[0], 0) + 1
-        pair_count[p[1]] = pair_count.get(p[1], 0) + 1
-    low_confidence = sorted(
-        slug
-        for slug in corrections
-        if not (0.5 <= corrections[slug] <= 2.0) or pair_count.get(slug, 0) < 3
-    )
-
-    # Median, not RMS: the asymmetric loss deliberately leaves through-wall
-    # pairs unexplained, and their large residuals would dominate an RMS and
-    # can even make "after" read worse than "before" while the fit is fine.
-    def typical(values):
-        return float(np.median(np.abs(values))) if len(values) else 0.0
-
-    before = typical(y)
-    after = typical(y - (rx[rx_idx] + tx[tx_idx]))
-
-    matrix = [
-        {
-            "tx": p[0],
-            "rx": p[1],
-            "true_m": round(p[2], 2),
-            "measured_m": round(p[3], 2),
-            "corrected_m": round(p[3] * corrections[p[1]], 2),
-            "error_pct": round((p[3] / p[2] - 1.0) * 100.0, 1),
-            "samples": p[4],
-        }
-        for p in pairs
-    ]
-
-    return {
-        "floor": floor_name,
-        "solved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "pairs_used": len(pairs),
-        "bidirectional_pairs": len(diff_rows),
-        "low_confidence": low_confidence,
-        "receivers": corrections,
-        "rx_bias_db_equident": {
-            # The equivalent Bermuda "Calibration 2" rssi_offset (attenuation 3).
-            slug: round(-30.0 * math.log10(corrections[slug]), 1)
-            for slug in corrections
-        },
-        # Typical multiplicative error before/after, e.g. 1.35 = 35% off.
-        "error_factor_before": round(10 ** before, 3),
-        "error_factor_after": round(10 ** after, 3),
-        "matrix": matrix,
-        "missing_unmatched": missing_unmatched,
-        "missing_no_data": missing_no_data,
-    }
 
 
 async def _dump_devices(hass) -> dict:
@@ -813,19 +372,13 @@ async def _collect_samples(hass, cal: dict) -> str:
     every configured device with all of its adverts on the event loop
     (several MB, a good part of a second, every round).
     """
-    # What this round tries, kept even when it fails, so a failing dump is
-    # retried at the dump's slower pace too (_round_gap).
-    cal["sample_attempt"] = "ranging"
     ranging = bermuda_source.async_get_scanner_ranging(hass, max_age=STALE_ADVERT_SECS)
     if ranging is not None:
         directory = bermuda_source.async_get_scanner_directory(hass)
         if directory is not None:
             _ingest_ranging(cal, ranging, directory)
-            cal["sample_source"] = "ranging"
             return "ranging"
-    cal["sample_attempt"] = "dump"
     _ingest_dump(cal, await _dump_devices(hass))
-    cal["sample_source"] = "dump"
     return "dump"
 
 
@@ -838,201 +391,7 @@ async def collect_round(hass) -> dict:
     cal = {"receivers": _build_receiver_map(layout), "all_placed_slugs": _all_placed_slugs(layout),
            "samples": {}, "matched_placed": {}}
     source = await _collect_samples(hass, cal)
-    return {"source": source, "pairs": {pair: list(window) for pair, window in cal["samples"].items()},
-            "matched": sorted(cal["matched_placed"])}
-
-
-def _round_gap(interval: float, source: str) -> float:
-    """Seconds to the next sample round: longer when the last one came from
-    the dump_devices service (DUMP_INTERVAL_FACTOR)."""
-    return interval * (DUMP_INTERVAL_FACTOR if source == "dump" else 1)
-
-
-async def _sample_loop(hass, cal: dict) -> None:
-    """One-shot, floor-scoped sampling window (manual run)."""
-    failures = 0
-    try:
-        while time.time() < cal["ends_at"]:
-            try:
-                await _collect_samples(hass, cal)
-                failures = 0
-            except Exception as e:  # service missing, timeout, bad payload
-                failures += 1
-                _LOGGER.warning("Calibration sampling failed (%d): %s", failures, e)
-                if failures >= MAX_CONSECUTIVE_FAILURES:
-                    cal["state"] = "error"
-                    cal["mode"] = "off"
-                    cal["error"] = (
-                        "Bermuda sampling kept failing — is the Bermuda "
-                        f"integration installed and current? Last error: {e}"
-                    )
-                    return
-            await asyncio.sleep(_round_gap(SAMPLE_INTERVAL, cal.get("sample_attempt")))
-
-        # One final round before solving so placements edited late in the
-        # window (re-link + save inside the last sample gap) are matched and
-        # classified against reality — mirrors the auto loop's pre-solve
-        # ingest. A failed round just falls back to what the window gathered.
-        try:
-            await _collect_samples(hass, cal)
-        except Exception as e:
-            _LOGGER.debug("Final calibration sample round failed: %s", e)
-
-        result = await async_solve(hass, cal, cal["floor"])
-        cal["results"][result["floor"]] = result
-        cal["last_solved_at"] = result["solved_at"]
-        cal["state"] = "done"
-        cal["mode"] = "off"
-        await save_calibration_state(hass)
-    except ValueError as e:
-        cal["state"] = "error"
-        cal["mode"] = "off"
-        cal["error"] = str(e)
-    except asyncio.CancelledError:
-        cal["state"] = "idle"
-        cal["mode"] = "off"
-        raise
-    except Exception as e:
-        _LOGGER.exception("Calibration failed")
-        cal["state"] = "error"
-        cal["mode"] = "off"
-        cal["error"] = str(e)
-
-
-async def _auto_loop(hass, cal: dict) -> None:
-    """Continuous mode: sample forever, re-solve and re-apply periodically."""
-    started = time.time()
-    last_solve = 0.0
-    try:
-        while True:
-            try:
-                await _collect_samples(hass, cal)
-                if cal["error"] and cal["error"].startswith("Bermuda sampling"):
-                    cal["error"] = None
-            except Exception as e:
-                _LOGGER.warning("Auto-calibration sampling failed: %s", e)
-                cal["error"] = f"Bermuda sampling failing: {e}"
-
-            now = time.time()
-            if now - started >= AUTO_MIN_WINDOW and now - last_solve >= AUTO_SOLVE_INTERVAL:
-                last_solve = now
-                try:
-                    await _auto_solve_and_apply(hass, cal)
-                    await save_calibration_state(hass, cal)
-                except Exception as e:
-                    _LOGGER.exception("Auto-calibration solve failed")
-                    cal["error"] = str(e)
-            await asyncio.sleep(_round_gap(AUTO_SAMPLE_INTERVAL, cal.get("sample_attempt")))
-    except asyncio.CancelledError:
-        raise
-
-
-async def _auto_solve_and_apply(hass, cal: dict) -> None:
-    """Re-solve every floor and persist corrections that changed enough."""
-    # Refresh the receiver map and re-match BEFORE taking the file lock: every
-    # ingest so far this cycle ran against the OLD map, so a receiver placed
-    # or re-linked since would be misreported as "no matching scanner" (a
-    # rename hint) for a whole solve interval despite matching perfectly. And
-    # the dump_devices fallback is an external RPC — awaiting it under
-    # LAYOUT_LOCK would let a wedged Bermuda hang every layout writer
-    # (panel saves included), where pre-lock it only delays this solve.
-    coords = await _read_coords(hass)
-    if not coords:
-        return
-    cal["receivers"] = _build_receiver_map(coords)
-    cal["all_placed_slugs"] = _all_placed_slugs(coords)
-    try:
-        await _collect_samples(hass, cal)
-    except Exception as e:
-        _LOGGER.debug("Pre-solve sample round failed; missing-receiver buckets may lag one cycle: %s", e)
-    async with LAYOUT_LOCK:
-        await _auto_solve_and_apply_locked(hass, cal)
-
-
-JUDGE_MARGIN = 0.02  # a candidate must beat the incumbent's median by this much (relative)
-
-
-async def _judge_by_selftest(hass, cal: dict, coords: dict, floor: dict, result: dict, samples: dict):
-    """Median self-test error on this floor with no corrections, with the ones
-    in place, and with this solve's, on ``samples`` (the held-out readings the
-    solve was not fitted to). None when too few proxies are solvable.
-
-    The fit's own before/after error factor is a median over pairs that the
-    asymmetric loss deliberately leaves unexplained (walls), so it can read
-    worse while the fit is fine. The leave-one-out self-test is the metric
-    that matters - how far each proxy lands from where it is placed - and
-    it takes a candidate correction set without writing it anywhere.
-    """
-    from . import run_selftest, truth_errors_by_corrections  # noqa: PLC0415 - the package imports this module
-
-    floor_name = floor.get("name")
-    slugs = [str(r.get("entity_id")) for r in floor.get("receivers", []) if r.get("entity_id")]
-    current = {str(r.get("entity_id")): r.get("correction") for r in floor.get("receivers", [])
-               if isinstance(r.get("correction"), (int, float)) and r.get("correction") > 0}
-    candidates = {
-        "none": {slug: 1.0 for slug in slugs},
-        "current": {slug: current.get(slug, 1.0) for slug in slugs},
-        "new": {slug: result["receivers"].get(slug, current.get(slug, 1.0)) for slug in slugs},
-    }
-    medians, solved = {}, {}
-    for name, corrections in candidates.items():
-        res = await hass.async_add_executor_job(run_selftest, hass, samples, corrections, {floor_name})
-        errs = sorted(r["error_m"] for r in res.get("receivers", []) if isinstance(r.get("error_m"), (int, float)))
-        solved[name] = len(errs)
-        medians[name] = float(np.median(errs)) if errs else None
-    if min(solved.values()) < 3:
-        return None
-    stamp = floor.get("calibration") or {}
-    verdict = {
-        "none_m": round(medians["none"], 3),
-        "current_m": round(medians["current"], 3) if current else None,
-        "new_m": round(medians["new"], 3),
-        "solved": solved["new"],
-        "current_auto": bool(current) and bool(stamp.get("auto")),
-    }
-    # Report only: the same three sets scored on the truth marks. Nothing
-    # decides on it yet; it shows whether the proxies' verdict holds for things.
-    try:
-        marks = [m for m in (await load_truth(hass)).get("marks", []) if m.get("floor") == floor_name]
-        if marks:
-            truth = await hass.async_add_executor_job(truth_errors_by_corrections, coords, marks, floor_name, candidates)
-            if truth:
-                if not current:
-                    truth.pop("current_m", None)
-                verdict["truth"] = truth
-    except Exception as e:  # noqa: BLE001 - a report, never a reason to lose the verdict
-        _LOGGER.debug("Truth-mark score unavailable on %s: %s", floor_name, e)
-    return verdict
-
-
-def _truth_note(judge) -> str:
-    """The truth-mark figures for a decision's reason, or ""."""
-    t = (judge or {}).get("truth")
-    if not t:
-        return ""
-    in_place = f", in place {t['current_m']:.2f} m" if t.get("current_m") is not None else ""
-    return f"; truth marks ({t['marks']}): none {t['none_m']:.2f} m{in_place}, this solve {t['new_m']:.2f} m"
-
-
-def _auto_decision(judge, result):
-    """("apply" | "hold" | "revert", reason) for an auto solve.
-
-    With a self-test verdict: apply a solve that beats both no corrections and
-    the ones in place by JUDGE_MARGIN; take out corrections auto itself wrote
-    when none beats them by that margin; otherwise leave the floor alone.
-    Without one (too few solvable proxies), fall back to the fit's own
-    error factor: apply only if it did not get worse.
-    """
-    if not judge:
-        worse = result["error_factor_after"] > result["error_factor_before"]
-        return ("hold", "fit reads worse than no correction; too few proxies for the self-test") if worse else ("apply", "fit improves; too few proxies for the self-test")
-    none_m, current_m, new_m = judge["none_m"], judge["current_m"], judge["new_m"]
-    incumbent = current_m if current_m is not None else none_m
-    if new_m <= incumbent * (1 - JUDGE_MARGIN) and new_m <= none_m:
-        return "apply", f"self-test median {incumbent:.2f} m -> {new_m:.2f} m"
-    if current_m is not None and judge.get("current_auto") and none_m <= current_m * (1 - JUDGE_MARGIN):
-        return "revert", f"no corrections beat the ones auto applied: {current_m:.2f} m -> {none_m:.2f} m"
-    return "hold", f"this solve would be {new_m:.2f} m against {incumbent:.2f} m in place"
+    return {"source": source, "pairs": cal["samples"], "matched": sorted(cal["matched_placed"])}
 
 
 def _take_out_corrections(floor: dict, reason: str, selftest: dict | None, at: str) -> dict[str, float]:
@@ -1045,273 +404,6 @@ def _take_out_corrections(floor: dict, reason: str, selftest: dict | None, at: s
     floor["calibration"] = {**(floor.get("calibration") or {}), "applied_at": at, "auto": True, "reverted": True,
                             "reason": reason, "selftest": selftest, "removed": removed}
     return removed
-
-
-async def _auto_solve_and_apply_locked(hass, cal: dict) -> None:
-    # Re-read inside the lock so a concurrent writer is not clobbered; the
-    # wrapper's pre-lock read was only to refresh the matching state.
-    coords = await _read_coords(hass)
-    if not coords:
-        return
-    # Floors and receivers may have been edited since the last cycle.
-    cal["receivers"] = _build_receiver_map(coords)
-    cal["all_placed_slugs"] = _all_placed_slugs(coords)
-
-    changed = False
-    to_bermuda = _calibration_target(coords) == "bermuda"
-    for floor in coords.get("floor", []):
-        floor_name = floor.get("name")
-        on_floor = [s for s, r in cal["receivers"].items() if _normalize(r["floor"]) == _normalize(floor_name)]
-        if len(on_floor) < 3:
-            continue
-        try:
-            # Bermuda offsets are never judged, so they fit on the whole window.
-            result, held = (await async_solve(hass, cal, floor_name), None) if to_bermuda else await _solve_judged(hass, cal, floor_name)
-        except ValueError:
-            continue  # not enough pairs on this floor yet
-        cal["results"][floor_name] = result
-        cal["last_solved_at"] = result["solved_at"]
-
-        previous = cal["applied"].get(floor_name, {})
-        decisions = cal.setdefault("auto_decisions", {})
-        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        if to_bermuda:
-            # Offsets already written are inside the samples, so each solve
-            # fits the RESIDUAL: nothing to do while it stays near 1.0. (The
-            # self-test cannot judge offsets that live inside Bermuda.)
-            deltas = [abs(c - 1.0) for c in result["receivers"].values()]
-            if previous and deltas and max(deltas) < APPLY_EPSILON:
-                decisions[floor_name] = {"action": "hold", "reason": "residual within 1 %", "at": now_iso}
-                continue
-            action, reason = "apply", "residual moved"
-        else:
-            # "Applied" is what this loop last wrote; if the layout no longer
-            # carries those corrections (an older copy was saved over it),
-            # judge afresh rather than deciding nothing has changed.
-            stored = {str(r.get("entity_id")): r.get("correction") for r in floor.get("receivers", [])}
-            if any(stored.get(slug) is None for slug in previous):
-                previous = {}
-            deltas = [abs(result["receivers"][slug] / previous.get(slug, 1.0) - 1.0) for slug in result["receivers"]]
-            if previous and deltas and max(deltas) < APPLY_EPSILON:
-                decisions[floor_name] = {"action": "hold", "reason": "no factor moved more than 1 %", "at": now_iso}
-                continue
-            judge = await _judge_by_selftest(hass, cal, coords, floor, result, held)
-            result["selftest"] = judge
-            action, reason = _auto_decision(judge, result)
-            reason += _truth_note(judge)
-
-        decisions[floor_name] = {"action": action, "reason": reason, "at": now_iso, **({"selftest": result.get("selftest")} if result.get("selftest") else {})}
-        if action == "apply":
-            try:
-                await _write_floor_corrections(hass, coords, floor, result, auto=True)
-            except ValueError as err:
-                _LOGGER.warning("Auto-calibration could not apply for %s: %s", floor_name, err)
-                continue
-            cal["applied"][floor_name] = dict(result["receivers"])
-            changed = True
-            _LOGGER.info("Auto-calibration applied on %s: %s", floor_name, reason)
-        elif action == "revert":
-            removed = _take_out_corrections(floor, reason, result.get("selftest"), now_iso)
-            cal["applied"].pop(floor_name, None)
-            changed = True
-            _LOGGER.warning("Auto-calibration removed its %d corrections on %s: %s", len(removed), floor_name, reason)
-        else:
-            _LOGGER.info("Auto-calibration held back on %s: %s", floor_name, reason)
-
-    if changed:
-        await save_layout(hass, coords)
-        _LOGGER.info("Auto-calibration updated receiver corrections")
-
-
-async def start_calibration(hass, floor_name: str, duration: int) -> dict:
-    cal = get_calibration_state(hass)
-    if cal["mode"] == "auto":
-        raise ValueError("Auto calibration is running; turn it off for a manual run.")
-    if cal["state"] == "sampling":
-        raise ValueError("A calibration is already running.")
-    # A finished task object may still be mid-teardown; make sure it is gone
-    # before its state fields are reused.
-    await _stop_task(cal)
-    _admit(hass, cal)
-
-    coords = await _read_coords(hass)
-    if not coords:
-        raise ValueError("No Sextant data saved yet.")
-    floor = _find_floor(coords, floor_name)
-    if floor is None:
-        raise ValueError(f'No floor named "{floor_name}".')
-    if not floor.get("scale"):
-        raise ValueError("The floor has no scale; set it before calibrating.")
-
-    receivers = _build_receiver_map(coords, floor_name=floor_name)
-    if len(receivers) < 3:
-        raise ValueError("At least three placed proxies are needed to calibrate.")
-
-    duration = max(MIN_DURATION, min(MAX_DURATION, int(duration or DEFAULT_DURATION)))
-    now = time.time()
-    cal.update(
-        {
-            "state": "sampling",
-            "mode": "manual",
-            "floor": floor.get("name"),
-            "started_at": now,
-            "ends_at": now + duration,
-            "duration": duration,
-            "samples": {},
-            "receivers": receivers,
-            "matched_placed": {},  # fresh window: re-learn which placements match
-            "all_placed_slugs": _all_placed_slugs(coords),
-            "error": None,
-        }
-    )
-    cal["task"] = hass.async_create_task(_sample_loop(hass, cal))
-    return cal
-
-
-async def _stop_task(cal: dict) -> None:
-    task = cal.get("task")
-    cal["task"] = None
-    if task and not task.done():
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
-
-
-async def async_cancel_calibration(hass) -> None:
-    """Stop a run, whichever mode it is in.
-
-    Mirrors the "cancel" action of async_calibration_action so the service layer does
-    not have to reach for _stop_task, and so the two entry points can never
-    drift on what cancelling means: turning auto off is a different operation
-    from aborting a manual run, and only auto persists its state.
-    """
-    cal = get_calibration_state(hass)
-    if cal["mode"] == "auto":
-        await set_auto_calibration(hass, False)
-        return
-    await _stop_task(cal)
-    cal["state"] = "idle"
-    cal["mode"] = "off"
-    cal["error"] = None
-
-
-async def set_auto_calibration(hass, enabled: bool) -> None:
-    """Enable/disable continuous calibration and persist the flag."""
-    cal = get_calibration_state(hass)
-    coords = await _read_coords(hass)
-    if not coords:
-        raise ValueError("No Sextant data saved yet.")
-
-    if bool(coords.get("auto_calibration")) != bool(enabled):
-        async with LAYOUT_LOCK:
-            _admit(hass, cal)
-            # Re-read inside the lock so a concurrent writer is not clobbered.
-            coords = await _read_coords(hass) or coords
-            coords["auto_calibration"] = bool(enabled)
-            await save_layout(hass, coords)
-
-    _admit(hass, cal)
-    await _stop_task(cal)
-    _admit(hass, cal)
-    if enabled:
-        # Deliberately keeps cal["samples"]: a restored or still-warm window
-        # means the first solve after enabling has history to work with.
-        cal.update(
-            {
-                "state": "sampling",
-                "mode": "auto",
-                "floor": None,
-                "started_at": time.time(),
-                "ends_at": None,
-                "duration": None,
-                "receivers": _build_receiver_map(coords),
-                "matched_placed": {},  # fresh window: re-learn which placements match
-                "all_placed_slugs": _all_placed_slugs(coords),
-                "error": None,
-            }
-        )
-        cal["task"] = hass.async_create_task(_auto_loop(hass, cal))
-    else:
-        cal["state"] = "idle"
-        cal["mode"] = "off"
-
-
-def refresh_receivers_from_coords(hass, coordinates_json) -> None:
-    """Keep an ACTIVE calibration window tracking placements edited mid-run.
-
-    Called by the panel-save endpoint right after bpsdata.txt is written: a
-    re-linked, added, or removed receiver takes effect on the next dump
-    instead of waiting for the next manual window or auto solve cycle (up to
-    15 minutes of ingesting — and reporting missing — against stale slugs).
-    """
-    cal = hass.data.get(DOMAIN, {}).get("calibration")
-    if not cal or cal.get("state") != "sampling":
-        return
-    try:
-        coords = (json.loads(coordinates_json) if isinstance(coordinates_json, (str, bytes)) else coordinates_json) or None
-        if not isinstance(coords, dict):
-            return
-        floor = cal.get("floor") if cal.get("mode") == "manual" else None
-        new_map = _build_receiver_map(coords, floor_name=floor)
-        if floor is not None and not new_map:
-            # The floor this manual window is calibrating vanished from the
-            # save (deleted or de-scaled mid-run). Keep the start-of-run
-            # snapshot rather than blinding the window — an empty map would
-            # end the run with a misleading "0 usable pairs / check iBeacon"
-            # error instead of a coherent (if now moot) report.
-            return
-        cal["receivers"] = new_map
-        cal["all_placed_slugs"] = _all_placed_slugs(coords)
-    except Exception as e:
-        # A save must never fail because of calibration bookkeeping.
-        _LOGGER.debug("Could not refresh calibration receivers from save: %s", e)
-
-
-async def async_start_auto_if_enabled(hass) -> None:
-    """Resume continuous calibration after a restart when the flag is set."""
-    coords = await _read_coords(hass)
-    if coords and coords.get("auto_calibration"):
-        try:
-            await set_auto_calibration(hass, True)
-            _LOGGER.info("Auto-calibration resumed")
-        except Exception as e:
-            _LOGGER.warning("Could not resume auto-calibration: %s", e)
-
-
-async def async_shutdown_calibration(hass) -> None:
-    """Stop any running calibration task (integration unload/shutdown)."""
-    state = hass.data.get(DOMAIN, {}).get("calibration")
-    if state:
-        await _stop_task(state)
-        state["state"] = "idle"
-        state["mode"] = "off"
-        if state["samples"] or state["results"]:
-            await save_calibration_state(hass)
-
-
-# The add-on's release can come while the core still ends the run it saw the entry for: the second waits for the first.
-_HAND_OVER_LOCK = asyncio.Lock()
-
-
-async def async_hand_over_calibration(hass) -> None:
-    """Leave calibration to Sextant Calibration: the run is ended, its window saved for the add-on, and the state
-    dropped, or the core would save it over the add-on's when it unloads or Home Assistant stops.
-
-    Raises when the window was not saved. The state is then kept, and a later call tries again."""
-    async with _HAND_OVER_LOCK:
-        state = hass.data.get(DOMAIN, {}).get("calibration")
-        if not state:
-            return
-        began = time.time()
-        await async_shutdown_calibration(hass)
-        if state["samples"] or state["results"]:
-            # Read back: a Store only logs a write that fails.
-            stored = await load_calib_state(hass)
-            if not isinstance(stored, dict) or stored.get("saved_at", 0) < began:
-                raise RuntimeError("Sextant's calibration window was not saved; the log has the cause")
-        hass.data[DOMAIN].pop("calibration", None)
 
 
 PATH_LOSS_EXPONENT_DEFAULT = 3.0  # Bermuda's default attenuation, if it does not report one
@@ -1375,19 +467,17 @@ def _push_corrections_to_bermuda(hass, coords, floor, result) -> tuple[dict, set
     return updates, pushed
 
 
-def _commit_bermuda_offsets(hass, updates: dict, pushed: set) -> None:
+def _commit_bermuda_offsets(hass, updates: dict) -> None:
     """Write planned offsets to Bermuda. Called AFTER the layout carrying
-    their baseline is saved, so reset can always find the values to restore."""
-    if not updates:
-        return
-    bermuda_source.async_set_rssi_offsets(hass, updates)
-    # The windows these receivers heard into predate the new offsets, and
-    # hold hours of samples: left in, the next solve fitted the SAME
-    # residual again and added it a second time, every cycle, until the
-    # window turned over. Start them over so it fits only what is left.
-    samples = get_calibration_state(hass).get("samples") or {}
-    for key in [k for k in samples if k.rpartition("|")[2] in pushed]:
-        del samples[key]
+    their baseline is saved, so reset can always find the values to restore.
+
+    The ranges these proxies heard before predate the new offsets: whoever holds a window of them starts those
+    over (the names go back to the caller of _write_floor_corrections), or the next solve adds the same again."""
+    if updates and bermuda_source.async_set_rssi_offsets(hass, updates) is None:
+        # The API went between the plan and here. What Bermuda had is in the layout, and is what it still has.
+        raise ValueError("Bermuda did not take the offsets: its rssi_offsets API is gone. The layout is saved, with this "
+                         "floor's factors taken out and what Bermuda had before kept, but no offset reached Bermuda. "
+                         "Apply again when the API is back.")
 
 
 async def _write_floor_corrections(hass, coords, floor, result, *, auto: bool) -> tuple[int, list[str]]:
@@ -1427,42 +517,13 @@ async def _write_floor_corrections(hass, coords, floor, result, *, auto: bool) -
     # Bermuda that reset could no longer undo.
     await save_layout(hass, coords)
     if target == "bermuda":
-        _commit_bermuda_offsets(hass, updates, pushed)
+        _commit_bermuda_offsets(hass, updates)
     return updated, sorted(pushed)
 
 
-async def apply_corrections(hass, cal: dict, floor_name: str) -> int:
-    """Write the solved corrections into bpsdata.txt. Returns receivers updated."""
-    result = None
-    for name, res in cal["results"].items():
-        if _normalize(name) == _normalize(floor_name):
-            result = res
-            break
-    if not result:
-        raise ValueError("No calibration result to apply for this floor.")
+async def reset_corrections(hass, floor_name: str) -> int:
+    """Remove a floor's corrections, the offsets Sextant wrote into Bermuda too: how many."""
     async with LAYOUT_LOCK:
-        _admit(hass, cal)
-        return await _apply_result_locked(hass, cal, result)
-
-
-async def _apply_result_locked(hass, cal: dict, result: dict) -> int:
-    coords = await _read_coords(hass)
-    if not coords:
-        raise ValueError("No Sextant data saved.")
-    floor = _find_floor(coords, result["floor"])
-    if floor is None:
-        raise ValueError(f'Floor "{result["floor"]}" no longer exists.')
-
-    updated, _ = await _write_floor_corrections(hass, coords, floor, result, auto=False)
-    cal["applied"][floor.get("name")] = dict(result["receivers"])
-    return updated
-
-
-async def reset_corrections(hass, cal: dict | None, floor_name: str) -> int:
-    """Remove a floor's corrections. ``cal`` is the core's state, or None for an add-on's call."""
-    async with LAYOUT_LOCK:
-        if cal is not None:
-            _admit(hass, cal)
         coords = await _read_coords(hass)
         if not coords:
             raise ValueError("No Sextant data saved.")
@@ -1479,20 +540,24 @@ async def reset_corrections(hass, cal: dict | None, floor_name: str) -> int:
         # is set to now).
         base = coords.get("bermuda_offset_base")
         slug_to_addr = bermuda_source.async_get_scanner_addresses_by_slug(hass) or {}
+        in_bermuda = False
         if isinstance(base, dict) and base:
-            restore = {}
-            for receiver in floor.get("receivers", []):
-                address = slug_to_addr.get(str(receiver.get("entity_id") or ""))
-                if address and str(address).lower() in base:
-                    restore[str(address).lower()] = base.pop(str(address).lower())
-            if restore:
-                bermuda_source.async_set_rssi_offsets(hass, restore)
+            addresses = (str(slug_to_addr.get(str(r.get("entity_id") or "")) or "").lower() for r in floor.get("receivers", []))
+            restore = {address: base[address] for address in addresses if address in base}
+            if restore and bermuda_source.async_set_rssi_offsets(hass, restore) is None:
+                # Not forgotten: the offsets Sextant wrote are still in Bermuda, and only these say what to go back to.
+                in_bermuda = True
+                _LOGGER.warning("This Bermuda could not take back the offsets Sextant wrote for %d proxies on %s. What they "
+                                "were before is kept: reset again with a Bermuda that has the rssi_offsets API",
+                                len(restore), floor.get("name"))
+            else:
+                for address in restore:
+                    del base[address]
                 removed += len(restore)
             if not base:
                 coords.pop("bermuda_offset_base", None)
-        floor.pop("calibration", None)
-        if cal is not None:
-            cal["applied"].pop(floor.get("name"), None)
+        if not in_bermuda:
+            floor.pop("calibration", None)
 
         await save_layout(hass, coords)
         return removed
@@ -1520,84 +585,3 @@ async def revert_floor_corrections(hass, floor_name: str, reason: str, selftest:
         await save_layout(hass, coords)
         _LOGGER.warning("Auto-calibration removed its %d corrections on %s: %s", len(removed), floor.get("name"), reason)
         return dict(removed)   # the stamp keeps the other one
-
-
-def _status_payload(cal: dict) -> dict:
-    pair_counts = {key: len(values) for key, values in cal["samples"].items()}
-    payload = {
-        "state": cal["state"],
-        "mode": cal["mode"],
-        "floor": cal["floor"],
-        "error": cal["error"],
-        "results": cal["results"],
-        "last_solved_at": cal["last_solved_at"],
-        # When the current window started (auto: since it was switched on or
-        # resumed at start-up), so the panel can say how long it has sampled
-        # and when the first automatic solve is due (AUTO_MIN_WINDOW after).
-        "started_at": cal["started_at"],
-        "first_solve_after": AUTO_MIN_WINDOW,
-        "auto_decisions": cal.get("auto_decisions") or {},
-        # "ranging" (the fork's scanner-ranging table) or "dump" (stock
-        # Bermuda's dump_devices service); None before the first round.
-        "sample_source": cal.get("sample_source"),
-        "pair_counts": pair_counts,
-        "receiver_count": len(cal["receivers"]),
-    }
-    if cal["mode"] == "manual" and cal["state"] == "sampling" and cal["ends_at"]:
-        payload["seconds_left"] = max(0, int(cal["ends_at"] - time.time()))
-        payload["duration"] = cal["duration"]
-    return payload
-
-
-async def async_calibration_action(hass, data: dict) -> dict:
-    """Run one calibration action ("start", "auto", "cancel", "solve", "apply",
-    "reset") and return the status payload. Raises ValueError with a message
-    for the user on a bad request or a failed solve."""
-    cal = get_calibration_state(hass)
-    action = data.get("action")
-    if action == "start":
-        await start_calibration(hass, data.get("floor"), data.get("duration"))
-    elif action == "auto":
-        await set_auto_calibration(hass, bool(data.get("enabled")))
-    elif action == "cancel":
-        if cal["mode"] == "auto":
-            await set_auto_calibration(hass, False)
-        else:
-            await _stop_task(cal)
-            cal["state"] = "idle"
-            cal["mode"] = "off"
-            cal["error"] = None
-    elif action == "solve":
-        floor_name = data.get("floor") or cal.get("floor")
-        if cal["state"] != "sampling":
-            # Outside a run the map is whatever the last one left: empty after
-            # a restart, or another floor's after a manual run there.
-            coords = await _read_coords(hass)
-            if coords:
-                cal["receivers"] = _build_receiver_map(coords)
-                cal["all_placed_slugs"] = _all_placed_slugs(coords)
-        coords = await _read_coords(hass)
-        floor = _find_floor(coords, floor_name) if coords else None
-        judged = floor is not None and _calibration_target(coords) != "bermuda"
-        result, held = await _solve_judged(hass, cal, floor_name) if judged else (await async_solve(hass, cal, floor_name), None)
-        if judged:
-            try:
-                result["selftest"] = await _judge_by_selftest(hass, cal, coords, floor, result, held)
-            except Exception as e:  # noqa: BLE001 - a verdict is advice, never a reason to lose the solve
-                _LOGGER.debug("Self-test verdict unavailable: %s", e)
-        cal["results"][result["floor"]] = result
-        cal["last_solved_at"] = result["solved_at"]
-        cal["error"] = None
-    elif action == "apply":
-        updated = await apply_corrections(hass, cal, data.get("floor") or cal.get("floor"))
-        await save_calibration_state(hass, cal)
-        return {"applied": updated, **_status_payload(cal)}
-    elif action == "reset":
-        removed = await reset_corrections(hass, cal, data.get("floor") or cal.get("floor"))
-        await save_calibration_state(hass, cal)
-        return {"reset": removed, **_status_payload(cal)}
-    else:
-        raise ValueError(f"Unknown action {action!r}")
-    return _status_payload(cal)
-
-

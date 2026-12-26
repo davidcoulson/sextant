@@ -61,8 +61,10 @@ something to hunt for among sixty proxies. Placing a proxy there is the usual
 Place tool. Proxies Bermuda hears that sit on no floor are listed at the
 top, each with the spot that needs it most.
 
-Like the self-test, the analysis works from the calibration sample window,
-so keep **Auto calibration** on for it to see every floor.
+Like the self-test, the analysis works from the samples of the add-on
+[Sextant Calibration](https://github.com/davidcoulson/sextant-calibration): install it and keep its
+**Auto calibration** on for the analysis to see every floor. Without it the
+rooms are judged on where the proxies are alone.
 
 ## Error map
 
