@@ -133,9 +133,10 @@ def test_the_replayed_room_election_keeps_its_own_door_and_collar_tables():
     odds and window from inside a replay; each replay has its own, filled from the rows."""
     elect = replay._elector(sextant, {})
     g = elect.__globals__
-    for name in ("_door_out", "_tag_activity", "_away_since", "_shut_in", "_let_out", "_worn_read", "_held_out", "_habits_step"):
+    for name in ("_door_out", "_away_since", "_shut_in", "_let_out", "_worn_read", "_held_out", "_habits_step"):
         assert g[name] is not getattr(sextant, name)
     assert g["_engine"] is not sextant._engine
+    assert g["_engine"].tag_activity is not sextant._engine.tag_activity
     assert g["_pet_door_out"].__globals__ is g and g["_phone_with_watch_out"].__globals__ is g
     g["_pet_door_out"]("socks", ("F", "Hall", None), 0.0, True, True, 600.0)
     assert "socks" in g["_door_out"] and "socks" not in sextant._door_out
@@ -200,7 +201,7 @@ def _steady_replay(monkeypatch, tuning=None, heard=0.3, **extra):
         def elect(*a, anchor_steady, **k):
             seen.append(anchor_steady)
             return "A", False, 0.0
-        scope = {**elect.__globals__, "_tag_activity": {}, "_engine": sextant.EngineState()}
+        scope = {**elect.__globals__, "_engine": sextant.EngineState()}
         fn = type(elect)(elect.__code__, scope, "elect", None, elect.__closure__)
         fn.__kwdefaults__ = elect.__kwdefaults__
         return fn

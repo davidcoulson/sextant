@@ -469,7 +469,7 @@ def test_a_thing_whose_floor_is_gone_is_elected_afresh(hass, monkeypatch):
 
 
 def test_each_collar_heard_has_counts_of_its_own(clock):
-    sextant._activity("x", {"seen": [1]}), sextant._activity("other", {"seen": [2]})
+    sextant._activity(sextant._engine, "x", {"seen": [1]}), sextant._activity(sextant._engine, "other", {"seen": [2]})
     assert _typed(_table("minor_counts")) == _typed({"x": Counter({1: 1}), "other": Counter({2: 1})})
 
 
@@ -477,7 +477,8 @@ def test_each_collar_heard_has_counts_of_its_own(clock):
 
 FIELDS = ("last_floor", "floor_since", "floor_probability", "floor_probability_at", "floor_challenge", "floor_dark_cycles", "floor_arrived",
           "last_r_values", "kf_position_state", "subzone_state", "anchor_state", "outside_state", "nearest_proxy", "nearest_proxy_challenge",
-          "arrivals", "released")
+          "arrivals", "released", "minor_counts", "last_moving", "still_spot", "shown_activity", "activity_at", "still_since", "collar_run",
+          "slot_runs", "tag_beacons", "tag_activity")
 # Who may name the live engine; every other function is handed one.
 ENTRY_POINTS = {"_cycle_once", "_radar_once", "_robot_once", "_start_engine", "async_unload_entry", "_save_runtime", "_restore_runtime",
                 "_forget_thing_state", "release_thing", "forget_thing_settings", "carry_renamed_thing_settings", "_switch_frames",
@@ -492,6 +493,17 @@ def _source(module):
 def test_the_engine_has_exactly_these_fields():
     assert engine_state.EngineState.__slots__ == FIELDS
     assert set(engine_state.RELEASE) <= set(FIELDS)
+    assert set(engine_state.IDENTITY) == COLLAR - {"cat_activity"}   # a table of the module
+
+
+def test_forgetting_an_identity_empties_only_what_its_collar_said():
+    engine = engine_state.EngineState()
+    for name in set(FIELDS) - {"released"}:
+        getattr(engine, name).update(x=1, other=2)
+    engine.forget_identity("x")
+    engine.forget_identity("never heard")
+    for name in set(FIELDS) - {"released"}:
+        assert getattr(engine, name) == ({"other": 2} if name in COLLAR else {"x": 1, "other": 2}), name
 
 
 def test_the_state_file_imports_only_the_standard_library():
@@ -628,3 +640,22 @@ def test_a_first_floor_starts_the_spot_and_the_anchor_afresh(hass):
     assert _table("zone_state")["x"]["zone"] == "Kitchen"
     assert _table("subzone_state")["x"] == sextant._new_subzone_state("F", "Kitchen", NOW)
     assert _table("anchor_state") == {}
+
+
+def test_a_cycle_keeps_no_collar_frame_from_the_one_before(hass, monkeypatch):
+    """Bermuda says nothing this cycle, so nothing fills them again."""
+    _put(0, "tag_beacons", "tag_activity")
+    monkeypatch.setattr(bermuda_source, "async_get_tracked_device_prefixes", lambda hass: None)
+    asyncio.run(sextant._cycle_once(hass))
+    assert _table("tag_beacons") == {} and _table("tag_activity") == {}
+
+
+def test_a_cycle_with_no_fix_breaks_off_a_walk_off_spell(hass, monkeypatch):
+    _put(0, "last_floor", "still_spot")
+    _table("still_spot")["x"]["far"] = NOW - 5
+    solve = sextant._solve_floor_jobs
+    monkeypatch.setattr(sextant, "_solve_floor_jobs", lambda jobs: [((float("nan"), float("nan")), *out[1:]) for out in solve(jobs)])
+    proxies = [{"entity_id": f"r{i}", "distance": 5.0, "cords": {"x": x, "y": y, "r": 500.0}} for i, (x, y) in enumerate(((0, 0), (600, 0), (0, 800), (600, 800)))]
+    data = {"floor": [{"name": "F", "scale": 100.0, "receivers": proxies, "zones": [], "subzones": []}]}
+    asyncio.run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "x", "data": data}], "x"))
+    assert _table("still_spot")["x"] == {**_seeds(0)["still_spot"], "far": None}

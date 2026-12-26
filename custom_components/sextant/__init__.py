@@ -747,20 +747,10 @@ _habits_step = {}                   # entity -> (when, since, room key): the ste
 _worn_read = {}     # watch -> (worn: True, False or None, when the person stage last read it), for _phone_with_watch_out
 _local_tz = None                    # the house's time zone, for the hour of the day
 HABIT_CONFIDENT_SHARE = 0.8         # an election counts toward the habits only when this sure
-_tag_beacons: dict = {}  # slug -> its latest advert's iBeacon minors (tag_battery.beacons_now), for the election log
-_tag_activity: dict = {}  # slug -> this cycle's _activity of that advert, read once at the start of the cycle
-_minor_counts: dict = {}  # slug -> Counter of the cycles each motion-slot minor was heard in
 MINOR_COUNTS_CAP = 2000   # about three hours of cycles; past it every count halves
-_last_moving: dict = {}   # slug -> when its collar last said it was moving
-_still_spot: dict = {}   # slug -> where its collar last said moving, and its fix's far spell (_still_hold)
-_shown_activity: dict = {}  # slug -> the activity its sensors last showed, kept through a cycle that heard no frame
-_activity_at: dict = {}     # slug -> when its collar last gave an activity
 ACTIVITY_KEEP_S = 120.0     # how long the last activity stays shown with no frame; then the collar is not being heard
-_still_since: dict = {}     # slug -> when its collar's current run of still began
 STILL_SHOW_S = 300.0        # still is shown once it has lasted this long; nothing before (David, 2026-11-29)
-_collar_run: dict = {}      # slug -> [when its collar's unbroken run of still began (None while it moves), when last heard]
 COLLAR_QUIET_S = 60.0       # a collar unheard this long says nothing: its still run starts again (_collar_holds_floor)
-_slot_runs: dict = {}  # slug -> deque of (t, heard Shake, heard Fall), one per cycle that heard a Holy-IoT frame
 SHARE_WINDOW_S = 120.0
 _cat_activity: dict = {}  # slug -> {hour start: points} (activity.py), which Sextant Pets Toybox reads (api.pet_activity)
 SHARE_MOVING = 0.25   # Willow 2026-12-01: 0 on the couch, 0.5-0.9 at dinner
@@ -768,7 +758,7 @@ SHARE_FAST = 0.10     # her running about: 0.13-0.23 of cycles heard Fall
 SHARE_MIN_N = 5       # framed cycles (about 20 s) before the share speaks
 
 
-def _slot_share(entity, beacon, now):
+def _slot_share(state, entity, beacon, now):
     """{"n", "shake", "fall"}: the share of the last SHARE_WINDOW_S's framed cycles that heard a
     Holy-IoT collar's Shake or Fall slot, for the election log; None for a cycle with no such frame."""
     if not (beacon or {}).get("holy"):
@@ -776,7 +766,7 @@ def _slot_share(entity, beacon, now):
     kinds = {tag_battery.SLOTS.get(tuple(f)) for f in beacon.get("slots") or ()} - {None}
     if not kinds:
         return None
-    runs = _slot_runs.setdefault(entity, collections.deque())
+    runs = state.slot_runs.setdefault(entity, collections.deque())
     runs.append((now, "shake" in kinds, "fall" in kinds))
     while now - runs[0][0] > SHARE_WINDOW_S:
         runs.popleft()
@@ -792,26 +782,26 @@ def _share_activity(share):
     return "fall" if share["fall"] >= SHARE_FAST else "shake" if share["shake"] >= SHARE_MOVING else "still"
 
 
-def _shown(entity, activity, now):
+def _shown(state, entity, activity, now):
     """The activity to show: this cycle's, else the last one for ACTIVITY_KEEP_S, so a cycle with no frame
     neither drops it nor, once the collar has gone quiet, keeps a stale one. Still shows only after
     STILL_SHOW_S of it: any other activity, or the collar going quiet, starts the wait again."""
-    if now - _activity_at.get(entity, float("-inf")) > ACTIVITY_KEEP_S:   # before a new frame: it ends a quiet spell
-        _shown_activity.pop(entity, None)
-        _still_since.pop(entity, None)
+    if now - state.activity_at.get(entity, float("-inf")) > ACTIVITY_KEEP_S:   # before a new frame: it ends a quiet spell
+        state.shown_activity.pop(entity, None)
+        state.still_since.pop(entity, None)
     if activity:
-        _activity_at[entity] = now
+        state.activity_at[entity] = now
         if activity == "still":
-            _still_since.setdefault(entity, now)
+            state.still_since.setdefault(entity, now)
         else:
-            _still_since.pop(entity, None)
-    shown = _shown_activity[entity] = activity or _shown_activity.get(entity)
-    if shown == "still" and now - _still_since.get(entity, now) < STILL_SHOW_S:
+            state.still_since.pop(entity, None)
+    shown = state.shown_activity[entity] = activity or state.shown_activity.get(entity)
+    if shown == "still" and now - state.still_since.get(entity, now) < STILL_SHOW_S:
         return None
     return shown
 
 
-def _activity(entity, beacon):
+def _activity(state, entity, beacon):
     """"still", "moving", "shake" or "fall" for a tag with motion slots, from this cycle's beacon; else None.
 
     A Holy-IoT collar whose frames are in tag_battery.SLOTS says which: Fall over Shake over still.
@@ -829,7 +819,7 @@ def _activity(entity, beacon):
     seen = (beacon or {}).get("seen")
     if not seen:
         return None
-    counts = _minor_counts.setdefault(entity, collections.Counter())
+    counts = state.minor_counts.setdefault(entity, collections.Counter())
     counts.update(seen)
     if sum(counts.values()) > MINOR_COUNTS_CAP:
         halved = {minor: c // 2 for minor, c in counts.items() if c > 1}
@@ -857,15 +847,15 @@ def _slot_says(activity, beacon):
     return activity if any(tuple(f) in tag_battery.SLOTS for f in slots) else None
 
 
-def _collar_seen(entity, activity, now, age=None):
+def _collar_seen(state, entity, activity, now, age=None):
     """Keep the still run _collar_holds_floor reads, from this cycle's collar activity (None: no frame, no change).
     ``age`` (s) is that of the collar's latest packet: a cached frame is not a new hearing."""
     if activity is None:
         return
     heard = now - (age if isinstance(age, (int, float)) and age > 0 else 0.0)
-    run = _collar_run.get(entity)
+    run = state.collar_run.get(entity)
     if run is None or heard - run[1] > COLLAR_QUIET_S:
-        run = _collar_run[entity] = [None, heard]
+        run = state.collar_run[entity] = [None, heard]
     run[1] = max(run[1], heard)
     if activity != "still":
         run[0] = None
@@ -873,7 +863,7 @@ def _collar_seen(entity, activity, now, age=None):
         run[0] = now
 
 
-def _collar_holds_floor(layout, entity, now):
+def _collar_holds_floor(state, layout, entity, now):
     """Whether a collar that has said still, unbroken, for floor_collar_still_secs keeps its thing's floor
     the way a shut door does (_elect_floor's shut_in): a lead under the margin never wins, one over it
     still waits out the dwell. A cat seldom changes floor without its collar moving. Meg on the
@@ -887,11 +877,11 @@ def _collar_holds_floor(layout, entity, now):
     The cost: a pet put on the wrong floor while it moved is held there against a small lead too, until the
     collar moves again or the right floor leads by the margin (Meg, 03:15, grooming on the Catwalk)."""
     secs = _tuning(layout, "floor_collar_still_secs")
-    run = _collar_run.get(entity)
+    run = state.collar_run.get(entity)
     return bool(secs > 0 and run is not None and run[0] is not None and now - run[1] <= COLLAR_QUIET_S and now - run[0] >= secs)
 
 
-def _still_hold(entity, activity, now, layout, point=None, scale=None, last_moving=None, spots=None, floor=None, cycle=None):
+def _still_hold(state, entity, activity, now, layout, point=None, scale=None, floor=None, cycle=None):
     """Whether the room election should hold: the collar has said still for motion_settle_secs.
 
     Not from the first still cycle: a walk into the next room ends before the
@@ -904,25 +894,23 @@ def _still_hold(entity, activity, now, layout, point=None, scale=None, last_movi
     the shake threshold (Willow walked 11 m to the litter boxes on "still",
     2026-12-10, and was held in the Home Theater 2 min). The hold then stays off
     for the settle time and long enough for the room lock to let go
-    (zone_unlock_secs and a cycle). ``last_moving``, ``spots`` and ``cycle``
-    (seconds between fixes) default to the live ones; the replay passes its own.
+    (zone_unlock_secs and a cycle). ``cycle`` (seconds between fixes) defaults
+    to the live one; the replay passes its own.
     """
     cycle = cycle_interval(now) if cycle is None else cycle
-    last_moving = _last_moving if last_moving is None else last_moving
-    spots = _still_spot if spots is None else spots
     here = (point.x, point.y) if point is not None and isinstance(scale, (int, float)) and scale > 0 else None
     release_secs = _tuning(layout, "motion_hold_release_secs")
-    spot = spots.get(entity)
+    spot = state.still_spot.get(entity)
     if activity not in (None, "still"):   # moving, shake or fall
-        last_moving[entity] = now
-        spots[entity] = {"at": here, "floor": floor, "far": None, "seen": now, "released": None}
+        state.last_moving[entity] = now
+        state.still_spot[entity] = {"at": here, "floor": floor, "far": None, "seen": now, "released": None}
     elif activity is None or here is None:   # no evidence this cycle: a far spell must be seen again from the start
         if spot is not None:
             spot["far"] = None
     else:
         if spot is None or spot["at"] is None or spot["floor"] != floor:   # no spot yet, or another plan's pixels
-            spot = spots[entity] = {"at": here, "floor": floor, "far": None, "seen": now,
-                                    "released": spot["released"] if spot else None}
+            spot = state.still_spot[entity] = {"at": here, "floor": floor, "far": None, "seen": now,
+                                               "released": spot["released"] if spot else None}
         if now - spot["seen"] > 2.5 * cycle:   # a cycle or more with no fix: the spell was not watched
             spot["far"] = None
         spot["seen"] = now
@@ -930,13 +918,13 @@ def _still_hold(entity, activity, now, layout, point=None, scale=None, last_movi
         if release_m > 0 and math.dist(here, spot["at"]) / scale > release_m:
             spot["far"] = now if spot["far"] is None else spot["far"]
             if now - spot["far"] >= release_secs:
-                last_moving[entity] = now   # it walked: settle again from here
+                state.last_moving[entity] = now   # it walked: settle again from here
                 spot.update(at=here, far=None, released=now)
         else:
             spot["far"] = None
-    released = (spots.get(entity) or {}).get("released")
+    released = (state.still_spot.get(entity) or {}).get("released")
     return (activity == "still" and bool(_tuning(layout, "motion_hold"))
-            and now - last_moving.get(entity, now) >= _tuning(layout, "motion_settle_secs")
+            and now - state.last_moving.get(entity, now) >= _tuning(layout, "motion_settle_secs")
             and (released is None or now - released > max(release_secs, _tuning(layout, "zone_unlock_secs") + cycle)))
 
 
@@ -2716,8 +2704,8 @@ async def _cycle_once(hass):
         # it is actually tracking instead: it creates those entities only
         # for devices with create_sensor set, so the two agree - except the
         # API answer still works when the entities are disabled.
-        _tag_beacons.clear()   # refilled below with Bermuda's devices; without them a row logs none, not last cycle's
-        _tag_activity.clear()
+        _engine.tag_beacons.clear()   # refilled below with Bermuda's devices; without them a row logs none, not last cycle's
+        _engine.tag_activity.clear()
         tracked_prefixes = bermuda_source.async_get_tracked_device_prefixes(hass)
         if tracked_prefixes is not None:
             # Bermuda's tracked set is authoritative: anything Sextant still
@@ -2733,12 +2721,12 @@ async def _cycle_once(hass):
             # Before the guards below: a tag's battery needs no fix, only an advert.
             from .sensor import publish_tag_batteries  # noqa: PLC0415 - sensor.py imports this package
             publish_tag_batteries(hass, tag_battery.levels_now(hass, devices))
-            _tag_beacons.update(tag_battery.beacons_now(hass, devices))
+            _engine.tag_beacons.update(tag_battery.beacons_now(hass, devices))
             # Each collar's activity once a cycle, before any thing can stop short of a fix (dark floor,
             # too few readings): a shake on such a cycle still ends a still run (_collar_holds_floor).
-            for slug, beacon in _tag_beacons.items():
-                _tag_activity[slug] = act = _activity(slug, beacon)
-                _collar_seen(slug, act, time.time(), beacon.get("age"))
+            for slug, beacon in _engine.tag_beacons.items():
+                _engine.tag_activity[slug] = act = _activity(_engine, slug, beacon)
+                _collar_seen(_engine, slug, act, time.time(), beacon.get("age"))
             tag_battery.watch(devices)
             # A device Bermuda renamed under a new slug: its settings
             # follow it there, matched by the stable unique_id thing_ids
@@ -4088,7 +4076,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
     margin, switch_secs = _floor_margin(layout, entity, tenure, shut_in)
     held = _floor_held(zs, (state.floor_challenge.get(entity) or {}).get("led", now))
     companion = not shut_in and _companion_holds_floor(state, hass, layout, entity, incumbent, now)
-    collar = not shut_in and _collar_holds_floor(layout, entity, now)
+    collar = not shut_in and _collar_holds_floor(state, layout, entity, now)
     parked = bool(zs.get("locked") and _tuning(layout, "park_move_m") > 0
                   and (layout.get("thing_classes") or {}).get(entity) in UNATTENDED_CLASSES)
     lowest_floor_name, challenge = _elect_floor(
@@ -4155,8 +4143,8 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
 
     if tricords is not None and _frame_epoch.get(lowest_floor_name, 0) != epochs.get(lowest_floor_name, 0):
         tricords = None   # solved in the plan's old frame: the next cycle solves in the new one
-    if tricords is None and entity in _still_spot:
-        _still_spot[entity]["far"] = None   # an unwatched cycle: a walk-off spell starts again
+    if tricords is None and entity in state.still_spot:
+        state.still_spot[entity]["far"] = None   # an unwatched cycle: a walk-off spell starts again
     if tricords is not None:
         # Constant-velocity Kalman smoothing of the published position. The RAW
         # trilaterated fix feeds the filter (so the estimate is never biased by
@@ -4223,10 +4211,10 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         if closed:
             closed -= _companion_rooms(state, hass, layout, entity, lowest_floor_name, now)
             closed -= _arrived_through(state, entity, lowest_floor_name, doors_shut, layout, now)
-        activity = _tag_activity.get(entity)
-        share = _slot_share(entity, _tag_beacons.get(entity), now)
+        activity = state.tag_activity.get(entity)
+        share = _slot_share(state, entity, state.tag_beacons.get(entity), now)
         if share is not None:   # this cycle heard a framed advert: credit the time since the last one
-            runs = _slot_runs[entity]
+            runs = state.slot_runs[entity]
             activity_mod.add(_cat_activity, entity, runs[-2][0] if len(runs) > 1 else None, now, runs[-1][1], runs[-1][2])
         zone, zone_locked, zone_speed = _elect_zone(
             entity, lowest_floor_name, instant_zone, test_point,
@@ -4236,10 +4224,10 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
             anchor_steady=anchor is not None and _anchor_steady(state, entity, layout, now),
             closed=closed, doors_shut=doors_shut,
             new_floor=came_from is not None and came_from != lowest_floor_name,
-            still=_still_hold(entity, activity, now, layout, test_point, scale, floor=lowest_floor_name),
+            still=_still_hold(state, entity, activity, now, layout, test_point, scale, floor=lowest_floor_name),
             unattended=_unattended(state, hass, layout, entity, lowest_floor_name, now),
             parks=(layout.get("thing_classes") or {}).get(entity) in UNATTENDED_CLASSES,
-            slot=_slot_says(activity, _tag_beacons.get(entity)),
+            slot=_slot_says(activity, state.tag_beacons.get(entity)),
             near_point=(Point(*min(weighted, key=lambda pt: pt[2])[:2])
                         if weighted and (layout.get("thing_classes") or {}).get(entity) in ("phone", "watch") else None),
         )
@@ -4332,7 +4320,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         # Opt-in: keep this cycle's election for replay (election_log.py).
         if _tuning(layout, "election_log_hours") > 0:
             # With what the thing's latest iBeacon frame said: a collar's Shake or Fall slot sends its own minor.
-            beacon = _tag_beacons.get(entity)
+            beacon = state.tag_beacons.get(entity)
             if share is not None:
                 beacon = {**beacon, "share": share}
             election_log.get(hass).add({**row, **({"beacon": beacon} if beacon else {}),
@@ -4360,7 +4348,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         u_floor, u_room, u_spot = _usual_attrs(layout, entity, now)
         # Shown from the 2-minute share: a running cat's collar still says still between shakes
         # (Willow at dinner, 2026-12-01). The room election keeps this cycle's own activity.
-        shown = _shown(entity, _share_activity(share) or activity, now)
+        shown = _shown(state, entity, _share_activity(share) or activity, now)
         moving = {"activity": shown} if shown else {}
         update_sextant_sensor_state(hass, f"sensor.{entity}_sextant_room", zone,
                                     {"area_id": room_area(layout, lowest_floor_name, zone)[0], **here, **u_room, **moving})
@@ -4752,7 +4740,7 @@ async def carry_renamed_thing_settings(hass, tracked, ids):
             if seen is not None:
                 _last_seen[receiver] = dict(seen)
             for donor in donors:
-                for runtime in (_fingerprint_db.thing_gain, _range_scale, _minor_counts, _cat_activity):
+                for runtime in (_fingerprint_db.thing_gain, _range_scale, _engine.minor_counts, _cat_activity):
                     if donor in runtime and receiver not in runtime:
                         runtime[receiver] = runtime.pop(donor)
                 _forget_thing_state(donor)
@@ -4794,8 +4782,8 @@ async def forget_thing_settings(hass, ents):
     """
     had = [t.pop(ent, None) for ent in ents for t in (_fingerprint_db.thing_gain, _range_scale)]
     for ent in ents:   # a new tag under the same name must not inherit a collar's motion slots
-        for t in (_minor_counts, _last_moving, _still_spot, _shown_activity, _activity_at, _still_since, _slot_runs, _cat_activity, _collar_run):
-            t.pop(ent, None)
+        _engine.forget_identity(ent)
+        _cat_activity.pop(ent, None)
     if any(v is not None for v in had):
         # Saved now, not at the next periodic save: a reload before then would
         # read the old values back, and a thing re-added under the same name
@@ -6617,7 +6605,7 @@ async def _restore_runtime(hass):
     _away_since.update({e: t for e, t in (doors.get("away") or {}).items() if isinstance(t, (int, float))})
     _cat_activity.update(back.get("activity") or {})
     for ent, counts in (back.get("collars") or {}).items():
-        _minor_counts[ent] = collections.Counter(counts)   # the saved counts are the whole truth: a second restore must not add them again
+        _engine.minor_counts[ent] = collections.Counter(counts)   # the saved counts are the whole truth: a second restore must not add them again
     if back.get("wifi"):
         _wifi_store.update(back["wifi"])
     # The floor election, and with it the fact that this thing's floor is not
@@ -6758,7 +6746,7 @@ async def _save_runtime(hass, final=False):
         # a dying tag, was gone entirely after the 15:34 restart.
         rows = _rows_with_last_seen(rows, _last_seen)
         data = runtime_mod.snapshot(time.time(), kf=_engine.kf_position_state, zones=_zone_state,
-                                    spots=_engine.subzone_state, arrivals=_engine.arrivals, rows=rows, visits=_person_visits, sleep=_person_sleep, asked=_gps_asked, wifi=_wifi_store, charging=_last_charging, anchors=_engine.anchor_state, collars=_minor_counts, activity=_cat_activity,
+                                    spots=_engine.subzone_state, arrivals=_engine.arrivals, rows=rows, visits=_person_visits, sleep=_person_sleep, asked=_gps_asked, wifi=_wifi_store, charging=_last_charging, anchors=_engine.anchor_state, collars=_engine.minor_counts, activity=_cat_activity,
                                     doors={"seen": {d: v for d, v in _door_seen.items() if rooms_mod.door_closed(v[0])
                                                     and (_door_kept.get(d) or (0, 0, 0, 1))[3] is not None},   # not one still waiting to be heard: a reload must not renew the wait
                                            "in": _shut_in, "out": _let_out, "away": _away_since},
@@ -7570,7 +7558,7 @@ def _update_person_sensors(state, hass):
                 "arrived": arrived, "at": at and at[1:],
                 "zone": row.get("zone"), "zone_raw": row.get("zone_raw"), "sub_zone": row.get("sub_zone"), "floor": row.get("floor"),
                 "outside": bool(row.get("outside")), **{k: row.get(k) for k in persons_mod.FIT_KEYS},
-                "activity": _shown(ent, None, now),   # past ACTIVITY_KEEP_S with no frame: none
+                "activity": _shown(state, ent, None, now),   # past ACTIVITY_KEEP_S with no frame: none
                 "area": room_area(layout, row.get("floor"), row.get("zone")),
                 "on_charger": charging,
                 "worn": worn,
@@ -9004,13 +8992,14 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
         _door_out.pop(entity, None)   # that shutting ended: an unseen one later has the same key, not its evidence
     if (home is not None and home[0] == floor_name and incumbent == home[1]
             and thing_class(layout, entity) in rooms_mod.PET_CLASSES):
+        # _engine is temporary, until the room election moves.
         floor_shares = _engine.floor_probability.get(entity) or {}
         margin = _class_tuning(layout, entity, "floor_switch_class_margin", _tuning(layout, "floor_switch_margin"))
         lead = max((v for f, v in floor_shares.items() if f != floor_name), default=0.0) - floor_shares.get(floor_name, 0.0)
         # A dot in another room, not one in no room: a cat by an outside wall reads "unknown".
         elsewhere = instant_zone not in (None, "unknown", home[1]) and instant_zone in valid
         if _pet_door_out(entity, home, now, elsewhere or (lead > 0 and lead >= margin),
-                         _tag_activity.get(entity) not in (None, "still"), _tuning(layout, "door_pet_out_secs")):
+                         _engine.tag_activity.get(entity) not in (None, "still"), _tuning(layout, "door_pet_out_secs")):
             _let_out[entity] = _shut_in.pop(entity)   # this shutting does not hold it again
             _door_out.pop(entity, None)
             home = None
@@ -10750,7 +10739,7 @@ def _register_calibration_services(hass) -> None:
             _frame_epoch[name] = _frame_epoch.get(name, 0) + 1
             _frame_moved_at[name] = moved_at
             _truth_buffer.forget_floor(name)
-            for store in (_engine.anchor_state, _engine.kf_position_state, _still_spot):
+            for store in (_engine.anchor_state, _engine.kf_position_state, _engine.still_spot):
                 for entity in [e for e, v in store.items() if isinstance(v, dict) and v.get("floor") == name]:
                     store.pop(entity, None)
             for st in _zone_state.values():

@@ -192,7 +192,7 @@ def test_a_still_collar_holds_the_floor_like_a_shut_door_and_replays(tmp_path, m
     # The call site: a collar that holds (_collar_holds_floor) reaches _elect_floor as shut_in and the log.
     asked = []
     elect = sextant._elect_floor
-    monkeypatch.setattr(sextant, "_collar_holds_floor", lambda layout, ent, now: True)
+    monkeypatch.setattr(sextant, "_collar_holds_floor", lambda state, layout, ent, now: True)
     monkeypatch.setattr(sextant, "_elect_floor", lambda *a, **kw: asked.append(kw["shut_in"]) or elect(*a, **kw))
     _layout_, rows = _logged(tmp_path, monkeypatch)
     things = [r for r in rows if r.get("ent")]
