@@ -96,7 +96,10 @@ def _elector(core, habits_now):
     habits = types.SimpleNamespace(**{k: getattr(core.habits_mod, k) for k in dir(core.habits_mod) if not k.startswith("__")})
     habits.learn = lambda *a, **k: None
     scope = {**vars(core), "_zone_state": {}, "_shut_in": {}, "_let_out": {}, "_away_since": {}, "_door_out": {},
-             "_tag_activity": {}, "_floor_probability": {},   # filled from each row in run(), never the live ones
+             "_tag_activity": {},   # filled from each row in run(), never the live one
+             # Temporary, until the room election moves: _elect_zone reads floor_probability off _engine. An empty one of
+             # its own, filled from each row in run().
+             "_engine": core.EngineState(),
              "_worn_read": {},   # not in the log: the phone-beside-watch let-out does not act in a replay
              "_held_out": {}, "_habits_step": {},
              "_habits": copy.deepcopy(habits_now), "_habits_last": {}, "habits_mod": habits}
@@ -135,7 +138,7 @@ def run(core, layout, rows, tuning=None, habits=None) -> dict:
         near = (proxies.get(str(min(heard, key=lambda h: h[1])[0]))
                 if heard and (lay.get("thing_classes") or {}).get(r["ent"]) in ("phone", "watch") else None)
         elect.__globals__["_tag_activity"][r["ent"]] = r.get("activity")   # the row's collar and floor odds, not today's
-        elect.__globals__["_floor_probability"][r["ent"]] = dict(r.get("floors") or {})
+        elect.__globals__["_engine"].floor_probability[r["ent"]] = dict(r.get("floors") or {})
         zone, _locked, _speed = elect(r["ent"], r["floor"], r["zone_raw"], Point(x, y), kf, polys, scale, lay, now=r["t"], anchor_point=anchor,
                                      closed=set(r.get("closed") or ()),
                                      still=still_hold(r["ent"], r.get("activity"), r["t"], lay, Point(x, y), scale, r["floor"]),
@@ -360,9 +363,11 @@ def resolve(core, layout, row, tuning=None, refs=None):
     if not el or not scores:
         return out
     now = el["now"]
-    update = _bound(core, core._update_floor_probabilities, _floor_probability={ent: dict(el.get("p") or {})},
-                    _floor_probability_at={ent: el["pa"]} if el.get("pa") is not None else {})
-    probs = update(ent, scores, {f.get("name") for f in lay.get("floor") or []}, now=now,
+    state = core.EngineState()
+    state.floor_probability[ent] = dict(el.get("p") or {})
+    if el.get("pa") is not None:
+        state.floor_probability_at[ent] = el["pa"]
+    probs = core._update_floor_probabilities(state, ent, scores, {f.get("name") for f in lay.get("floor") or []}, now=now,
                    smoothing=core._class_tuning(lay, ent, "floor_smoothing_class", core.FLOOR_PROB_SMOOTHING))
     since = el.get("since")
     margin, switch_secs = core._floor_margin(lay, ent, max(0.0, now - (now if since is None else since)), el.get("door"))

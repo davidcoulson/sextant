@@ -51,16 +51,16 @@ def test_a_thing_that_goes_quiet_gets_the_transition_written_once(monkeypatch):
     calls = []
     orig = sextant.update_sextant_sensor_state
     monkeypatch.setattr(sextant, "update_sextant_sensor_state", lambda h, e, s, a=None: (calls.append(e), orig(h, e, s, a)))
-    sextant._publish_presence(hass, LAYOUT)
+    sextant._publish_presence(sextant._engine, hass, LAYOUT)
     assert len(calls) == len(sextant.THING_SENSOR_SUFFIXES)
     loc = hass.data["sextant_sensors"][f"sensor.{ent}_sextant_location"]
     assert loc._attrs["presence"] == "quiet" and loc._attrs["kind"] == "room", "other attributes kept"
     assert loc._state == "Office", "the state is untouched: it is still the last known place"
     calls.clear()
-    sextant._publish_presence(hass, LAYOUT)
+    sextant._publish_presence(sextant._engine, hass, LAYOUT)
     assert calls == [], "the same presence is not written again every cycle"
     sextant._last_seen[ent] = {"updated": now - 2000}
-    sextant._publish_presence(hass, LAYOUT)
+    sextant._publish_presence(sextant._engine, hass, LAYOUT)
     assert loc._attrs["presence"] == "away"
 
 
@@ -72,7 +72,7 @@ def test_a_thing_still_heard_is_written_once_not_every_cycle(monkeypatch):
     calls = []
     orig = sextant.update_sextant_sensor_state
     monkeypatch.setattr(sextant, "update_sextant_sensor_state", lambda h, e, s, a=None: (calls.append(e), orig(h, e, s, a)))
-    sextant._publish_presence(hass, LAYOUT); sextant._publish_presence(hass, LAYOUT)
+    sextant._publish_presence(sextant._engine, hass, LAYOUT); sextant._publish_presence(sextant._engine, hass, LAYOUT)
     assert len(calls) == len(sextant.THING_SENSOR_SUFFIXES)
 
 
@@ -82,7 +82,7 @@ def test_a_thing_with_sensors_but_no_remembered_sighting_is_away():
     ent = "never_heard"
     hass = _hass_with_sensors(ent)
     sextant._last_seen.clear(); sextant._presence_published.clear()
-    sextant._publish_presence(hass, LAYOUT)
+    sextant._publish_presence(sextant._engine, hass, LAYOUT)
     loc = hass.data["sextant_sensors"][f"sensor.{ent}_sextant_location"]
     assert loc._attrs["presence"] == "away" and loc._attrs["last_heard"] is None
     assert sextant._presence_published[ent] == "away"
@@ -95,7 +95,7 @@ def test_a_thing_heard_but_not_located_still_reads_here():
     hass = _hass_with_sensors(ent)
     sextant._last_seen.clear(); sextant._presence_published.clear()
     sextant._last_seen[ent] = {"updated": time.time() - 5}
-    sextant._publish_presence(hass, LAYOUT)
+    sextant._publish_presence(sextant._engine, hass, LAYOUT)
     loc = hass.data["sextant_sensors"][f"sensor.{ent}_sextant_location"]
     assert loc._attrs["presence"] == "here" and loc._attrs["last_heard"]
 
@@ -292,36 +292,36 @@ def test_shut_in_follows_the_hold_while_the_thing_is_quiet():
         state=door["state"], last_changed=datetime.datetime.fromtimestamp(door["at"], datetime.timezone.utc)) if e == "binary_sensor.office_door" else None)
     layout = {**LAYOUT, "floor": [{"name": "Ground", "zones": [{"entity_id": "Office", "cords": [{"x": 0, "y": 0}, {"x": 10, "y": 0}, {"x": 10, "y": 10}],
                                                                      "door": "binary_sensor.office_door"}]}]}
-    lf = sextant.update_trilateration_and_zone.__dict__.setdefault("last_floor", {})
+    lf = sextant._engine.last_floor
     lf.pop(ent, None)
     try:
-        sextant._publish_presence(hass, layout)
+        sextant._publish_presence(sextant._engine, hass, layout)
         assert "shut_in" not in loc._attrs, "no hold: the flag goes"
         lf[ent] = "Ground"
         sextant._zone_state[ent] = {"zone": "Office"}
         sextant._shut_in[ent] = ("Ground", "Office", 1000.0)
-        sextant._publish_presence(hass, layout)
+        sextant._publish_presence(sextant._engine, hass, layout)
         assert loc._attrs["shut_in"] is True, "held while quiet: the flag stays"
         door["state"] = "unavailable"   # a brief outage: the chip hides, the hold stays for the election
-        sextant._publish_presence(hass, layout)
+        sextant._publish_presence(sextant._engine, hass, layout)
         assert "shut_in" not in loc._attrs and ent in sextant._shut_in
         door["state"] = "off"
-        sextant._publish_presence(hass, layout)
+        sextant._publish_presence(sextant._engine, hass, layout)
         assert loc._attrs["shut_in"] is True
         door.update(state="off", at=2000.0)   # opened and shut again between two looks
-        sextant._publish_presence(hass, layout)
+        sextant._publish_presence(sextant._engine, hass, layout)
         assert "shut_in" not in loc._attrs and ent not in sextant._shut_in, "not the shutting that held it: the hold ends too"
         sextant._shut_in[ent] = ("Ground", "Office", None)   # a shutting no cycle saw: only the opening tells
-        sextant._publish_presence(hass, layout)
+        sextant._publish_presence(sextant._engine, hass, layout)
         assert loc._attrs["shut_in"] is True
         door["state"] = "on"
-        sextant._publish_presence(hass, layout)
+        sextant._publish_presence(sextant._engine, hass, layout)
         assert "shut_in" not in loc._attrs, "the door opened while it was quiet: no election saw it, the flag goes"
         door["state"] = "off"
-        sextant._publish_presence(hass, layout)
+        sextant._publish_presence(sextant._engine, hass, layout)
         assert "shut_in" not in loc._attrs and ent not in sextant._shut_in, "closing again does not bring the old hold back"
         loc._attrs["kind"] = "outside"
-        sextant._publish_presence(hass, layout)
+        sextant._publish_presence(sextant._engine, hass, layout)
         assert "shut_in" not in loc._attrs, "not outside"
     finally:
         lf.pop(ent, None); sextant._shut_in.clear(); sextant._zone_state.clear()

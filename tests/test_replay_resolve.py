@@ -53,7 +53,7 @@ def _cycle(hass, layout, x_m, y_m, on, k, heard):
             heard[("e", rx["address"]) if "address" in rx else ("slug", rx["entity_id"])] = reading
     eids = {"entity": "e", "data": sextant._thing_layout(layout)}
     run(sextant.update_receiver_radii(hass, eids))
-    run(sextant.update_trilateration_and_zone(hass, [eids], "e"))
+    run(sextant.update_trilateration_and_zone(sextant._engine, hass, [eids], "e"))
 
 
 def _logged(tmp_path, monkeypatch):

@@ -112,11 +112,11 @@ def test_the_hold_keeps_following_through_a_pause_then_lets_go():
 def test_restored_state_without_the_new_keys_still_runs():
     """A runtime snapshot from before this change carries no 'moving'; the
     update must treat that as quiet, not raise."""
-    sextant._kf_position_state.clear()
-    sextant._kf_position_state["thing"] = {"x": np.array([1000.0, 800.0, 0.0, 0.0]), "P": np.diag([R_VAR, R_VAR, 1.0, 1.0]), "ts": 0.0, "floor": "F"}
+    sextant._engine.kf_position_state.clear()
+    sextant._engine.kf_position_state["thing"] = {"x": np.array([1000.0, 800.0, 0.0, 0.0]), "P": np.diag([R_VAR, R_VAR, 1.0, 1.0]), "ts": 0.0, "floor": "F"}
     import time
-    sextant._kf_position_state["thing"]["ts"] = time.time() - 5
-    px, py = sextant._kalman_position_update("thing", "F", (1010.0, 805.0), SCALE, None)
-    st = sextant._kf_position_state["thing"]
+    sextant._engine.kf_position_state["thing"]["ts"] = time.time() - 5
+    px, py = sextant._kalman_position_update(sextant._engine, "thing", "F", (1010.0, 805.0), SCALE, None)
+    st = sextant._engine.kf_position_state["thing"]
     assert st["moving"] == 0 and "nis" in st
     assert abs(px - 1000.0) < 10 and abs(py - 800.0) < 5
