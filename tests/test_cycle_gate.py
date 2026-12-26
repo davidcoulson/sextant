@@ -420,7 +420,17 @@ def test_an_out_that_holds_a_name_of_this_gate_is_refused_before_anything_is_pla
     assert [path.name for path in kept.iterdir()] == [name] and (kept / name).read_text() == "of another gate"
 
 
-@pytest.mark.parametrize("more, code, why", [("", 0, ""), ("\nraise SystemExit(7)\n", 4, "the head run failed (exit 7)")], ids=["verdict", "refusal"])
+# The head fails only once the base has made its output: the gate stops the base as soon as the head has failed, and
+# there would be nothing of it to copy. The wait gives up after 30 s.
+FAILS_AFTER_THE_BASE_HAS_BEGUN = """
+import os, sys, time
+_base, _until = sys.argv[sys.argv.index('--out') + 1].replace('-head.', '-base.'), time.monotonic() + 30
+while not os.path.exists(_base) and time.monotonic() < _until: time.sleep(0.05)
+raise SystemExit(7)
+"""
+
+
+@pytest.mark.parametrize("more, code, why", [("", 0, ""), (FAILS_AFTER_THE_BASE_HAS_BEGUN, 4, "the head run failed (exit 7)")], ids=["verdict", "refusal"])
 def test_a_file_another_gate_put_in_out_meanwhile_is_left_to_it(versions, recorded, tmp_path, more, code, why):  # noqa: F811
     kept, name = tmp_path / "kept", recorded[0].name
     theirs = [kept / f"{name}-base.jsonl", kept / f"{name}-head.jsonl.screen"]
