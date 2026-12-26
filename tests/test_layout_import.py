@@ -519,11 +519,11 @@ def test_wifi_cells_and_mark_samples_on_the_service_path(tmp_path, monkeypatch):
     buf = truth.Buffer()
     buf._by_entity["cat"] = [{"floors": {"Ground": {}, "Up": {}}}]
     monkeypatch.setattr(sextant, "_truth_buffer", buf)
-    sextant._still_spot.update(cat={"at": (5.0, 6.0), "floor": "Ground"}, dog={"at": (5.0, 6.0), "floor": "Up"})
+    sextant._engine.still_spot.update(cat={"at": (5.0, 6.0), "floor": "Ground"}, dog={"at": (5.0, 6.0), "floor": "Up"})
     run(imp(_Call(source="df", floors=[{"id": "f", "name": "Ground", "adopt": True, "transform": TURN}])))
     assert list(buf._by_entity["cat"][0]["floors"]) == ["Up"]
-    assert set(sextant._still_spot) == {"dog"}   # a still collar's spot was in the old frame
-    sextant._still_spot.clear()
+    assert set(sextant._engine.still_spot) == {"dog"}   # a still collar's spot was in the old frame
+    sextant._engine.still_spot.clear()
     assert sextant._frame_epoch["Ground"] >= 1
     # The position filter on that floor starts again from the next fix.
     sextant._engine.kf_position_state["cat"] = {"x": None, "P": None, "ts": __import__("time").time(), "floor": "Ground", "scale": 100.0, "frame": 0}
