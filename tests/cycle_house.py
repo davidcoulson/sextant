@@ -8,6 +8,9 @@ import os
 import sys
 import time
 import types
+from datetime import datetime, timezone
+
+import pytest
 
 from conftest import make_hass  # first: run as a script, nothing else has put the engine on the path
 
@@ -48,28 +51,50 @@ def _layout():
             "person_trackers": {PERSON: [GPS]}, "tuning": {"person_log_hours": 0.0}}
 
 
-def _snapshot(places, stamp=None):
-    """Bermuda's answer with each thing heard by all four corners from where it is."""
+def _evening_layout():
+    """The house with a floor above, the same proxies on it three metres up, and a cat and a bunch of keys."""
+    layout = _layout()
+    up = copy.deepcopy(layout["floor"][0])
+    up["name"] = "Up"
+    for n, receiver in enumerate(up["receivers"]):
+        receiver.update(entity_id=f"u{n}", address=f"02:00:00:00:01:1{n}")
+    for zone, name in zip(up["zones"], ("Bedroom", "Study")):
+        zone.update(zone_id=name.lower(), entity_id=name)
+    layout["floor"][0]["level"], up["level"] = 0, 1
+    layout["floor"].append(up)
+    layout["thing_classes"].update(cat="cat", keys="tag")
+    return layout
+
+
+def _evening_places(n):
+    """The cat goes upstairs just before the evening ends. The keys lie by the first proxy. Not on round numbers: a
+    value the engine rounds must not be a tie."""
+    return {("cat", "02:00:00:00:03:02"): (3.13, 7.07, 3.0 if n >= 28 else 0.0), ("keys", "02:00:00:00:03:03"): (0.31, 0.17)}
+
+
+def _snapshot(places, stamp=None, layout=None):
+    """Bermuda's answer with each thing heard by every proxy from where it is; the floors are three metres apart."""
     devices = {}
-    for (slug, address), (x, y) in places.items():
+    receivers = [(receiver, 3.0 * level) for level, floor in enumerate((layout or _layout())["floor"]) for receiver in floor["receivers"]]
+    for (slug, address), (x, y, *up) in places.items():
         scanners = {}
-        for receiver in _layout()["floor"][0]["receivers"]:
-            d = math.hypot(receiver["cords"]["x"] / 100 - x, receiver["cords"]["y"] / 100 - y)
+        for receiver, z in receivers:
+            d = math.hypot(receiver["cords"]["x"] / 100 - x, receiver["cords"]["y"] / 100 - y, z - sum(up))
             scanners[receiver["address"]] = {"name": receiver["entity_id"], "slug": receiver["entity_id"], "address": receiver["address"],
                                              "unique_id": receiver["address"], "distance": d, "age": 0.5, "rssi": -60}
         devices[address] = {"name": slug, "slug": slug, "unique_id": address, "tracked": True, "scanners": scanners}
     return {"version": 1, "stamp": time.monotonic() if stamp is None else stamp, "devices": devices}
 
 
-def set_bermuda(hass, monkeypatch, on, x=2.0, stamp=None):
-    """Put Bermuda's API there, with the phone at `x`, or take it away."""
+def set_bermuda(hass, monkeypatch, on, x=2.0, stamp=None, more=None, layout=None):
+    """Put Bermuda's API there, with the phone at `x` and `more` places of things, or take it away."""
     if not on:
         for name in ("custom_components.bermuda", "custom_components.bermuda.api"):
             monkeypatch.setitem(sys.modules, name, None)
         sextant.bermuda_source.async_invalidate_cache(hass)
         return
-    places = {("phone", PHONE_ID): (x, 3.0), (TAG, "02:00:00:00:03:01"): (8.0, 6.0)}
-    api = _install_bermuda_api(monkeypatch, _snapshot(places, stamp),
+    places = {("phone", PHONE_ID): (x, 3.0), (TAG, "02:00:00:00:03:01"): (8.0, 6.0), **(more or {})}
+    api = _install_bermuda_api(monkeypatch, _snapshot(places, stamp, layout),
                                types.SimpleNamespace(async_add_listener=lambda cb: lambda: None))
     api.SNAPSHOT_FEATURES = ("tracked_devices",)
     api.async_get_tracked_devices = lambda hass: {address: {"slug": slug, "unique_id": address} for slug, address in places}
@@ -158,16 +183,17 @@ def _fill_registries(hass, monkeypatch):
     return devices
 
 
-async def house(config_dir, monkeypatch, write):
+async def house(config_dir, monkeypatch, write, evening=False, saved=None):
     """(hass, drive): the house on tools/cycle_standin.py with a recording open and the engine started, step by step in
     the order Home Assistant starts it. `write` gets each line it publishes, numbered as the tick that published it.
     `await drive(ticks)` walks the phone from the Kitchen into the Dining room, whose door then shuts, and on the way
-    the plan is saved from the panel, the phone's device is given a name, and an access point's another: a cycle every five seconds of a clock that stands still inside each."""
+    the plan is saved from the panel, the phone's device is given a name, and an access point's another: a cycle every five seconds of a clock that stands still inside each.
+    `evening` is the house of _evening_layout. `saved` is a runtime store it starts from, a minute after it was written."""
     import cycle_standin  # noqa: PLC0415 - tools/ is on the path of whoever calls this
     hass = cycle_standin.build(config_dir, lambda line: write({"i": world._newest, **line}))
     cycle_standin.install(hass)
     from sextant import binary_sensor, device_tracker, switch  # noqa: PLC0415 - the tracker platform only imports after that
-    hass.clock.t, hass.clock.m = 1_800_000_000.0, 1_000.0
+    hass.clock.t, hass.clock.m = saved["saved_at"] + 60 if saved else 1_800_000_000.0, 1_000.0
     hass.clock.reach()   # before the recording opens: its header and its end are on this clock too
 
     by_id = {st.entity_id: st for st in (
@@ -190,11 +216,13 @@ async def house(config_dir, monkeypatch, write):
     async def step(name, function, *args):
         await cycle_standin.step(hass, name, function, hass, *args)
 
-    layout = _layout()
+    layout = _evening_layout() if evening else _layout()
     layout["floor"][0]["zones"][1]["door"] = DOOR
     layout["robots"] = {VACUUM: {"floor": "F", "fit": {"transform": {"scale": 1.0}}}}
     layout["thing_owners"]["sams_phone"], layout["person_wifi"] = GUEST, {GUEST: [GUEST_WIFI]}   # known by Wi-Fi alone
     hass._store_backing[storage.STORAGE_KEY_LAYOUT] = layout
+    if saved:
+        hass._store_backing[storage.STORAGE_KEY_RUNTIME] = saved
     hass._store_backing[_WINDOW] = {"until": hass.clock.t + 3600, "max_mb": 100}
     set_bermuda(hass, monkeypatch, True, stamp=hass.clock.m)
     await cycle_recorder.async_open(hass, "1.2.3")
@@ -206,12 +234,14 @@ async def house(config_dir, monkeypatch, write):
         await step(name, start, *((hass.entry, hass.add) if name.startswith("platform.") else ()))
     await step("bermuda_updated", sensor._bermuda_updated)
 
-    async def drive(ticks):
-        for n in range(ticks):
+    async def drive(ticks, steps=None):
+        """`steps` are the ticks to live, when not all: those from a later one on begin with the door as it is by then."""
+        for n in steps or range(ticks):
             hass.clock.t += 5
             hass.clock.m += 5
             # A quarter of the time in the Kitchen, then half a metre a step to the far side of the Dining room.
-            set_bermuda(hass, monkeypatch, True, min(8.0, max(2.0, 2.0 + 0.5 * (n - ticks // 4))), hass.clock.m)
+            set_bermuda(hass, monkeypatch, True, min(8.0, max(2.0, 2.0 + 0.5 * (n - ticks // 4))), hass.clock.m,
+                        *((_evening_places(n), layout) if evening else ()))
             if n == ticks // 3:   # the plan is saved from the panel, outside every tick: a replay has it only from the layout line
                 edited = copy.deepcopy(storage.get_layout(hass))
                 edited["tuning"]["zone_switch_secs"] = 40.0
@@ -220,16 +250,28 @@ async def house(config_dir, monkeypatch, write):
             if n == ticks // 2:   # with a device more, which is what tells the engine to look the access points up again
                 devices["d1"].name_by_user, devices["d2"].name_by_user = "Robin's new phone", "Loft AP"
                 devices["d3"] = _device("d3")
-            if n == ticks * 3 // 4:
+            if n >= ticks * 3 // 4 and by_id[DOOR].state == "on":
                 by_id[DOOR] = _state(DOOR, "off")   # shut. A new state, as Home Assistant makes one for every change
+                if evening:   # stamped with now, so the shutting is seen; and anew after a restart
+                    by_id[DOOR].last_changed = by_id[DOOR].last_updated = datetime.fromtimestamp(hass.clock.t, timezone.utc)
             await step("cycle", sextant._cycle_once)
 
     return hass, drive
 
 
-if __name__ == "__main__":   # cycle_house.py <folder> <ticks> [<the tag's slug>]: live the house there; live.jsonl is what it published
-    import pytest
+async def live_evening(folder, saved=None):
+    """40 cycles of the evening, or the 20 after them from the store `saved`: (the runtime store at the end, every state published)."""
+    import cycle_standin  # noqa: PLC0415 - as in house
+    lines = []
+    hass, drive = await house(folder, pytest.MonkeyPatch(), lambda line: lines.append(copy.deepcopy(line)), evening=True, saved=saved)
+    await drive(40, range(40, 60) if saved else None)
+    await cycle_recorder.async_close(hass)
+    await cycle_standin.step(hass, "unload", sextant._save_runtime, hass, True)
+    assert not [line for line in lines if line["k"] == "error"], lines
+    return hass._store_backing[storage.STORAGE_KEY_RUNTIME], [line for line in lines if line["k"] == "state"]
 
+
+if __name__ == "__main__":   # cycle_house.py <folder> <ticks> [<the tag's slug>]: live the house there; live.jsonl is what it published
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
     import cycle_standin
 
