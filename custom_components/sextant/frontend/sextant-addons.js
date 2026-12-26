@@ -55,6 +55,15 @@
 //   itemId(item)  its id
 //   hit     "before": found before the notes, as access points are; else after them, as mmWave sensors are
 // toggle: { option, label, tip, icon } gives it a switch in Live; there it is drawn and found only while on.
+//
+// liveBadges, liveDetails and cardBadges draw on a thing. They answer at once (a promise counts as nothing), are asked
+// at every render, and are handed a frozen copy of the row. All of a slot's registrations are drawn, in order.
+//   liveBadges   { render({ lit, ui, thing, hass, data }) }: drawn on the thing's picture in Live's list, after the
+//                status badge; place it yourself.
+//   liveDetails  { applies(thing), rows({ lit, ui, thing, hass, data }) -> [{ label, value }] }: rows of the selected
+//                thing's details. applies is optional: without it, every thing.
+//   cardBadges   { entities(entry) -> [ids], render({ lit, row, hass }) }: drawn over the lower left corner of each
+//                picture on the where card. entities is optional and works as a picture resolver's.
 
 export function addons() {
   return (globalThis.sextantAddons ||= { interface: 1, pictures: [], tabs: [] });
@@ -189,6 +198,16 @@ export function guarded(registration, what, fn, fallback) {
     warnOnce(registration, what, err, what);
     return fallback;
   }
+}
+
+/** As guarded, for what must be answered at once: a promise counts as fallback, and its rejection is reported. */
+export function answered(registration, what, fn, fallback) {
+  return guarded(registration, what, () => {
+    const got = fn();
+    if (typeof got?.then !== "function") return got;
+    got.then(null, (err) => guarded(registration, what, () => { throw err; }));
+    return fallback;
+  }, fallback);
 }
 
 /** The panel's tables of its tabs ({ modes, setup, floors, admin }) with the add-ons' tabs in them, and those by id. */

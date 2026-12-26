@@ -52,7 +52,8 @@ import { classIcon } from "./sextant-ui.js";
 import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, spotIn, joinNames, companyBadges, dropState, fmtDistance, balancedCols, floorColor, daySpans, dayTrips, tripLine } from "./sextant-where.js";
 import { forwardHaContext, loadHaEditors, entityOptions } from "./sextant-ha-editors.js";
 import { spotInRoom, trackedPeople, firstName, modeIcon, askStrimmer } from "./sextant-occupancy-data.js";
-import { pictureEntities } from "./sextant-addons.js";
+import * as lit from "./lit.js";
+import { pictureEntities, slot, answered } from "./sextant-addons.js";
 import "./sextant-history.js";
 
 const SOURCE_ICONS = { ble: "mdi:bluetooth", wifi: "mdi:wifi", gps: "mdi:map-marker-radius" };
@@ -124,8 +125,8 @@ class SextantWhereCard extends LitElement {
   // to 10px, before it ends in "…".
   // shortcut: refits on the next render (a state change or the minute tick), not on a resize.
   updated() {
-    // Entities dashboards do not name, which the add-ons' picture resolvers read.
-    const want = new Set((this._config.entities || []).flatMap((e) => pictureEntities(normEntry(e))));
+    // Entities dashboards do not name, which the add-ons' picture resolvers and badges read.
+    const want = new Set((this._config.entities || []).flatMap((e) => [...pictureEntities(normEntry(e)), ...this._badgeEntities(normEntry(e))]));
     if (want.size) askStrimmer(this.hass?.connection, [...want]);
     if (this._config.layout === "pets") this._fetchDays();
     for (const el of this.renderRoot.querySelectorAll(".cell .room, .fcell .room")) {
@@ -200,6 +201,24 @@ class SextantWhereCard extends LitElement {
     };
   }
 
+  // The add-ons' card badges this user gets (sextant-addons.js).
+  _cardBadges() { return slot("cardBadges").filter((r) => !r.admin || this.hass?.user?.is_admin !== false); }
+
+  _badgeEntities(entry) {
+    return this._cardBadges().flatMap((b) => {
+      const ids = answered(b, "entities", () => b.entities?.(entry), []);
+      return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];
+    });
+  }
+
+  // Over the picture's corner; nothing at all when no add-on draws one.
+  _badges(r) {
+    const drawn = this._cardBadges()
+      .map((b) => answered(b, "render", () => b.render({ lit, row: Object.freeze(structuredClone(r)), hass: this.hass }), nothing))
+      .filter((t) => t != null && t !== nothing && t !== "");
+    return drawn.length ? html`<span class="cb">${drawn}</span>` : nothing;
+  }
+
   _avatar(r, size = "", badge = false, mode = null, who = []) {
     const fallback = r.pet ? html`<ha-icon icon=${classIcon(r.via) || "mdi:paw"}></ha-icon>` : r.name[0];
     const badgeIcon = typeof badge === "string" ? badge : r.moving?.icon || (r.away ? SOURCE_ICONS[r.source] || "mdi:home-export-outline" : r.paired ? "mdi:vector-combine" : classIcon(r.via));
@@ -215,7 +234,7 @@ class SextantWhereCard extends LitElement {
       <span class="av">${r.picture ? html`<img src=${r.picture} alt="">` : fallback}</span>
       ${badge && badgeIcon ? html`<span class="badge" style=${bc ? `background:${bc}` : ""}><ha-icon icon=${badgeIcon}></ha-icon></span>` : nothing}
       ${mode ? html`<span class="badge mode" title=${mode}><ha-icon icon=${modeIcon(mode)}></ha-icon></span>` : nothing}
-      ${companyBadges(who).map((b, i) => html`<span class="pb k${i}" role="img" aria-label=${b.title} title=${b.title}>${b.text}</span>`)}</span>`;
+      ${companyBadges(who).map((b, i) => html`<span class="pb k${i}" role="img" aria-label=${b.title} title=${b.title}>${b.text}</span>`)}${this._badges(r)}</span>`;
   }
 
   // The headline: where they are, or with precise only the most precise place. On the move with a
@@ -330,7 +349,7 @@ class SextantWhereCard extends LitElement {
     return html`<span class="gf ${ring ? "ring-f" : ""} ${k ? `bar ${k.cls}` : ""}" style=${k ? k.style : ring && fc ? `--fc:${fc}` : ""} title=${k ? k.title : ""}>
       <span class="av">${r.picture ? html`<img src=${r.picture} alt="">` : fallback}</span>
       ${rest ? this._rest(r) : nothing}
-      ${low ? html`<span class="gb low" title="Battery ${Math.round(r.battery)}%">${Math.round(r.battery)}%</span>` : nothing}</span>`;
+      ${low ? html`<span class="gb low" title="Battery ${Math.round(r.battery)}%">${Math.round(r.battery)}%</span>` : nothing}${this._badges(r)}</span>`;
   }
 
   _rest(r) { return r.activity?.key === "still" ? html`<span class="gb rest" title=${r.activity.label}><ha-icon icon=${r.activity.icon}></ha-icon></span>` : nothing; }
@@ -546,6 +565,7 @@ class SextantWhereCard extends LitElement {
     @supports (color: color-mix(in srgb, red, blue)) { /* without color-mix the bar keeps its full colour */
       :host([bar="pastel"]) .gt .gf.bar { --bc: color-mix(in srgb, var(--c) 50%, white); } :host([bar="muted"]) .gt .gf.bar { --bc: color-mix(in srgb, var(--c) 60%, #9e9e9e); } } .gt.small .gf.bar { --bw: 4px; }
     .gf .gb { z-index: 2; }
+    .cb { position: absolute; left: -3px; bottom: -3px; z-index: 2; display: flex; gap: 2px; }
     .gt .gf.bar.lit::before { content: ""; position: absolute; inset-block: 0; inset-inline-start: var(--bw); width: 1px; z-index: 1; pointer-events: none;
       background: var(--bc); box-shadow: 0 0 calc(var(--s) * .18) calc(var(--s) * .04) color-mix(in srgb, var(--bc) 50%, transparent); }
     @keyframes bar { 50% { opacity: .3; } }
