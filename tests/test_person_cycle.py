@@ -57,7 +57,7 @@ def _house(tmp_path, monkeypatch, tuning=None, wifi_view=None, wifi_clients=None
 
     def cycle():
         hass.events.clear()
-        sextant._update_person_sensors(hass)
+        sextant._update_person_sensors(sextant._engine, hass)
         state, attrs = written.get(LOCATION) or written[LOCATION.replace("_person_", "_pet_")]
         return state, attrs["source"], attrs["tracker"], [name for name, _ in hass.events]
 
@@ -245,3 +245,10 @@ def test_a_quiet_person_whose_phone_joined_a_neighbours_wifi_is_away(tmp_path, m
     ssids[:] = [("BigMutts guest", time.time() - 30)]
     state, _, _, events = cycle()
     assert state == "away" and events == LEFT
+
+
+def test_a_thing_nobody_owns_any_more_loses_its_arrival(tmp_path, monkeypatch):
+    _states, cycle = _house(tmp_path, monkeypatch)
+    monkeypatch.setattr(sextant._engine, "arrivals", {"phone": {"since": 1.0}, "given_away": {"since": 2.0}})
+    cycle()
+    assert sextant._engine.arrivals == {"phone": {"since": 1.0}}

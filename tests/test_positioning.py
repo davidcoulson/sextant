@@ -1313,7 +1313,7 @@ def _cycle(hass, layout, x_m, y_m):
 
 def _reset_thing_state():
     sextant._engine.clear()
-    for d in (sextant._zone_state, sextant._subzone_state, sextant._last_seen):
+    for d in (sextant._zone_state, sextant._engine.subzone_state, sextant._last_seen):
         d.clear()
     sextant.apitricords = []
 
@@ -1769,7 +1769,7 @@ def _sofa_polys():
 def _sub(entity, point, now, *, zone="Living", locked=False, layout=None, scale=100.0, fp=None):
     from shapely.geometry import Point
     layout = layout or {"tuning": {"subzone_switch_secs": 20.0, "zone_prob_smoothing": 0.6}}
-    return sextant._elect_subzone(entity, "F", zone, locked, Point(*point), None, _sofa_polys(), scale, layout, now=now, fp=fp)
+    return sextant._elect_subzone(sextant._engine, entity, "F", zone, locked, Point(*point), None, _sofa_polys(), scale, layout, now=now, fp=fp)
 
 
 # The two ways a spot went wrong on 2026-09-19, end to end through the
@@ -1778,7 +1778,7 @@ def _sub(entity, point, now, *, zone="Living", locked=False, layout=None, scale=
 def test_a_still_thing_keeps_a_small_spot_while_its_fix_wanders():
     """Alex's watch on a 0.7 x 0.5 m bedside table: the fix wandered one to
     two metres all night, and 3.17.49 dropped it off the spot."""
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     t = 1000.0
     # The watch's real spread on 2026-09-20: 1.0 to 2.4 m from a spot 0.7 m wide.
     wander = [(300, 250), (250, 380), (380, 450), (300, 540), (120, 260), (300, 250),
@@ -1794,7 +1794,7 @@ def test_a_still_thing_keeps_a_small_spot_while_its_fix_wanders():
 def test_a_pin_in_a_spot_gets_a_blocked_thing_in_but_not_one_across_the_room():
     """A cat on the couch blocks the couch's own proxies, so its pins carry
     it in; the same pins must not hold another cat that walked away."""
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     t = 2000.0
     # One pin in the middle of the sofa, matched perfectly.
     sextant._set_truth_marks([{"id": 7, "entity": "cat", "floor": "F", "x": 300.0, "y": 250.0,
@@ -1815,7 +1815,7 @@ def test_a_pin_in_a_spot_gets_a_blocked_thing_in_but_not_one_across_the_room():
 
 
 def test_subzone_needs_smoothed_membership_and_dwell_to_enter():
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     t = 1000.0
     assert _sub("e", (300, 250), t) == ("unknown", "Living")        # share 0.4 after one cycle: not yet
     assert _sub("e", (300, 250), t + 10) == ("unknown", "Living")   # 0.64 >= 0.5: pending
@@ -1824,7 +1824,7 @@ def test_subzone_needs_smoothed_membership_and_dwell_to_enter():
 
 
 def test_subzone_is_left_only_beyond_the_margin_and_after_the_dwell():
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     t = 1000.0
     for dt in (0, 10, 30, 31):
         out = _sub("e", (300, 250), t + dt)
@@ -1839,7 +1839,7 @@ def test_subzone_is_left_only_beyond_the_margin_and_after_the_dwell():
 
 
 def test_subzone_holds_while_the_zone_is_locked_and_follows_the_zone():
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     t = 1000.0
     for dt in (0, 10, 30, 31):
         _sub("e", (300, 250), t + dt)
@@ -1867,11 +1867,11 @@ def test_a_locked_spot_gives_way_to_a_neighbour_the_fix_sits_in():
     """Two bedside tables 1.8 m apart are both inside subzone_lock_release_m,
     so a fix that settles on the other table must still move the spot."""
     from shapely.geometry import Point, Polygon
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     polys = [("Alex", "Bed", Polygon([(463, 461), (533, 461), (533, 511), (463, 511)]), frozenset()),
              ("Sam", "Bed", Polygon([(217, 460), (287, 460), (287, 510), (217, 510)]), frozenset())]
     layout = {"tuning": {"subzone_switch_secs": 20.0, "zone_prob_smoothing": 0.6}}
-    sub = lambda point, now, locked: sextant._elect_subzone("e", "F", "Bed", locked, Point(*point), None, polys, 100.0, layout, now=now)
+    sub = lambda point, now, locked: sextant._elect_subzone(sextant._engine, "e", "F", "Bed", locked, Point(*point), None, polys, 100.0, layout, now=now)
     t = 1000.0
     for dt in (0, 10, 30, 31):
         sub((500, 480), t + dt, False)
@@ -1883,7 +1883,7 @@ def test_a_locked_spot_gives_way_to_a_neighbour_the_fix_sits_in():
 
 
 def test_subzone_switches_to_a_clearly_better_neighbour():
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     t = 1000.0
     for dt in (0, 10, 30, 31):
         _sub("e", (300, 250), t + dt)
@@ -1948,11 +1948,11 @@ def test_floor_bias_reads_the_layout_and_ignores_junk():
 
 
 def test_subzone_probs_come_from_the_election_state():
-    sextant._subzone_state.pop("e", None)
-    assert sextant._subzone_probs("e") is None
-    sextant._subzone_state["e"] = {"floor": "F", "zone": "Z", "value": ("Couch", "Z"), "probs": {"Couch": 0.66666, "unknown": 0.33334}, "pending": None}
-    assert sextant._subzone_probs("e") == {"Couch": 0.667, "unknown": 0.333}
-    sextant._subzone_state.pop("e", None)
+    sextant._engine.subzone_state.pop("e", None)
+    assert sextant._subzone_probs(sextant._engine, "e") is None
+    sextant._engine.subzone_state["e"] = {"floor": "F", "zone": "Z", "value": ("Couch", "Z"), "probs": {"Couch": 0.66666, "unknown": 0.33334}, "pending": None}
+    assert sextant._subzone_probs(sextant._engine, "e") == {"Couch": 0.667, "unknown": 0.333}
+    sextant._engine.subzone_state.pop("e", None)
 
 
 # --- Near-field anchor -----------------------------------------------------------
@@ -1965,21 +1965,21 @@ def test_anchor_snaps_a_thing_sitting_on_one_proxy_and_releases_with_hysteresis(
             {"entity_id": "wall", "cords": {"x": 400.0, "y": 100.0}, "distance": far},
             {"entity_id": "door", "cords": {"x": 100.0, "y": 500.0}, "distance": third},
         ]
-    sextant._anchor_state.pop("w", None)
+    sextant._engine.anchor_state.pop("w", None)
     t = 1000.0
-    assert sextant._elect_anchor("w", "F", rx(0.5), layout, now=t) is None          # first sighting: pending
-    assert sextant._elect_anchor("w", "F", rx(0.5), layout, now=t + 10) is None     # dwell not met
-    a = sextant._elect_anchor("w", "F", rx(0.6), layout, now=t + 21)
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(0.5), layout, now=t) is None          # first sighting: pending
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(0.5), layout, now=t + 10) is None     # dwell not met
+    a = sextant._elect_anchor(sextant._engine, "w", "F", rx(0.6), layout, now=t + 21)
     assert a == {"slug": "bedside", "x": 100.0, "y": 100.0}
     # Reads open to 1.2 m (under the 1.5 m release): still anchored.
-    assert sextant._elect_anchor("w", "F", rx(1.2), layout, now=t + 30)["slug"] == "bedside"
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(1.2), layout, now=t + 30)["slug"] == "bedside"
     # Past the release distance, but only for a moment: held.
-    assert sextant._elect_anchor("w", "F", rx(2.0), layout, now=t + 40)["slug"] == "bedside"
-    assert sextant._elect_anchor("w", "F", rx(1.0), layout, now=t + 45)["slug"] == "bedside"
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(2.0), layout, now=t + 40)["slug"] == "bedside"
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(1.0), layout, now=t + 45)["slug"] == "bedside"
     # Past the release distance for the whole dwell: released.
-    assert sextant._elect_anchor("w", "F", rx(2.0), layout, now=t + 50)["slug"] == "bedside"
-    assert sextant._elect_anchor("w", "F", rx(2.0), layout, now=t + 71) is None
-    assert "w" not in sextant._anchor_state
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(2.0), layout, now=t + 50)["slug"] == "bedside"
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(2.0), layout, now=t + 71) is None
+    assert "w" not in sextant._engine.anchor_state
 
 
 def test_anchor_on_a_near_only_proxy_lets_go_as_soon_as_its_reading_drops():
@@ -1990,11 +1990,11 @@ def test_anchor_on_a_near_only_proxy_lets_go_as_soon_as_its_reading_drops():
             panel["distance"] = near
         return [panel, {"entity_id": "wall", "cords": {"x": 400.0, "y": 100.0}, "distance": 2.0},
                 {"entity_id": "door", "cords": {"x": 100.0, "y": 500.0}, "distance": 2.5}]
-    sextant._anchor_state.pop("p", None)
-    assert sextant._elect_anchor("p", "F", rx(0.3), layout, now=1000.0)["slug"] == "panel"
+    sextant._engine.anchor_state.pop("p", None)
+    assert sextant._elect_anchor(sextant._engine, "p", "F", rx(0.3), layout, now=1000.0)["slug"] == "panel"
     # Past its cut-off update_receiver_radii drops the reading: released at once, no dwell.
-    assert sextant._elect_anchor("p", "F", rx(None), layout, now=1005.0) is None
-    assert "p" not in sextant._anchor_state
+    assert sextant._elect_anchor(sextant._engine, "p", "F", rx(None), layout, now=1005.0) is None
+    assert "p" not in sextant._engine.anchor_state
 
 
 def test_anchor_lets_go_when_another_proxy_reads_closer():
@@ -2006,30 +2006,30 @@ def test_anchor_lets_go_when_another_proxy_reads_closer():
             {"entity_id": "tablet", "cords": {"x": 0.0, "y": 0.0}, "distance": tablet},
             {"entity_id": "kitchen", "cords": {"x": 200.0, "y": 0.0}, "distance": kitchen},
         ]
-    sextant._anchor_state.pop("w", None)
-    sextant._elect_anchor("w", "F", rx(0.5, 1.5), layout, now=0.0)
-    assert sextant._elect_anchor("w", "F", rx(0.6, 1.5), layout, now=21.0)["slug"] == "tablet"
-    assert sextant._elect_anchor("w", "F", rx(0.60, 0.59), layout, now=25.0)["slug"] == "tablet"  # a near-tie is not beaten
-    assert sextant._anchor_state["w"]["away_since"] is None
-    assert sextant._elect_anchor("w", "F", rx(1.0, 0.9), layout, now=30.0)["slug"] == "tablet"   # beaten, held for the dwell
-    assert sextant._elect_anchor("w", "F", rx(1.0, 1.2), layout, now=35.0)["slug"] == "tablet"   # nearest again: away clock resets
-    assert sextant._elect_anchor("w", "F", rx(1.0, 0.9), layout, now=40.0)["slug"] == "tablet"
-    assert sextant._elect_anchor("w", "F", rx(1.0, 0.9), layout, now=61.0) is None
-    assert "w" not in sextant._anchor_state
+    sextant._engine.anchor_state.pop("w", None)
+    sextant._elect_anchor(sextant._engine, "w", "F", rx(0.5, 1.5), layout, now=0.0)
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(0.6, 1.5), layout, now=21.0)["slug"] == "tablet"
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(0.60, 0.59), layout, now=25.0)["slug"] == "tablet"  # a near-tie is not beaten
+    assert sextant._engine.anchor_state["w"]["away_since"] is None
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(1.0, 0.9), layout, now=30.0)["slug"] == "tablet"   # beaten, held for the dwell
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(1.0, 1.2), layout, now=35.0)["slug"] == "tablet"   # nearest again: away clock resets
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(1.0, 0.9), layout, now=40.0)["slug"] == "tablet"
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(1.0, 0.9), layout, now=61.0) is None
+    assert "w" not in sextant._engine.anchor_state
     # The live purse readings: beaten, then jittering near equal (the tablet
     # even leading by a hair). The near-ties keep the release clock running.
-    sextant._elect_anchor("w", "F", rx(0.5, 1.5), layout, now=100.0)
-    assert sextant._elect_anchor("w", "F", rx(0.5, 1.5), layout, now=121.0)["slug"] == "tablet"
+    sextant._elect_anchor(sextant._engine, "w", "F", rx(0.5, 1.5), layout, now=100.0)
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(0.5, 1.5), layout, now=121.0)["slug"] == "tablet"
     for t, (tab, kit) in zip((130, 136, 141, 147), ((1.04, 0.93), (1.03, 1.0), (1.03, 1.11), (1.02, 0.93))):
-        assert sextant._elect_anchor("w", "F", rx(tab, kit), layout, now=float(t))["slug"] == "tablet"
-    assert sextant._elect_anchor("w", "F", rx(1.02, 0.95), layout, now=151.0) is None
+        assert sextant._elect_anchor(sextant._engine, "w", "F", rx(tab, kit), layout, now=float(t))["slug"] == "tablet"
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(1.02, 0.95), layout, now=151.0) is None
     # A clock the release distance started does not survive a tie once the
     # reading is back under it.
-    sextant._elect_anchor("w", "F", rx(0.5, 1.5), layout, now=200.0)
-    assert sextant._elect_anchor("w", "F", rx(0.5, 1.5), layout, now=221.0)["slug"] == "tablet"
-    assert sextant._elect_anchor("w", "F", rx(1.60, 1.65), layout, now=225.0)["slug"] == "tablet"  # far: clock starts
-    assert sextant._elect_anchor("w", "F", rx(1.00, 1.04), layout, now=230.0)["slug"] == "tablet"  # back, tied: clock stops
-    assert sextant._elect_anchor("w", "F", rx(1.00, 1.04), layout, now=250.0)["slug"] == "tablet"
+    sextant._elect_anchor(sextant._engine, "w", "F", rx(0.5, 1.5), layout, now=200.0)
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(0.5, 1.5), layout, now=221.0)["slug"] == "tablet"
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(1.60, 1.65), layout, now=225.0)["slug"] == "tablet"  # far: clock starts
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(1.00, 1.04), layout, now=230.0)["slug"] == "tablet"  # back, tied: clock stops
+    assert sextant._elect_anchor(sextant._engine, "w", "F", rx(1.00, 1.04), layout, now=250.0)["slug"] == "tablet"
 
 
 def test_anchor_needs_a_clear_nearest_and_can_be_disabled():
@@ -2038,17 +2038,17 @@ def test_anchor_needs_a_clear_nearest_and_can_be_disabled():
         {"entity_id": "a", "cords": {"x": 0.0, "y": 0.0}, "distance": 0.5},
         {"entity_id": "b", "cords": {"x": 100.0, "y": 0.0}, "distance": 0.8},   # not twice as far: ambiguous
     ]
-    sextant._anchor_state.pop("w", None)
-    assert sextant._elect_anchor("w", "F", two_close, layout, now=1.0) is None
+    sextant._engine.anchor_state.pop("w", None)
+    assert sextant._elect_anchor(sextant._engine, "w", "F", two_close, layout, now=1.0) is None
     clear = [{"entity_id": "a", "cords": {"x": 0.0, "y": 0.0}, "distance": 0.5}, {"entity_id": "b", "cords": {"x": 100.0, "y": 0.0}, "distance": 1.6}]
-    assert sextant._elect_anchor("w", "F", clear, layout, now=2.0)["slug"] == "a"      # anchor_secs 0: at once
+    assert sextant._elect_anchor(sextant._engine, "w", "F", clear, layout, now=2.0)["slug"] == "a"      # anchor_secs 0: at once
     # A second proxy earning the anchor takes over immediately.
     swapped = [{"entity_id": "a", "cords": {"x": 0.0, "y": 0.0}, "distance": 1.6}, {"entity_id": "b", "cords": {"x": 100.0, "y": 0.0}, "distance": 0.4}]
-    assert sextant._elect_anchor("w", "F", swapped, layout, now=3.0)["slug"] == "b"
+    assert sextant._elect_anchor(sextant._engine, "w", "F", swapped, layout, now=3.0)["slug"] == "b"
     # A floor change forgets the anchor.
-    assert sextant._elect_anchor("w", "G", swapped, layout, now=4.0)["slug"] == "b" and sextant._anchor_state["w"]["floor"] == "G"
+    assert sextant._elect_anchor(sextant._engine, "w", "G", swapped, layout, now=4.0)["slug"] == "b" and sextant._engine.anchor_state["w"]["floor"] == "G"
     off = {"floor": layout["floor"], "tuning": {"anchor_max_m": 0}}
-    assert sextant._elect_anchor("w", "G", swapped, off, now=5.0) is None and "w" not in sextant._anchor_state
+    assert sextant._elect_anchor(sextant._engine, "w", "G", swapped, off, now=5.0) is None and "w" not in sextant._engine.anchor_state
 
 
 def test_selftest_reports_rooms_and_the_breakdown_by_floor_and_room():
@@ -2125,10 +2125,10 @@ LAYOUT_CLASSES = {
 
 def _settle(entity, point, polys, layout=LAYOUT_CLASSES, t=1000.0):
     from shapely.geometry import Point
-    sextant._subzone_state.pop(entity, None)
+    sextant._engine.subzone_state.pop(entity, None)
     out = None
     for dt in (0, 10, 20, 31, 41):
-        out = sextant._elect_subzone(entity, "F", "Bedroom", False, Point(*point), None,
+        out = sextant._elect_subzone(sextant._engine, entity, "F", "Bedroom", False, Point(*point), None,
                                      polys, 100.0, layout, now=t + dt)
     return out
 
@@ -2528,13 +2528,13 @@ def _spot_layout(mine, other, **spot):
 
 def test_a_proxy_on_the_spot_puts_a_thing_there_that_the_estimate_misses():
     # The fix sits 0.2 m off the sofa: on geometry alone, never the sofa.
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     lay = _spot_layout(0.9, 3.0, proxy="sofa_px")
     t = 1000.0
     outs = [_sub("e", (300, 320), t + dt, layout=lay) for dt in (0, 10, 31)]
     assert outs[-1] == ("Sofa", "Living")
     # The same, with the sofa's proxy three metres off: nothing.
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     far = _spot_layout(3.0, 6.0, proxy="sofa_px")
     assert all(_sub("e", (300, 320), t + dt, layout=far) == ("unknown", "Living") for dt in (0, 10, 31, 60))
 
@@ -2542,11 +2542,11 @@ def test_a_proxy_on_the_spot_puts_a_thing_there_that_the_estimate_misses():
 def test_a_spot_can_set_its_own_entry_share():
     # Half the sofa proxy's evidence (1.6 m): 0.5 smoothed up to ~0.39 over three
     # cycles - short of the default 0.5, enough for a spot that asks for 0.3.
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     t = 1000.0
     default = _spot_layout(1.6, 5.0, proxy="sofa_px")
     assert all(_sub("e", (300, 320), t + dt, layout=default) == ("unknown", "Living") for dt in (0, 10, 31, 60))
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     own = _spot_layout(1.6, 5.0, proxy="sofa_px", enter_prob=0.3)
     outs = [_sub("e", (300, 320), t + dt, layout=own) for dt in (0, 10, 20, 31, 45)]
     assert outs[-1] == ("Sofa", "Living")
@@ -2662,22 +2662,22 @@ def test_pins_inside_a_spot_are_evidence_of_being_in_it():
 def test_a_spot_remembers_when_it_was_entered():
     """The Live list says how long a thing has been where it is, and that has
     to survive a restart - so it comes from the election, not a sensor."""
-    sextant._subzone_state.clear()
+    sextant._engine.subzone_state.clear()
     t = 6000.0
     for i in range(4):
         _sub("e", (300, 250), t + i * 10)
     assert _sub("e", (300, 250), t + 60) == ("Sofa", "Living")
-    entered = sextant._subzone_state["e"]["since"]
+    entered = sextant._engine.subzone_state["e"]["since"]
     assert t <= entered <= t + 60
     # Still there a while later: the time it arrived does not move.
     for dt in (100, 200, 300):
         _sub("e", (300, 250), t + dt)
-    assert sextant._subzone_state["e"]["since"] == entered
+    assert sextant._engine.subzone_state["e"]["since"] == entered
     # Off the sofa, and it is a new answer with a new time.
     for dt in (400, 420, 440, 460, 480, 500):
         got = _sub("e", (300, 900), t + dt)
     assert got == ("unknown", "Living")
-    assert sextant._subzone_state["e"]["since"] > entered
+    assert sextant._engine.subzone_state["e"]["since"] > entered
 
 
 def test_the_floor_switch_margin_is_tunable():
@@ -2718,29 +2718,29 @@ def test_a_proxy_kept_out_of_positioning_gives_no_spot_or_anchor_evidence():
     assert sextant._spot_proxy_evidence(layout, "a") == 0.0, "its own spot gets nothing from it"
     layout_on = _solve_layout()
     assert sextant._spot_proxy_evidence(layout_on, "a") > 0.0
-    sextant._anchor_state.pop("w", None)
+    sextant._engine.anchor_state.pop("w", None)
     rxs = [{"entity_id": "a", "cords": {"x": 100.0, "y": 100.0}, "distance": 0.5, "solve": False},
            {"entity_id": "b", "cords": {"x": 400.0, "y": 100.0}, "distance": 2.0},
            {"entity_id": "c", "cords": {"x": 100.0, "y": 500.0}, "distance": 2.5}]
     lay = {"floor": [{"name": "F", "scale": 100.0, "zones": [], "subzones": [], "receivers": rxs}], "tuning": {"anchor_secs": 20}}
     for dt in (0, 10, 21, 30):
-        assert sextant._elect_anchor("w", "F", rxs, lay, now=1000.0 + dt) is None, "never anchors to a proxy that is off"
-    sextant._anchor_state.pop("w", None)
+        assert sextant._elect_anchor(sextant._engine, "w", "F", rxs, lay, now=1000.0 + dt) is None, "never anchors to a proxy that is off"
+    sextant._engine.anchor_state.pop("w", None)
     assert sextant._solves({"entity_id": "x"}) and sextant._solves({"solve": True}) and not sextant._solves({"solve": False})
 
 
 def test_outside_needs_distance_and_time(monkeypatch):
     import sextant as s
-    s._outside_state.clear()
-    assert s._outside_election("a", 5.0, 2.0, 45.0, 0.0) is False
-    assert s._outside_election("a", 5.0, 2.0, 45.0, 46.0) is True
-    assert s._outside_state["a"]["outside_at"] == 0.0                   # the spell began when it first read far
-    assert s._outside_election("a", 0.5, 2.0, 45.0, 50.0) is True      # back inside, not yet for long
-    assert s._outside_state["a"]["outside_at"] == 0.0
-    assert s._outside_election("a", 0.5, 2.0, 45.0, 100.0) is False
-    assert s._outside_state["a"]["outside_at"] is None
-    assert s._outside_state["a"]["back_at"] == 50.0                      # back in since 50: the room's time starts there
-    assert s._outside_election("a", 5.0, 0.0, 45.0, 200.0) is False    # margin 0 = off
+    s._engine.outside_state.clear()
+    assert s._outside_election(s._engine, "a", 5.0, 2.0, 45.0, 0.0) is False
+    assert s._outside_election(s._engine, "a", 5.0, 2.0, 45.0, 46.0) is True
+    assert s._engine.outside_state["a"]["outside_at"] == 0.0                   # the spell began when it first read far
+    assert s._outside_election(s._engine, "a", 0.5, 2.0, 45.0, 50.0) is True      # back inside, not yet for long
+    assert s._engine.outside_state["a"]["outside_at"] == 0.0
+    assert s._outside_election(s._engine, "a", 0.5, 2.0, 45.0, 100.0) is False
+    assert s._engine.outside_state["a"]["outside_at"] is None
+    assert s._engine.outside_state["a"]["back_at"] == 50.0                      # back in since 50: the room's time starts there
+    assert s._outside_election(s._engine, "a", 5.0, 0.0, 45.0, 200.0) is False    # margin 0 = off
 
 
 def test_only_the_ground_floor_has_a_way_outside():
@@ -2754,11 +2754,11 @@ def test_only_the_ground_floor_has_a_way_outside():
     assert s._ground_floor(layout, "Flat") is False         # no level beside a level-0 floor: not the ground
     assert s._ground_floor({"floor": [{"name": "Flat"}]}, "Flat") is True     # a one-floor plan with no level
     assert s._ground_floor({"floor": [{"name": "Up", "level": "1"}, {"name": "G", "level": "0"}]}, "Up") is False  # an old layout's text level
-    s._outside_state.clear()
-    assert s._outside_election("a", 5.0, 1.0, 45.0, 0.0) is False
-    assert s._outside_election("a", 5.0, 1.0, 45.0, 46.0) is True
-    assert s._outside_election("a", None, 1.0, 45.0, 60.0) is False          # moved upstairs: the spell ends now
-    assert s._outside_state["a"]["back_at"] == 60.0 and s._outside_state["a"]["outside_at"] is None
+    s._engine.outside_state.clear()
+    assert s._outside_election(s._engine, "a", 5.0, 1.0, 45.0, 0.0) is False
+    assert s._outside_election(s._engine, "a", 5.0, 1.0, 45.0, 46.0) is True
+    assert s._outside_election(s._engine, "a", None, 1.0, 45.0, 60.0) is False          # moved upstairs: the spell ends now
+    assert s._engine.outside_state["a"]["back_at"] == 60.0 and s._engine.outside_state["a"]["outside_at"] is None
 
 
 def test_a_dog_heard_faintly_by_few_is_in_the_garden():
@@ -2775,22 +2775,22 @@ def test_a_dog_heard_faintly_by_few_is_in_the_garden():
 
 def test_a_faint_dog_reads_outside_with_its_fix_in_a_room_and_comes_back_near_a_proxy():
     import sextant as s
-    s._outside_state.clear()
-    assert s._outside_election("dog", 0.0, 1.0, 45.0, 0.0, "out") is False
-    assert s._outside_election("dog", 0.0, 1.0, 45.0, 46.0, "out") is True
-    assert s._outside_election("dog", 0.0, 1.0, 45.0, 60.0, "between") is True    # held out until a proxy is close
-    assert s._outside_election("dog", 0.0, 1.0, 45.0, 200.0, "between") is True
-    assert s._outside_election("dog", 0.0, 1.0, 45.0, 210.0, "in") is True        # near, not yet for long
-    assert s._outside_election("dog", 0.0, 1.0, 45.0, 260.0, "in") is False
-    assert s._outside_election("dog", 0.0, 1.0, 45.0, 270.0, "between") is False  # between while inside stays inside
-    assert s._outside_election("dog", 0.0, 1.0, 45.0, 400.0, "between") is False
+    s._engine.outside_state.clear()
+    assert s._outside_election(s._engine, "dog", 0.0, 1.0, 45.0, 0.0, "out") is False
+    assert s._outside_election(s._engine, "dog", 0.0, 1.0, 45.0, 46.0, "out") is True
+    assert s._outside_election(s._engine, "dog", 0.0, 1.0, 45.0, 60.0, "between") is True    # held out until a proxy is close
+    assert s._outside_election(s._engine, "dog", 0.0, 1.0, 45.0, 200.0, "between") is True
+    assert s._outside_election(s._engine, "dog", 0.0, 1.0, 45.0, 210.0, "in") is True        # near, not yet for long
+    assert s._outside_election(s._engine, "dog", 0.0, 1.0, 45.0, 260.0, "in") is False
+    assert s._outside_election(s._engine, "dog", 0.0, 1.0, 45.0, 270.0, "between") is False  # between while inside stays inside
+    assert s._outside_election(s._engine, "dog", 0.0, 1.0, 45.0, 400.0, "between") is False
     # The distance rule still works for a dog, and the faint one with the distance rule off.
-    assert s._outside_election("dog", 5.0, 1.0, 45.0, 500.0, "in") is False
-    assert s._outside_election("dog", 5.0, 1.0, 45.0, 546.0, "in") is True
-    s._outside_state.clear()
-    assert s._outside_election("dog", None, 0.0, 45.0, 600.0, "out") is False
-    assert s._outside_election("dog", None, 0.0, 45.0, 646.0, "out") is True
-    assert s._outside_election("cat", None, 0.0, 45.0, 700.0, None) is False
+    assert s._outside_election(s._engine, "dog", 5.0, 1.0, 45.0, 500.0, "in") is False
+    assert s._outside_election(s._engine, "dog", 5.0, 1.0, 45.0, 546.0, "in") is True
+    s._engine.outside_state.clear()
+    assert s._outside_election(s._engine, "dog", None, 0.0, 45.0, 600.0, "out") is False
+    assert s._outside_election(s._engine, "dog", None, 0.0, 45.0, 646.0, "out") is True
+    assert s._outside_election(s._engine, "cat", None, 0.0, 45.0, 700.0, None) is False
 
 
 def test_a_habit_tips_a_close_room_switch_but_a_clear_one_needs_nothing():
@@ -3137,7 +3137,7 @@ def test_a_phone_may_follow_its_owners_watch_into_a_closed_room(monkeypatch):
         sextant._zone_state[ent] = {**sextant._new_zone_state("2F", 0.0), "zone": zone, "probs_at": 100.0}
 
     def rooms(ent="phone", floor="2F", now=110.0):
-        return sextant._companion_rooms(hass, layout, ent, floor, now)
+        return sextant._companion_rooms(sextant._engine, hass, layout, ent, floor, now)
     assert rooms() == {"Bedroom"}                        # the watch's room, not the bag's or another person's
     assert rooms(floor="1F") == set()                    # another floor
     assert rooms(now=100.0 + 121.0) == set()             # a watch not placed lately
@@ -3153,9 +3153,9 @@ def test_a_phone_may_follow_its_owners_watch_into_a_closed_room(monkeypatch):
     states["sensor.phone_battery_state"] = NS(state="charging")
     assert rooms() == set()                              # nor a phone on its own charger
     states.clear()
-    sextant._outside_state["watch"] = {"outside": True}
+    sextant._engine.outside_state["watch"] = {"outside": True}
     assert rooms() == set()                              # a watch out in the garden vouches for no room
-    sextant._outside_state.pop("watch")
+    sextant._engine.outside_state.pop("watch")
     sextant._zone_state["watch"]["entering"] = True
     assert rooms() == set()                              # a watch just up the stairs has no room yet
     sextant._zone_state.clear()
@@ -3777,9 +3777,9 @@ def test_a_thing_on_a_proxy_outside_just_after_the_door_shut_was_not_shut_in(mon
     def walk(anchor_at, letting_go=False):
         for table in tables:
             table.clear()
-        sextant._anchor_state.pop("w", None)
+        sextant._engine.anchor_state.pop("w", None)
         if letting_go:
-            sextant._anchor_state["w"] = {"away_since": anchor_at - 5.0}
+            sextant._engine.anchor_state["w"] = {"away_since": anchor_at - 5.0}
         elect = lambda t, **kw: sextant._elect_zone("w", "F", None, Point(250, 50), None, _three_rooms(), 100.0, layout,  # noqa: E731
                                                     now=t, closed=set(), doors_shut={"Hall": 5.0}, **kw)[0]
         elect(0.0)
@@ -3790,7 +3790,7 @@ def test_a_thing_on_a_proxy_outside_just_after_the_door_shut_was_not_shut_in(mon
     assert sextant._let_out["w"] == ("F", "Hall", 5.0)
     assert walk(200.0) == ("Hall", "Hall")           # later, an outside proxy is a read through the wall
     assert walk(60.0, letting_go=True) == ("Hall", "Hall")   # the proxy no longer reads it close
-    sextant._anchor_state.pop("w", None)
+    sextant._engine.anchor_state.pop("w", None)
     for table in tables:
         table.clear()
 
@@ -4210,13 +4210,13 @@ def test_a_thing_is_unattended_with_no_person_on_its_floor():
     sextant._zone_state["cat"] = {**sextant._new_zone_state("1F", 0.0), "zone": "Kitchen", "probs_at": 100.0}
 
     def alone(ent="bag", floor="1F", now=110.0, **tuning):
-        return sextant._unattended(hass, {**layout, "tuning": tuning}, ent, floor, now)
+        return sextant._unattended(sextant._engine, hass, {**layout, "tuning": tuning}, ent, floor, now)
     assert alone()                                       # only a cat downstairs
     assert not alone(floor="2F")                         # the phone is up there
     assert alone(floor="2F", now=100.0 + 200.0)          # a phone not placed lately
-    sextant._outside_state["phone"] = {"outside": True}
+    sextant._engine.outside_state["phone"] = {"outside": True}
     assert alone(floor="2F")                             # a phone out in the garden
-    sextant._outside_state.pop("phone")
+    sextant._engine.outside_state.pop("phone")
     assert not alone("phone")                            # a phone is never put-down here
     assert not alone("cat")
     assert alone("case")
@@ -4269,7 +4269,7 @@ def test_a_still_watch_keeps_the_floor_its_owners_phone_is_on(monkeypatch):
     monkeypatch.setattr(sextant, "_zone_state", {"watch": {"floor": "Ground", "still_since": 0.0, "probs_at": 100.0},
                                                  "phone": {"floor": "Ground", "still_since": 0.0, "probs_at": 100.0}})
     monkeypatch.setattr(sextant._engine, "floor_challenge", {})
-    monkeypatch.setattr(sextant, "_outside_state", {})
+    monkeypatch.setattr(sextant._engine, "outside_state", {})
     carried = {"phone": True}
     monkeypatch.setattr(sextant, "_carried", lambda hass, layout, ent: carried[ent])
     holds = lambda: sextant._companion_holds_floor(sextant._engine, None, layout, "watch", "Ground", 100.0)  # noqa: E731

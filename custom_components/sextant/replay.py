@@ -97,8 +97,8 @@ def _elector(core, habits_now):
     habits.learn = lambda *a, **k: None
     scope = {**vars(core), "_zone_state": {}, "_shut_in": {}, "_let_out": {}, "_away_since": {}, "_door_out": {},
              "_tag_activity": {},   # filled from each row in run(), never the live one
-             # Temporary, until the room election moves: _elect_zone reads floor_probability off _engine. An empty one of
-             # its own, filled from each row in run().
+             # Temporary, until the room election moves: _elect_zone reads floor_probability, anchor_state and outside_state
+             # off _engine. An empty one of its own: run() fills floor_probability from each row, the others stay empty.
              "_engine": core.EngineState(),
              "_worn_read": {},   # not in the log: the phone-beside-watch let-out does not act in a replay
              "_held_out": {}, "_habits_step": {},

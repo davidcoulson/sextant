@@ -15,7 +15,7 @@ def test_nearest_proxy_name_and_hold(monkeypatch):
     monkeypatch.setattr(bermuda_source, "async_get_scanner_directory", lambda hass: directory)
     monkeypatch.setattr(core, "get_layout", lambda hass: {"floor": []})
     monkeypatch.setattr(core, "update_sextant_sensor_state", lambda hass, entity, state: said.append((entity, state)))
-    monkeypatch.setattr(core, "_nearest_proxy", {})
+    monkeypatch.setattr(core._engine, "nearest_proxy", {})
     monkeypatch.setattr(core, "_proxy_names", {})
 
     def names():   # the liveness tick, which asks Bermuda what each proxy is called
@@ -23,7 +23,7 @@ def test_nearest_proxy_name_and_hold(monkeypatch):
 
     def cycle(*readings):   # (slug, address, metres), each on a floor of its own
         floors = [{"receivers": [{"entity_id": s, "address": a, "distance": d}]} for s, a, d in readings]
-        core._publish_nearest_proxy(None, {"entity": "cat", "data": {"floor": floors, "tuning": {"nearest_proxy_secs": 0}}})
+        core._publish_nearest_proxy(core._engine, None, {"entity": "cat", "data": {"floor": floors, "tuning": {"nearest_proxy_secs": 0}}})
         return said[-1][1]
 
     hall, porch = lambda d: ("hall", "aa", d), lambda d: ("porch", "bb", d)
@@ -46,8 +46,9 @@ def _held(monkeypatch, secs=None):
     """cycle(t, proxy=metres, ...) -> what the sensor says at second t; until= repeats it every 4 s up to then."""
     said = []
     monkeypatch.setattr(core, "update_sextant_sensor_state", lambda hass, entity, state: said.append(state))
-    for table in ("_nearest_proxy", "_nearest_proxy_challenge", "_proxy_names"):
-        monkeypatch.setattr(core, table, {})
+    for table in ("nearest_proxy", "nearest_proxy_challenge"):
+        monkeypatch.setattr(core._engine, table, {})
+    monkeypatch.setattr(core, "_proxy_names", {})
     tuning = {} if secs is None else {"nearest_proxy_secs": secs}
 
     def cycle(t, until=None, placed=("hall", "porch", "shed"), rows=(), **metres):   # the placed ones it does not name are not heard
@@ -55,7 +56,7 @@ def _held(monkeypatch, secs=None):
             + [{"entity_id": s, "distance": d} for s, d in metres.items()] + list(rows)
         for at in [t] if until is None else [*range(t, until, 4), until]:
             monkeypatch.setattr(core.time, "monotonic", lambda: 1000.0 + at)
-            core._publish_nearest_proxy(None, {"entity": "cat", "data": {"floor": [{"receivers": receivers}], "tuning": tuning}})
+            core._publish_nearest_proxy(core._engine, None, {"entity": "cat", "data": {"floor": [{"receivers": receivers}], "tuning": tuning}})
         return said[-1]
 
     return cycle
@@ -134,7 +135,7 @@ def test_the_pick_after_a_silence_is_a_first_pick(monkeypatch):
     cycle(0, hall=2.0)
     cycle(10, hall=2.0, porch=1.4)
     assert cycle(20) == "unknown"
-    assert "cat" not in core._nearest_proxy and "cat" not in core._nearest_proxy_challenge
+    assert "cat" not in core._engine.nearest_proxy and "cat" not in core._engine.nearest_proxy_challenge
     assert cycle(21, hall=2.0, porch=1.4) == "porch"
 
 
@@ -151,8 +152,8 @@ def test_a_thing_gone_quiet_reads_unknown(monkeypatch):
     monkeypatch.setattr(core, "update_sextant_sensor_state", lambda h, e, s, a=None: said.__setitem__(e, s))
     monkeypatch.setattr(core, "get_layout", lambda h: {"floor": []})
     monkeypatch.setattr(core, "apitricords", [{"ent": "cat", "updated": time.time() - 10_000}])
-    monkeypatch.setattr(core, "_nearest_proxy", {"cat": ("aa", 0.0)})
-    monkeypatch.setattr(core, "_nearest_proxy_challenge", {"cat": ("bb", 0.0, 0.0)})
+    monkeypatch.setattr(core._engine, "nearest_proxy", {"cat": ("aa", 0.0)})
+    monkeypatch.setattr(core._engine, "nearest_proxy_challenge", {"cat": ("bb", 0.0, 0.0)})
     asyncio.run(core.prune_stale_positions(core._engine, make_hass()))
-    assert said["sensor.cat_sextant_nearest_proxy"] == "unknown" and "cat" not in core._nearest_proxy
-    assert "cat" not in core._nearest_proxy_challenge
+    assert said["sensor.cat_sextant_nearest_proxy"] == "unknown" and "cat" not in core._engine.nearest_proxy
+    assert "cat" not in core._engine.nearest_proxy_challenge
