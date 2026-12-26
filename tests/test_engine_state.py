@@ -642,6 +642,23 @@ def test_a_first_floor_starts_the_spot_and_the_anchor_afresh(hass):
     assert _table("anchor_state") == {}
 
 
+@pytest.mark.parametrize("why", ["unheard", "unsolved", "dark", "unelectable", "heard"])
+def test_a_cycle_that_ends_before_the_anchor_starts_its_steady_clock_again(hass, monkeypatch, why):
+    """Without the gap in the cycles telling: the interval may have grown since the last one."""
+    _put(0, "last_floor", "floor_probability")   # on "F"
+    _table("anchor_state")["x"] = {"floor": "F", "slug": "r0", "since": NOW - 100, "steady_since": NOW - 100, "held_at": NOW - 1,
+                                   "pending": None, "away_since": None, "x": 0.0, "y": 0.0, "m": 0.3}
+    proxies = [{"entity_id": f"r{i}", "distance": m, "cords": {"x": x, "y": y, "r": m * 100}}
+               for i, (x, y, m) in enumerate(((0, 0, 0.3), (600, 0, 6.0), (0, 800, 8.0), (600, 800, 10.0)))]
+    floors = {"unheard": [], "unsolved": proxies[:1]}.get(why, proxies)
+    data = {"floor": [{"name": "F", "scale": 100.0, "receivers": [] if why == "dark" else floors, "zones": [], "subzones": []},
+                      {"name": "Up", "scale": 100.0, "receivers": proxies if why == "dark" else [], "zones": [], "subzones": []}]}
+    if why == "unelectable":
+        monkeypatch.setattr(sextant, "_elect_floor", lambda *args, **kw: (None, None))
+    asyncio.run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "x", "data": data}], "x"))
+    assert _table("anchor_state")["x"]["steady_since"] == (NOW - 100 if why == "heard" else None)
+
+
 def test_a_cycle_keeps_no_collar_frame_from_the_one_before(hass, monkeypatch):
     """Bermuda says nothing this cycle, so nothing fills them again."""
     _put(0, "tag_beacons", "tag_activity")

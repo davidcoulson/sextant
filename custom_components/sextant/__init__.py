@@ -3787,6 +3787,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         # range. The zone/floor sensors keep their last value (historical
         # behavior), but nearest-zone explicitly reports unknown.
         update_sextant_sensor_state(hass, f"sensor.{entity}_sextant_nearest_room", "unknown")
+        _anchor_unsteady(state, entity)
         return
 
     # Get previous r-values for this entity
@@ -3960,6 +3961,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
     if not solved:
         # No candidate floor has three converging receivers (historical
         # behavior: sensors keep their last value until pruned).
+        _anchor_unsteady(state, entity)
         return
 
     valid_floors = {f["name"] for f in (layout or {}).get("floor", [])}
@@ -3993,6 +3995,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         dark_since = state.floor_dark_cycles.setdefault(entity, time.time())
         _behind_since.pop(entity, None)  # a blind cycle breaks the "led every cycle" run _door_let_out needs
         if time.time() - dark_since < FLOOR_DARK_GRACE_S:
+            _anchor_unsteady(state, entity)
             return
         incumbent = None  # dark beyond grace: incumbency lapses
     state.floor_dark_cycles.pop(entity, None)
@@ -4091,6 +4094,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
     else:
         state.floor_challenge[entity] = challenge
     if lowest_floor_name is None:
+        _anchor_unsteady(state, entity)
         return  # nothing electable this cycle: keep last values
 
     came_from = state.last_floor.get(entity)
@@ -9612,7 +9616,7 @@ def _elect_anchor(state, entity, floor_name, receivers, layout, now=None):
     if current is not None and current[0] <= release_m and not beaten and not (tied and st.get("away_since") and st.get("away_beaten")):
         # The steady clock (_anchor_steady) runs only while this proxy would win the anchor
         # afresh, cycle after cycle: from here after letting go, a restore or a gap in the cycles.
-        # One cycle missed is a gap: a blind cycle (the dark-floor grace) never gets here.
+        # One cycle missed is a gap; one that ran but ended before this is _anchor_unsteady's.
         gap = now - st.get("held_at", now) > 1.5 * cycle_interval(now)
         if candidate is None:
             st["steady_since"] = None
@@ -9632,6 +9636,13 @@ def _elect_anchor(state, entity, floor_name, receivers, layout, now=None):
         return _place(current[1])
     # No reading at all: hold the last known position of the anchor.
     return {"slug": st["slug"], "x": st["x"], "y": st["y"]}
+
+
+def _anchor_unsteady(state, entity):
+    """A cycle that ends before _elect_anchor has not seen the anchor's proxy win: the steady run is broken."""
+    st = state.anchor_state.get(entity)
+    if st:
+        st["steady_since"] = None
 
 
 def _anchor_steady_s(state, entity, now):
