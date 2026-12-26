@@ -105,7 +105,7 @@
 // editor: data, hass, floor(), floors(), selection(), edit(key, value), change(fn) (one undo step), select(kind, index),
 // remove() (delete the selection), useSelect(), awaitTap(fn or null) (the next tap on the plan), message(text, ms),
 // refresh() (render again), map.setLayerData(layerId, value). edit() and remove() act only while the selection is of
-// the tool's kind. change(fn) that throws is undone and leaves no undo step. awaitTap is one tap (ask again for more),
+// the tool's kind. change(fn) that throws is undone and leaves no undo step; fn does its work at once, not in a promise. awaitTap is one tap (ask again for more),
 // and is dropped when a tool other than the asking one is chosen. Once the registration is replaced or removed, or the
 // editor is off the page, everything but the reading functions does nothing.
 //
