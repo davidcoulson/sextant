@@ -42,8 +42,9 @@
 // thingsSections, thingOptions and roomOptions (sextant-settings.js calls them; lit and ui are the panel's own):
 //   thingsSections  create({ lit, ui, host }) answers { load(), render(), stop() }, a section of the Things page. host
 //             has hass, data, callWS(message), refresh() (draw again), busy(value) (holds the page's other buttons),
-//             layoutChanged(), and renderRoot for ui.toast(host, ...). load() may be async. stop() is called when the
-//             page goes or another registration takes the id.
+//             layoutChanged(), and renderRoot for ui.toast(host, ...). load() may be async, and is called when the page
+//             loads. stop() ends timers and listeners: it is called when the page goes, after which load() may be
+//             called again on the same section, and when another registration takes the id.
 //   thingOptions    a row under More options in a thing's settings. read(settings) gives the dialog's value, from
 //             the thing's stored settings by the names Save sends; render({ lit, ui, value, set, thing, hass, data })
 //             draws it; write(value) gives the settings Save adds. The core's keys win, and Sextant refuses a key

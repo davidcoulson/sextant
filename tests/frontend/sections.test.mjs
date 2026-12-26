@@ -2,6 +2,7 @@
 // Run: node --test tests/frontend/*.test.mjs
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { builtin } from "../../custom_components/sextant/frontend/sextant-addons.js";
 import { Sections, thingDraft, optionRows, saveSettings, roomRows } from "../../custom_components/sextant/frontend/sextant-settings.js";
 import "../../custom_components/sextant/frontend/sextant-option-battery.js";
@@ -60,7 +61,8 @@ test("a section for admins is not drawn for others; a replaced one is stopped", 
   added().thingsSections = [{ id: "a", admin: true, create: section("admin") }, { id: "b", create: section("all") }];
   const user = new Sections(() => ({}));
   assert.deepEqual(user.render(false), ["all"]);
-  assert.deepEqual(log, ["load all"]);
+  assert.deepEqual(log, []);   // the page's own load does it
+  user.load(false);
   user.load(false);
   assert.deepEqual(log, ["load all", "load all"]);
   globalThis.sextantAddons.thingsSections.push({ id: "b", create: section("new") });
@@ -77,9 +79,64 @@ test("a section that fails is reported and the others still draw", async () => {
     { id: "rejects", create: () => ({ load: async () => { throw new Error("no"); }, render: () => { throw new Error("no"); }, stop() {} }) },
     { id: "good", create: () => ({ load() {}, render: () => "good", stop() {} }) },
   ];
-  assert.deepEqual(new Sections(() => ({})).render(true), ["", "", "good"]);
+  const sections = new Sections(() => ({}));
+  sections.load(true);
+  assert.deepEqual(sections.render(true), ["", "", "good"]);
   await new Promise((r) => setTimeout(r));
   assert.equal(warnings.length, 3);
+});
+
+test("after stop nothing is made or loaded until the page is attached again", () => {
+  const log = [];
+  const section = (name) => () => { log.push(`create ${name}`); return { load: () => log.push(`load ${name}`), render: () => name, stop: () => log.push(`stop ${name}`) }; };
+  added().thingsSections = [{ id: "a", create: section("a") }];
+  const sections = new Sections(() => ({}));
+  sections.load(false);
+  sections.stop();
+  globalThis.sextantAddons.thingsSections.push({ id: "b", create: section("b") });
+  sections.load(false);
+  assert.deepEqual(sections.render(false), ["a", ""]);
+  assert.deepEqual(log, ["create a", "load a", "stop a"]);
+  sections.attach();
+  sections.load(false);
+  assert.deepEqual(log.slice(3), ["create b", "load a", "load b"]);
+});
+
+test("a paused section that was replaced is not stopped twice", () => {
+  const log = [];
+  const section = (name) => () => ({ load() {}, render: () => name, stop: () => log.push(`stop ${name}`) });
+  added().thingsSections = [{ id: "a", create: section("old") }];
+  const sections = new Sections(() => ({}));
+  sections.load(false);
+  sections.stop();
+  globalThis.sextantAddons.thingsSections.push({ id: "a", create: section("new") });
+  sections.attach();
+  sections.load(false);
+  assert.deepEqual(log, ["stop old"]);
+});
+
+// ws_thing_tune is what Save sends to: read() must find each of its settings under the name it takes them by.
+test("read() gets every per-thing setting by the name Save sends", () => {
+  const ws = readFileSync(new URL("../../custom_components/sextant/ws.py", import.meta.url), "utf8");
+  const schema = ws.slice(ws.indexOf('"sextant/thing/tune"'), ws.indexOf("async def ws_thing_tune"));
+  const names = [...schema.matchAll(/vol\.(?:Optional|Required)\("(\w+)"\)/g)].map((m) => m[1]).filter((n) => !["type", "entity"].includes(n));
+  const stores = { ref_offset_db: "thing_ref_offsets", height: "thing_heights", color: "thing_colors", icon: "thing_icons", fp_weight: "thing_fp_weights",
+    estimator: "thing_estimators", name: "thing_names", thing_class: "thing_classes", pronouns: "thing_pronouns", owner: "thing_owners",
+    locates_owner: "thing_locates_owner", always_home: "thing_always_home", home_entity: "thing_home_entity", charging_entity: "thing_charging_entity",
+    battery_entity: "thing_battery_entity", class_always_home: "class_always_home", class_habit_gain: "class_habit_gain", class_habit_floor_weight: "class_habit_floor_weight" };
+  assert.deepEqual(Object.keys(stores).sort(), [...names].sort());
+  const layout = Object.fromEntries(names.map((n) => [stores[n], { [n.startsWith("class_") ? "dog" : "tag"]: `the ${n}` }]));
+  layout.thing_classes = { tag: "dog" };
+  const { stored } = thingDraft(layout, "tag", true);
+  for (const n of names) assert.equal(stored[n], n === "thing_class" ? "dog" : `the ${n}`, n);
+});
+
+test("an option replaced while the dialog is open keeps the unsaved value", () => {
+  added();
+  const draft = thingDraft(layout, "tag", true);
+  optionRows(draft, thing, true, { lit, ui, hass }, () => {})[0].values[0].onChange("sensor.other");
+  globalThis.sextantAddons.thingOptions = [{ id: "battery", render: () => "", read: (s) => s.battery_entity, write: (v) => ({ battery_entity: v }) }];
+  assert.deepEqual(saveSettings({}, draft, thing, true), { battery_entity: "sensor.other" });
 });
 
 test("the mmWave rows edit hold_s and presence_entity", () => {
