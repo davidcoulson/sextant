@@ -385,15 +385,16 @@ def _export(paths, folder: str) -> None:
         kept = os.path.join(folder, os.path.basename(path))
         try:
             fd = os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            mine = os.fstat(fd)
             try:
-                with os.fdopen(fd, "wb") as to, open(path, "rb") as f:
+                with os.fdopen(fd, "wb", closefd=False) as to, open(path, "rb") as f:
                     shutil.copyfileobj(f, to)
             except BaseException:   # also when stopped: part of a file would pass for one
                 with contextlib.suppress(OSError):   # the stop or failure is what has to go on
-                    if os.path.samestat(mine, os.lstat(kept)):   # not what someone has put at its name since
+                    if os.path.samestat(os.fstat(fd), os.lstat(kept)):   # not what someone has put at its name since
                         os.unlink(kept)
                 raise
+            finally:   # not before that look: a file made once this one is closed may get its inode number
+                os.close(fd)
         except OSError as err:
             print(f"cycle_gate: --out: {os.path.basename(path)} could not be written ({type(err).__name__}); "
                   "do not use what is there by that name: it is part of the output, or another's", file=sys.stderr)
@@ -417,8 +418,15 @@ def _run_both(recording: str, codes, options, work: str) -> list:
 
 def _files(recording: str) -> list:
     """What tells of a change in what the runs read of it (cycle_log.py): its header and its rows."""
-    return sorted((path.name, (stat := path.stat()).st_size, stat.st_mtime_ns) for path in Path(recording).glob("*")
-                  if path.name == "header.json" or path.name.endswith((".jsonl.gz", ".jsonl.zst")))
+    found = []
+    for path in sorted(Path(recording).glob("*")):
+        if path.name == "header.json" or path.name.endswith((".jsonl.gz", ".jsonl.zst")):
+            try:
+                stat = path.stat()
+                found.append((path.name, stat.st_size, stat.st_mtime_ns))
+            except OSError as err:   # gone since it was listed, or a link to nothing: also something to tell by
+                found.append((path.name, type(err).__name__))
+    return found
 
 
 CHANGED = "the recording changed while it was compared: stop the recording, or compare a copy of it"

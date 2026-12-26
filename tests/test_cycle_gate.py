@@ -469,6 +469,28 @@ def test_a_failed_copy_removes_only_the_file_it_made(tmp_path, monkeypatch, swap
     assert other.read_text() == "unrelated" and (os.readlink(kept) == str(other) if kept.is_symlink() else kept.read_text() == "theirs")
 
 
+def test_a_failed_copy_looks_whose_the_file_is_while_its_own_is_open(tmp_path, monkeypatch):
+    """Once it is closed, another's file at that name may have been given its inode number."""
+    fds, lstat = [], os.lstat
+
+    def fails(_f, to):
+        fds.append(to.fileno())
+        raise OSError(28, "full")
+
+    def looked(path):
+        os.fstat(fds[0])   # an OSError when closed, and then the part is left there
+        return lstat(path)
+    (tmp_path / "kept").mkdir()
+    (tmp_path / "out").write_text("output")
+    monkeypatch.setattr(cycle_gate.shutil, "copyfileobj", fails)
+    monkeypatch.setattr(cycle_gate.os, "lstat", looked)
+    cycle_gate._export([str(tmp_path / "out")], str(tmp_path / "kept"))
+    monkeypatch.undo()
+    assert not list((tmp_path / "kept").iterdir())
+    with pytest.raises(OSError):
+        os.fstat(fds[0])   # closed in the end
+
+
 @pytest.mark.parametrize("args", [(), ("--restart-at", 30)], ids=["whole", "restart"])
 def test_a_recording_that_changes_while_it_is_compared_gives_no_verdict(versions, recorded, tmp_path, args):  # noqa: F811
     # A torn write at its end, as a recorder at work leaves for a moment.
@@ -479,9 +501,10 @@ def test_a_recording_that_changes_while_it_is_compared_gives_no_verdict(versions
     assert "Nothing published differs" not in done.stdout
 
 
-def test_a_run_that_fails_is_named_also_when_the_recording_changed(versions, recorded, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("change", ["open({!r}, 'w').close()", "import os; os.symlink('nowhere', {!r})"], ids=["file", "link to nothing"])
+def test_a_run_that_fails_is_named_also_when_the_recording_changed(versions, recorded, tmp_path, change):  # noqa: F811
     recording = shutil.copytree(recorded[0], tmp_path / "growing")
-    done = versions(head=f"\nopen({str(recording / 'new.jsonl.zst')!r}, 'w').close()\nraise SystemExit(7)\n")(recording)
+    done = versions(head=f"\n{change.format(str(recording / 'new.jsonl.zst'))}\nraise SystemExit(7)\n")(recording)
     assert done.returncode == 4 and "the head run failed (exit 7)" in done.stderr and "the recording changed" in done.stderr, done.stderr
 
 
