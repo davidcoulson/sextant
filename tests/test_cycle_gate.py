@@ -420,7 +420,17 @@ def test_an_out_that_holds_a_name_of_this_gate_is_refused_before_anything_is_pla
     assert [path.name for path in kept.iterdir()] == [name] and (kept / name).read_text() == "of another gate"
 
 
-@pytest.mark.parametrize("more, code, why", [("", 0, ""), ("\nraise SystemExit(7)\n", 4, "the head run failed (exit 7)")], ids=["verdict", "refusal"])
+# The head fails only once the base has made its output: the gate stops the base as soon as the head has failed, and
+# there would be nothing of it to copy. The wait gives up after 30 s.
+FAILS_AFTER_THE_BASE_HAS_BEGUN = """
+import os, sys, time
+_base, _until = sys.argv[sys.argv.index('--out') + 1].replace('-head.', '-base.'), time.monotonic() + 30
+while not os.path.exists(_base) and time.monotonic() < _until: time.sleep(0.05)
+raise SystemExit(7)
+"""
+
+
+@pytest.mark.parametrize("more, code, why", [("", 0, ""), (FAILS_AFTER_THE_BASE_HAS_BEGUN, 4, "the head run failed (exit 7)")], ids=["verdict", "refusal"])
 def test_a_file_another_gate_put_in_out_meanwhile_is_left_to_it(versions, recorded, tmp_path, more, code, why):  # noqa: F811
     kept, name = tmp_path / "kept", recorded[0].name
     theirs = [kept / f"{name}-base.jsonl", kept / f"{name}-head.jsonl.screen"]
@@ -441,6 +451,68 @@ def test_a_copy_that_fails_half_way_leaves_no_part_of_it(tmp_path, monkeypatch, 
     monkeypatch.setattr(cycle_gate.shutil, "copyfileobj", half)
     cycle_gate._export([str(tmp_path / "out")], str(tmp_path / "kept"))
     assert not list((tmp_path / "kept").iterdir()) and "out could not be written" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("swap", [lambda kept, other: kept.symlink_to(other), lambda kept, other: kept.write_text("theirs")], ids=["link", "file"])
+def test_a_failed_copy_removes_only_the_file_it_made(tmp_path, monkeypatch, swap):
+    kept, other = tmp_path / "kept" / "out", tmp_path / "other"
+
+    def swapped(_f, _to):
+        kept.unlink()
+        swap(kept, other)
+        raise OSError(28, "full")
+    kept.parent.mkdir()
+    other.write_text("unrelated")
+    (tmp_path / "out").write_text("output")
+    monkeypatch.setattr(cycle_gate.shutil, "copyfileobj", swapped)
+    cycle_gate._export([str(tmp_path / "out")], str(kept.parent))
+    assert other.read_text() == "unrelated" and (os.readlink(kept) == str(other) if kept.is_symlink() else kept.read_text() == "theirs")
+
+
+def test_a_failed_copy_looks_whose_the_file_is_while_its_own_is_open(tmp_path, monkeypatch):
+    """Once it is closed, another's file at that name may have been given its inode number."""
+    fds, lstat = [], os.lstat
+
+    def fails(_f, to):
+        fds.append(to.fileno())
+        raise OSError(28, "full")
+
+    def looked(path):
+        os.fstat(fds[0])   # an OSError when closed, and then the part is left there
+        return lstat(path)
+    (tmp_path / "kept").mkdir()
+    (tmp_path / "out").write_text("output")
+    monkeypatch.setattr(cycle_gate.shutil, "copyfileobj", fails)
+    monkeypatch.setattr(cycle_gate.os, "lstat", looked)
+    cycle_gate._export([str(tmp_path / "out")], str(tmp_path / "kept"))
+    monkeypatch.undo()
+    assert not list((tmp_path / "kept").iterdir())
+    with pytest.raises(OSError):
+        os.fstat(fds[0])   # closed in the end
+
+
+@pytest.mark.parametrize("args", [(), ("--restart-at", 30)], ids=["whole", "restart"])
+def test_a_recording_that_changes_while_it_is_compared_gives_no_verdict(versions, recorded, tmp_path, args):  # noqa: F811
+    # A torn write at its end, as a recorder at work leaves for a moment.
+    recording = shutil.copytree(recorded[0], tmp_path / "growing")
+    last = sorted(recording.glob("*.jsonl.*"))[-1]
+    done = versions(head=f"\nopen({str(last)!r}, 'ab').write(open({str(last)!r}, 'rb').read(30))\n")(recording, *args)
+    assert done.returncode == 4 and "NO VERDICT: the recording changed while it was compared" in done.stderr, done.stdout + done.stderr
+    assert "Nothing published differs" not in done.stdout
+
+
+@pytest.mark.parametrize("change", ["open({!r}, 'w').close()", "import os; os.symlink('nowhere', {!r})"], ids=["file", "link to nothing"])
+def test_a_run_that_fails_is_named_also_when_the_recording_changed(versions, recorded, tmp_path, change):  # noqa: F811
+    recording = shutil.copytree(recorded[0], tmp_path / "growing")
+    done = versions(head=f"\n{change.format(str(recording / 'new.jsonl.zst'))}\nraise SystemExit(7)\n")(recording)
+    assert done.returncode == 4 and "the head run failed (exit 7)" in done.stderr and "the recording changed" in done.stderr, done.stderr
+
+
+def test_a_file_no_run_reads_is_no_change_of_the_recording(versions, recorded, tmp_path):  # noqa: F811
+    recording = shutil.copytree(recorded[0], tmp_path / "noted")
+    (recording / "gone").symlink_to(tmp_path / "nowhere")
+    done = versions(head=f"\nopen({str(recording / 'notes.txt')!r}, 'a').write('mine')\n")(recording)
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def test_two_recordings_in_one_command(versions, recorded, tmp_path):  # noqa: F811
