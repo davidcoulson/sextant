@@ -2359,7 +2359,7 @@ class SextantLive extends LitElement {
     .pinlist .warn { color: var(--warning-color, #b26a00); }
     .pinlist .forget { align-self: center; display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border: 1px solid var(--divider-color); border-radius: 8px; background: transparent; color: var(--secondary-text-color); cursor: pointer; }
     .pinlist .forget ha-icon { --mdc-icon-size: 18px; }
-    .pinlist .forget:hover { color: var(--error-color, #c62828); border-color: var(--error-color, #c62828); }
+    .pinlist .forget:hover:not(.on) { color: var(--error-color, #c62828); border-color: var(--error-color, #c62828); }
     /* Clicked on the map: floats over the plan's top-left, out of the way. */
     .proxycard { position: absolute; left: 10px; top: 64px; z-index: 3; max-width: 320px; max-height: 60%; overflow: auto; padding: 10px 12px; border-radius: 10px; background: var(--card-background-color); box-shadow: var(--ha-card-box-shadow, 0 2px 8px rgba(0,0,0,0.3)); }
     .proxycard h4 { margin: 0 0 6px; display: flex; align-items: center; gap: 8px; justify-content: space-between; }
