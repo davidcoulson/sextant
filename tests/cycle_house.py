@@ -261,7 +261,7 @@ async def live_evening(folder, saved=None):
     """40 cycles of the evening, or the 20 after them from the store `saved`: (the runtime store at the end, every state published)."""
     import cycle_standin  # noqa: PLC0415 - as in house
     lines = []
-    hass, drive = await house(folder, pytest.MonkeyPatch(), lines.append, evening=True, saved=saved)
+    hass, drive = await house(folder, pytest.MonkeyPatch(), lambda line: lines.append(copy.deepcopy(line)), evening=True, saved=saved)
     await drive(40, range(40, 60) if saved else None)
     await cycle_recorder.async_close(hass)
     await cycle_standin.step(hass, "unload", sextant._save_runtime, hass, True)
