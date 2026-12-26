@@ -11,17 +11,17 @@ globalThis.cancelAnimationFrame = () => {};
 globalThis.window = globalThis.window || { devicePixelRatio: 1 };
 const root = "../../custom_components/sextant/frontend/";
 const addonsJs = await import(root + "sextant-addons.js");
-const { slot, guarded, said, toolRows, mapTool } = addonsJs;
+const { slot, guarded, answered, said, toolRows, mapTool } = addonsJs;
 await import(root + "sextant-tool-wifi.js");
 await import(root + "sextant-tool-radar.js");
 
 const said_ = [], asked = [];
 const source = readFileSync(new URL(root + "sextant-edit.js", import.meta.url), "utf8");
 const { SextantEdit, TOOLS, BASIC_TOOLS } = runInNewContext(source.replace(/^import .*;$/gm, "") + "\n({ SextantEdit, TOOLS, BASIC_TOOLS });", {
-  LitElement: class {}, css: () => "", sharedStyles: "", widgetStyles: "", mapOverlayStyles: "",
+  LitElement: class { connectedCallback() {} disconnectedCallback() {} }, window: { addEventListener() {}, removeEventListener() {} }, clearTimeout, answered, css: () => "", sharedStyles: "", widgetStyles: "", mapOverlayStyles: "",
   customElements: { get: () => true }, performance, setTimeout, setInterval, clearInterval, slot, guarded, said, toolRows, mapTool, nothing: "",
   lit: { html: (s, ...v) => ({ s, v }), nothing: "" },
-  ui: { uiButton: (o) => o }, html: (s, ...v) => ({ s, v }), uiButton: (o) => o,
+  ui: { uiButton: (o) => o }, html: (s, ...v) => ({ s, v }), uiButton: (o) => o, uiSelect: (o) => o, fmtLen: String,
   toast: (_el, text) => said_.push(text), confirmAsync: async (text) => { asked.push(text); return true; },
 });
 
@@ -32,7 +32,7 @@ const rows = (opts = {}) => toolRows(core(), slot("tools"), { admin: true, basic
 
 function editor(floor) {
   const el = new SextantEdit();
-  const map = { layers: {}, setSelection() {}, invalidate() {}, setTool(t) { this.tool = t; }, cancelDraft() {}, setLayerData(id, v) { this.layers[id] = v; } };
+  const map = { layers: {}, setSelection() {}, invalidate() {}, setTool(t) { this.tool = t; }, cancelDraft() {}, setLayerData(id, v) { this.layers[id] = v; }, destroy() {} };
   Object.assign(el, { _map: map, _draft: { floor: [floor] }, floor: floor.name, hass: { user: { is_admin: true }, areas: {}, callWS: async () => null }, data: {}, requestUpdate() {} });
   el._floorObj = () => floor;
   el._mapPoint = (e) => ({ x: e.x, y: e.y });
@@ -185,4 +185,92 @@ test("the mmWave tool places, polls and renders with only what it is handed, and
   assert.ok(radar.renderSelection(floor.radars[0]));
   radar.stop();
   assert.deepEqual([radar.timer, radar.calib, el._map.layers.radar_live], [null, null, null]);
+});
+
+/** An editor with the mmWave tool made and its one sensor selected, a target in view. */
+async function radarSelected() {
+  const floor = { name: "F", scale: 1, radars: [{ radar_id: "r1", device_id: "d1", cords: { x: 1, y: 2 } }] };
+  const el = editor(floor);
+  el.hass.callWS = async (m) => m.type === "sextant/radar/targets" ? { targets: [{ index: 1, cords: [1, 1] }] } : { devices: [] };
+  el._selection = { kind: "radar", index: 0 };
+  const radar = el._toolFor(slot("tools").find((t) => t.id === "radar"));
+  const render = () => el._renderLayerItem(el._selection, floor.radars[0], floor);
+  render();
+  await new Promise((r) => setTimeout(r));
+  return { el, floor, radar, render };
+}
+
+test("no poll starts while the editor is off the page", async () => {
+  const { el, radar, render } = await radarSelected();
+  assert.ok(radar.timer);
+  el.isConnected = false;
+  el.disconnectedCallback();
+  render();   // Lit still renders a detached element
+  const timer = radar.timer;
+  radar.stop();
+  assert.equal(timer, null);
+  el.isConnected = true;
+  el.connectedCallback();
+  render();
+  assert.ok(radar.timer, "back on the page it polls again");
+  radar.stop();
+});
+
+test("selecting the selected sensor again keeps its targets", async () => {
+  const { el, radar, render } = await radarSelected();
+  const old = el._selection;
+  el._selection = { kind: "radar", index: 0 };
+  el.willUpdate(new Map([["_selection", old]]));
+  assert.equal(radar.live?.length, 1);
+  assert.equal(el._map.layers.radar_live?.targets.length, 1);
+  render();
+  el._selection = null;
+  el.willUpdate(new Map([["_selection", old]]));
+  assert.deepEqual([radar.live, radar.timer, el._map.layers.radar_live], [null, null, null]);
+});
+
+test("a tap waited for ends with its tool", () => {
+  let got = 0;
+  const tool = (extra) => ({ id: "cams", create: ({ editor }) => ({ start: () => editor.awaitTap(() => got++), ...extra }) });
+  for (const end of [
+    (el) => { globalThis.sextantAddons.tools.length = 0; el._startTools(false); },
+    (el) => { globalThis.sextantAddons.tools[0] = { id: "cams", create: () => ({}) }; el._startTools(false); },
+    (el) => el.disconnectedCallback(),
+  ]) {
+    globalThis.sextantAddons = undefined;
+    register("tools", tool());
+    const el = editor({ name: "F" });
+    el._startTools(true);
+    assert.ok(el._waiting());
+    end(el);
+    assert.ok(!el._waiting());
+    el._mapTap({ x: 0, y: 0 });
+  }
+  assert.equal(got, 0);
+});
+
+test("a tap that throws is reported and does not reach the map", () => {
+  register("tools", { id: "cams", create: ({ editor }) => ({ start: () => editor.awaitTap(() => { throw new Error("boom"); }) }) });
+  const el = editor({ name: "F" });
+  el._startTools(true);
+  assert.doesNotThrow(() => el._mapTap({ x: 0, y: 0 }));   // a throw here would leave the browser click to place something
+});
+
+test("delete still asks when the tool's name() fails, and not when it answers nothing", async () => {
+  for (const [name, item, want] of [
+    [() => { throw new Error("boom"); }, { name: "Porch" }, 'Delete camera "Porch"?'],
+    [() => { throw new Error("boom"); }, {}, 'Delete camera "camera"?'],
+    [async () => { throw new Error("boom"); }, { name: "Porch" }, 'Delete camera "Porch"?'],
+    [() => "", { name: "Porch" }, null],
+  ]) {
+    globalThis.sextantAddons = undefined; asked.length = 0;
+    register("layers", addonLayer);
+    register("tools", { id: "cams", kind: "camera", noun: "camera", create: () => ({ name }) });
+    const floor = { name: "F", cameras: [{ id: "c1", ...item }] };
+    const el = editor(floor);
+    el._selection = { kind: "camera", index: 0 };
+    el._snapshot = () => {};
+    await el._deleteSelection();
+    assert.deepEqual(asked, want ? [want] : []);
+  }
 });

@@ -55,12 +55,13 @@ function create({ lit: { html, nothing }, ui, editor }) {
       this.poll();
     },
 
-    stop() {
+    stop(next) {
       clearInterval(this.timer);
       this.timer = null;
       this.asked++;
       this.calibCancel();
-      this.noLive();
+      // Picking a sensor again (or another) keeps the dots until the next poll.
+      if (next?.kind !== "radar") this.noLive();
     },
 
     noLive() {

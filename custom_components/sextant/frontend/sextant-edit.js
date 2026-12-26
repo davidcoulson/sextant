@@ -15,7 +15,7 @@ import "./sextant-room-mmwave.js";
 import { optionMatcher } from "./sextant-find.js";
 import { sharedStyles, widgetStyles, toast, callWS, confirmAsync, fmtNum, fmtLen, uiField, uiSelect, uiSwitch, uiButton, uiIconButton, uiMenu, uiSegmented, proxyName, lenUnit, toDisplayLen, fromDisplayLen, fmtScale, isImperial, THING_CLASSES, CLASS_FAMILIES, mapOverlayStyles, renderScaleBar, uiColour, mapUrlFor } from "./sextant-ui.js";
 import * as ui from "./sextant-ui.js";
-import { slot, guarded, said, toolRows, mapTool } from "./sextant-addons.js";
+import { slot, guarded, answered, said, toolRows, mapTool } from "./sextant-addons.js";
 import "./sextant-tool-wifi.js";
 import "./sextant-tool-radar.js";
 import { lostShapes, planKey, freeName, sameName, slugTwin } from "./sextant-shapes.js";
@@ -290,8 +290,8 @@ class SextantEdit extends LitElement {
       fetch: (url) => this.hass.fetchWithAuth(url),
       onSelect: (hit) => { this._selection = hit; },
       // A tool asked for the next tap (lining a radar up: where you were standing).
-      isPlacing: () => !!this._tap,
-      onMapClick: (pt) => this._tap?.(pt),
+      isPlacing: () => !!this._waiting(),
+      onMapClick: (pt) => this._mapTap(pt),
       // A press on an item may only select it: its undo step is kept only
       // once the drag has changed something (see _commitDragStep).
       onDragStart: () => { this._dragStep = this._serial(); },
@@ -334,6 +334,7 @@ class SextantEdit extends LitElement {
     clearInterval(this._autosaveTimer);
     window.removeEventListener("sextant-addons", this._onAddons);
     for (const { reg, tool } of this._made?.values() || []) this._call(reg, "stop", () => tool?.stop?.());
+    this._tap = null;
     window.removeEventListener("beforeunload", this._warnUnload);
     window.removeEventListener("keydown", this._keys);
     // The corners of a shape being drawn live in the map, which goes now:
@@ -371,7 +372,7 @@ class SextantEdit extends LitElement {
 
   // Before the render, which starts what the new selection needs (a radar's live targets).
   willUpdate(changed) {
-    if (changed.has("_selection")) for (const { reg, tool } of this._made.values()) this._call(reg, "stop", () => tool?.stop?.());
+    if (changed.has("_selection")) for (const { reg, tool } of this._made.values()) this._call(reg, "stop", () => tool?.stop?.(this._selection));
   }
 
   updated(changed) {
@@ -577,6 +578,8 @@ class SextantEdit extends LitElement {
 
   /** A tool's piece of the page; a promise counts as nothing. */
   _view(reg, what, fn) {
+    // Lit still renders a page that has gone, and drawing a tool can start its poll.
+    if (this.isConnected === false) return null;
     const out = this._call(reg, what, fn, null);
     return typeof out?.then === "function" ? null : out;
   }
@@ -587,7 +590,7 @@ class SextantEdit extends LitElement {
     let made = this._made.get(reg.id);
     if (made?.reg !== reg) {
       if (made) this._call(made.reg, "stop", () => made.tool?.stop?.());
-      made = { reg, tool: this._call(reg, "create", () => reg.create({ lit, ui, editor: this._editor() }), null) };
+      made = { reg, tool: this._call(reg, "create", () => reg.create({ lit, ui, editor: this._editor(reg) }), null) };
       this._made.set(reg.id, made);
     }
     return made.tool;
@@ -609,7 +612,18 @@ class SextantEdit extends LitElement {
   }
 
   /** What a tool gets of the editor: not the element. */
-  _editor() {
+  /** The tap a tool asked for, while that registration is still the one in use. */
+  _waiting() {
+    const tap = this._tap;
+    return tap && this._made.get(tap.reg.id)?.reg === tap.reg ? tap : null;
+  }
+
+  _mapTap(pt) {
+    const tap = this._waiting();
+    if (tap) this._call(tap.reg, "tap", () => tap.fn(pt));
+  }
+
+  _editor(reg) {
     const el = this;
     return {
       get data() { return el.data; },
@@ -625,7 +639,10 @@ class SextantEdit extends LitElement {
       select: (kind, index) => { el._selection = { kind, index }; el._map?.setSelection(el._selection); },
       remove: () => el._deleteSelection(),
       useSelect: () => { el._setTool("select"); el._map?.setTool("select"); },
-      awaitTap: (fn) => { el._tap = fn; },
+      awaitTap: (fn) => {
+        if (fn) el._tap = { reg, fn };
+        else if (el._tap?.reg === reg) el._tap = null;
+      },
       message: (text, ms) => toast(el, text, ms),
       refresh: () => el.requestUpdate(),
       map: { setLayerData: (id, value) => el._map?.setLayerData(id, value) },
@@ -1018,7 +1035,9 @@ class SextantEdit extends LitElement {
     const reg = this._toolRegs().find((r) => r.kind === sel.kind), tool = this._toolFor(reg);
     const what = { receiver: "proxy", zone: "room", subzone: "spot", pin: "anchor", remark: "note" }[sel.kind] || reg?.noun || "item";
     // An empty note has nothing to name and nothing to lose: no dialog for it.
-    const named = tool?.name ? this._call(reg, "name", () => tool.name(item), null) : item.entity_id ?? item.name ?? item.text;
+    const own = item.entity_id ?? item.name ?? item.text;
+    // A name() that fails still asks; one that answers nothing does not.
+    const named = tool?.name ? answered(reg, "name", () => tool.name(item), own || what) : own;
     if (named && !(await confirmAsync(`Delete ${what} "${named}"?`, { ok: "Delete", danger: true }))) return;
     this._snapshot();
     list.splice(sel.index, 1);

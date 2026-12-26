@@ -82,7 +82,7 @@
 //   name(item)           its name in "Delete ...?"; nothing means delete without asking
 //   renamedRoom(from, to, floor)  a room got a new name, within the same undo step
 //   left()               another tool was chosen
-//   stop()               the selection changed, or the tool or the editor goes: end polls
+//   stop(next)           the selection changed (next is the new one), or the tool or the editor goes: end polls
 // editor: data, hass, floor(), floors(), selection(), edit(key, value), change(fn) (one undo step), select(kind, index),
 // remove() (delete the selection), useSelect(), awaitTap(fn or null) (the next tap on the plan), message(text, ms),
 // refresh() (render again), map.setLayerData(layerId, value).

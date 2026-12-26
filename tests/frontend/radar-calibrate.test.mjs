@@ -87,8 +87,8 @@ for (const rearm of [false, true]) {
     radar.poll = () => {};
     editor._edit = (key, value) => { floor.radars[editor._selection.index][key] = value; };
     const map = editor._map = new SextantMap(canvas, {
-      isPlacing: () => !!editor._tap,
-      onMapClick: (pt) => editor._tap?.(pt),
+      isPlacing: () => !!editor._waiting(),
+      onMapClick: (pt) => editor._mapTap(pt),
       onSelect: (sel) => { editor._selection = sel; radar.calibCancel(); },
     });
     map.floor = floor;
