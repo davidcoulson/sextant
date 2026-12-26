@@ -46,7 +46,8 @@ A pattern is a whole key, where * stands for any text; its kind is written out. 
 A pattern that excused nothing in any of the recordings fails: take it out of the command.
 
 The outputs hold where real people were. The screen gets each differing line's tick, kind and entity domain or reader;
-the lines themselves only with --show-values. The outputs are deleted at the end unless --out names a folder for them.
+the lines themselves only with --show-values. The outputs are deleted at the end unless --out names a folder for them: one that
+holds none of their names, for the gate replaces and deletes nothing there.
 
 Exit 0: nothing differs. 1: something published differs, an engine error or an absent tick on either side, or (when nothing
 else is wrong) a pattern is unused. 2: this checkout has questions the base does not, and all else is well. 4: no
@@ -374,23 +375,20 @@ def _saved_by(recording: str, code, restart: int, work: str) -> tuple:
 
 
 def _export(paths, folder: str) -> None:
-    """Copy each of `paths` into `folder`, in its place whole: another gate may be writing to it too. Where a run left
-    a screen and no output, an earlier output there goes, or it would pass for this run's. A file that fails is named
-    and the rest go on: what was found stands."""
+    """Copy each of `paths` that is there into `folder`, never onto a file: another gate may be writing to it too, and
+    what it put there is its own. A file that fails is named and the rest go on: what was found stands."""
     for path in paths:
+        if not os.path.exists(path):
+            continue
         kept = os.path.join(folder, os.path.basename(path))
         try:
-            if os.path.exists(path):
-                fd, new = tempfile.mkstemp(dir=folder, suffix=".new")   # its owner's alone, and a name of its own
-                try:
-                    with os.fdopen(fd, "wb") as to, open(path, "rb") as f:
-                        shutil.copyfileobj(f, to)
-                    os.replace(new, kept)
-                finally:
-                    if os.path.exists(new):
-                        os.unlink(new)
-            elif os.path.exists(f"{path}.screen") and os.path.exists(kept):
+            fd = os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as to, open(path, "rb") as f:
+                    shutil.copyfileobj(f, to)
+            except BaseException:   # also when stopped: part of a file would pass for one
                 os.unlink(kept)
+                raise
         except OSError as err:
             print(f"cycle_gate: --out: {os.path.basename(path)} could not be written ({type(err).__name__}); "
                   "what is there by that name is not of this run", file=sys.stderr)
@@ -423,6 +421,9 @@ def gate(args, work: str) -> int:
             tempfile.TemporaryFile(dir=args.out).close()
         except OSError as err:
             raise Refused(f"--out cannot be written ({type(err).__name__})") from None
+        if held := [os.path.basename(path) for recording in args.recordings for out in _outputs(recording, args.out)
+                    for path in (out, f"{out}.screen") if os.path.lexists(path)]:
+            raise Refused(f"--out already holds {', '.join(held)}: give another folder")
     codes = [None if args.self else _base_code(args.base, work), None]
     options = [] if args.ticks is None else ["--ticks", str(args.ticks)]
     results, excused, left_out, beside = set(), Counter(), 0, []
@@ -470,7 +471,7 @@ def main() -> int:
     parser.add_argument("--ticks", type=int, help="stop both runs after this many ticks and pushes")
     parser.add_argument("--restart-at", type=int, metavar="N", help="compare what both sides make of a restart at this tick, from what the base had saved")
     parser.add_argument("--show-values", action="store_true", help="print the differing lines whole: they say where people were")
-    parser.add_argument("--out", metavar="folder", help="keep the outputs here, as <recording>-base.jsonl and -head.jsonl, with what each run said (.screen); where a run left no output, an earlier one there is removed")
+    parser.add_argument("--out", metavar="folder", help="keep the outputs here, as <recording>-base.jsonl and -head.jsonl, with what each run said (.screen); the folder may hold none of those names yet")
     args = parser.parse_args()
     if args.self and args.allow:
         parser.error("--self excuses nothing: leave out --allow")

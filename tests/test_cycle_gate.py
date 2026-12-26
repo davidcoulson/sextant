@@ -398,7 +398,7 @@ def test_out_gets_the_outputs_only_from_the_gate_s_own_folder_also_when_it_is_st
     assert running.wait(30) == 128 + signal.SIGTERM and not list(gate.work.iterdir())
     name = recorded[0].name
     assert {f"{name}-head.jsonl", f"{name}-head.jsonl.screen", f"{name}-base.jsonl.screen"} <= {path.name for path in kept.iterdir()}
-    assert not list(kept.glob("*.new")) and {stat.S_IMODE(path.stat().st_mode) for path in kept.iterdir()} == {0o600}
+    assert {stat.S_IMODE(path.stat().st_mode) for path in kept.iterdir()} == {0o600}
 
 
 def test_an_out_that_cannot_be_written_is_refused_before_anything_is_played(versions, recorded, tmp_path):  # noqa: F811
@@ -408,24 +408,39 @@ def test_an_out_that_cannot_be_written_is_refused_before_anything_is_played(vers
     assert done.returncode == 4 and "--out cannot be written" in done.stderr and "base" not in done.stdout, done.stdout + done.stderr
 
 
-@pytest.mark.parametrize("head, code, why", [("", 0, ""), ("\nraise SystemExit(7)\n", 4, "the head run failed (exit 7)")], ids=["verdict", "refusal"])
-def test_a_file_that_cannot_be_copied_to_out_is_named_and_changes_no_outcome(versions, recorded, tmp_path, head, code, why):  # noqa: F811
-    kept, name = tmp_path / "kept", recorded[0].name
-    (kept / f"{name}-base.jsonl" / "in the way").mkdir(parents=True)
-    done = versions(head=head)(recorded[0], "--ticks", 12, "--out", kept)
-    assert done.returncode == code and why in done.stderr, done.stdout + done.stderr
-    assert f"{name}-base.jsonl could not be" in done.stderr and str(kept) not in done.stderr
-    assert {f"{name}-base.jsonl.screen", f"{name}-head.jsonl.screen"} <= {path.name for path in kept.iterdir()}
-    assert not list(kept.glob("*.new"))
-
-
-def test_an_earlier_output_does_not_stay_beside_the_screen_of_a_run_that_left_none(versions, recorded, tmp_path):  # noqa: F811
-    kept, name = tmp_path / "kept", recorded[0].name
+@pytest.mark.parametrize("held", ["base.jsonl", "base.jsonl.screen", "head.jsonl", "head.jsonl.screen"])
+def test_an_out_that_holds_a_name_of_this_gate_is_refused_before_anything_is_played(versions, recorded, tmp_path, held):  # noqa: F811
+    other = shutil.copytree(recorded[0], tmp_path / "other")
+    kept, name = tmp_path / "kept", f"other-{held}"   # of the second recording
     kept.mkdir()
-    (kept / f"{name}-head.jsonl").write_text("of an earlier gate")
-    done = versions(head="\nCONTRACT = 99\n", module="world")(recorded[0], "--out", kept)
-    assert done.returncode == 4 and (kept / f"{name}-head.jsonl.screen").exists(), done.stdout + done.stderr
-    assert not (kept / f"{name}-head.jsonl").exists()
+    (kept / name).write_text("of another gate")
+    done = versions()(recorded[0], other, "--out", kept)
+    assert done.returncode == 4 and f"--out already holds {name}: give another folder" in done.stderr, done.stdout + done.stderr
+    assert "base" not in done.stdout and str(kept) not in done.stderr
+    assert [path.name for path in kept.iterdir()] == [name] and (kept / name).read_text() == "of another gate"
+
+
+@pytest.mark.parametrize("more, code, why", [("", 0, ""), ("\nraise SystemExit(7)\n", 4, "the head run failed (exit 7)")], ids=["verdict", "refusal"])
+def test_a_file_another_gate_put_in_out_meanwhile_is_left_to_it(versions, recorded, tmp_path, more, code, why):  # noqa: F811
+    kept, name = tmp_path / "kept", recorded[0].name
+    theirs = [kept / f"{name}-base.jsonl", kept / f"{name}-head.jsonl.screen"]
+    first = "".join(f"\nopen({str(path)!r}, 'w').write('theirs')" for path in theirs)
+    done = versions(head=first + more)(recorded[0], "--ticks", 12, "--out", kept)
+    assert done.returncode == code and why in done.stderr, done.stdout + done.stderr
+    for path in theirs:
+        assert path.read_text() == "theirs" and f"{path.name} could not be written" in done.stderr
+    assert str(kept) not in done.stderr and (kept / f"{name}-base.jsonl.screen").exists()
+
+
+def test_a_copy_that_fails_half_way_leaves_no_part_of_it(tmp_path, monkeypatch, capsys):
+    def half(f, to):
+        to.write(f.read(2))
+        raise OSError(28, "full")
+    (tmp_path / "kept").mkdir()
+    (tmp_path / "out").write_text("output")
+    monkeypatch.setattr(cycle_gate.shutil, "copyfileobj", half)
+    cycle_gate._export([str(tmp_path / "out")], str(tmp_path / "kept"))
+    assert not list((tmp_path / "kept").iterdir()) and "out could not be written" in capsys.readouterr().err
 
 
 def test_two_recordings_in_one_command(versions, recorded, tmp_path):  # noqa: F811
@@ -465,11 +480,10 @@ def test_the_kept_outputs_of_two_recordings_need_two_names(versions, recorded, t
 @pytest.mark.parametrize("there", [False, True])
 def test_ticks_and_out(versions, recorded, tmp_path, there):  # noqa: F811
     names = [f"{recorded[0].name}-{side}.jsonl{screen}" for side in ("base", "head") for screen in ("", ".screen")]
-    if there:   # the folder and the files of an earlier time, open to all
+    if there:   # a folder of the user's own, with something else in it
         (tmp_path / "kept").mkdir()
-        for name in names:
-            (tmp_path / "kept" / name).write_text("earlier")
-            (tmp_path / "kept" / name).chmod(0o644)
+        (tmp_path / "kept" / "notes").touch(mode=0o600)
+        names.append("notes")
     umask = os.umask(0)
     try:
         done = versions()(recorded[0], "--ticks", "12", "--out", tmp_path / "kept")
