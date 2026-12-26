@@ -459,6 +459,16 @@ def test_a_failed_copy_removes_only_the_file_it_made(tmp_path, monkeypatch, swap
     assert os.path.lexists(kept) and other.read_text() == "unrelated"
 
 
+@pytest.mark.parametrize("args", [(), ("--restart-at", 30)], ids=["whole", "restart"])
+def test_a_recording_that_changes_while_it_is_compared_gives_no_verdict(versions, recorded, tmp_path, args):  # noqa: F811
+    # A torn write at its end, as a recorder at work leaves for a moment.
+    recording = shutil.copytree(recorded[0], tmp_path / "growing")
+    last = sorted(recording.glob("*.jsonl.*"))[-1]
+    done = versions(head=f"\nopen({str(last)!r}, 'ab').write(open({str(last)!r}, 'rb').read(30))\n")(recording, *args)
+    assert done.returncode == 4 and "NO VERDICT: the recording changed while it was compared" in done.stderr, done.stdout + done.stderr
+    assert "Nothing published differs" not in done.stdout
+
+
 def test_two_recordings_in_one_command(versions, recorded, tmp_path):  # noqa: F811
     other = shutil.copytree(recorded[0], tmp_path / "other")
     done = versions(head=_each_cycle("hass.states.get('sensor.x')"))(recorded[0], other)

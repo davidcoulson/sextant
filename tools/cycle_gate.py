@@ -18,6 +18,7 @@ The engine saves its state once a minute. When the runs end less than a minute a
 only what is published by then can show that something was lost: choose an N well before the end.
 
 A recording whose last file is cut short, as a crash leaves it, is compared up to there, and that is said with the verdict.
+There is no verdict when its files change while it is compared: the two runs need not have read the same.
 When anything before that is lost there is none, also if --ticks ends the runs earlier. A last file that is gone altogether
 cannot be seen (cycle_run.py).
 
@@ -52,7 +53,7 @@ holds none of their names, for the gate replaces and deletes nothing there.
 Exit 0: nothing differs. 1: something published differs, an engine error or an absent tick on either side, or (when nothing
 else is wrong) a pattern is unused. 2: this checkout has questions the base does not, and all else is well. 4: no
 verdict, because a run was refused, failed, was killed or stopped before the recording's end, nothing was published, the recording is damaged before
-its end, or the command is wrong.
+its end or changed while it was compared, or the command is wrong.
 Run it as the tests are run: Python 3.14, with requirements_test.txt.
 """
 from __future__ import annotations
@@ -414,6 +415,16 @@ def _run_both(recording: str, codes, options, work: str) -> list:
     return outputs
 
 
+def _files(recording: str) -> list:
+    return sorted((path.name, (stat := path.stat()).st_size, stat.st_mtime_ns) for path in Path(recording).glob("*"))
+
+
+def _unchanged(recording: str, then: list) -> None:
+    """Each run reads the recording for itself: from one that changes, they need not have read the same."""
+    if _files(recording) != then:
+        raise Refused("the recording changed while it was compared: stop the recording, or compare a copy of it")
+
+
 def gate(args, work: str) -> int:
     if args.out and len({Path(recording).resolve().name for recording in args.recordings}) < len(args.recordings):
         raise Refused("--out: two recordings have the same name, and so would their outputs")
@@ -434,14 +445,20 @@ def gate(args, work: str) -> int:
     for recording in args.recordings:
         print(f"== {recording}", flush=True)
         restart, saved, damage = [], [], []
-        if args.restart_at is not None:
-            stores, saved, damage = _saved_by(recording, codes[0], args.restart_at, work)
-            restart = ["--stores", stores, "--from", str(args.restart_at)]
+        then = _files(recording)
         try:
-            outputs = _run_both(recording, codes, [*options, *restart], work)
-        finally:   # also with no verdict, or when stopped: they are what one looks at then
-            if args.out:
-                _export([path for out in _outputs(recording, work) for path in (out, f"{out}.screen")], args.out)
+            if args.restart_at is not None:
+                stores, saved, damage = _saved_by(recording, codes[0], args.restart_at, work)
+                restart = ["--stores", stores, "--from", str(args.restart_at)]
+            try:
+                outputs = _run_both(recording, codes, [*options, *restart], work)
+            finally:   # also with no verdict, or when stopped: they are what one looks at then
+                if args.out:
+                    _export([path for out in _outputs(recording, work) for path in (out, f"{out}.screen")], args.out)
+        except Refused:
+            _unchanged(recording, then)   # the better reason, when that is why
+            raise
+        _unchanged(recording, then)
         found = Comparison(outputs, args.allow, strict=args.self)
         found.damage.update((line["what"], line) for line in damage)
         if lost := _lost(found.damage.values()):
