@@ -281,7 +281,7 @@ def test_a_store_on_disk_is_read_into_these_tables_and_written_back_the_same(has
     written = hass._store_backing[st.STORAGE_KEY_RUNTIME]
     same = set(STORE) - {"saved_at", "things", "doors"}
     assert _typed({key: written[key] for key in same}) == _typed({key: STORE[key] for key in same})
-    assert written["doors"] == {**STORE["doors"], "seen": {}}, "a door that has not reported since is not saved again"
+    assert _typed(written["doors"]) == _typed({**STORE["doors"], "seen": {}}), "a door that has not reported since is not saved again"
     assert written["things"]["tag"]["floor"]["challenge"] == {"floor": "Up", "led": NOW - 40, "since": NOW - 30}
 
 
@@ -447,9 +447,9 @@ def test_a_released_thing_is_forgotten_again_when_its_next_cycle_starts(hass, mo
     asyncio.run(sextant.update_trilateration_and_zone(hass, [{"entity": "x", "data": {"floor": []}}], "x"))   # nothing hears it: no solve
     kept = (NEVER | COLLAR | SIGHTING | GAINS) - {"released"}
     assert _holding("x") == kept | {"zone_state"} and _entries("x", kept) == _expected(0, kept)
-    assert _table("zone_state")["x"] == {
+    assert _typed(_table("zone_state")["x"]) == _typed({
         "floor": None, "zone": None, "since": NOW, "probs": {}, "challenge": None, "still_since": None, "moving_since": None,
-        "away_since": None, "outvoted_since": None, "locked": False, "born": NOW, "probs_at": None, "clear": None, "park": None, "park_away": None}
+        "away_since": None, "outvoted_since": None, "locked": False, "born": NOW, "probs_at": None, "clear": None, "park": None, "park_away": None})
     assert _holding("other") == set(TABLES) and _entries("other", TABLES) == _expected(1, TABLES)
 
 
