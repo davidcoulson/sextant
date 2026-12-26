@@ -1,7 +1,8 @@
-// The add-on's pictures and its cat board, alone and beside the core's own copies.
+// The add-on's pictures and its cat board. The core had its own copies once: what those gave is kept here as digests.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { createHash } from "node:crypto";
 import { catBoard, holidayPicture, register, resolver } from "../../custom_components/sextant_pets_toybox/frontend/toybox-model.js";
 
 const CORE = new URL("../../../../custom_components/sextant/frontend/", import.meta.url);
@@ -141,9 +142,12 @@ test("a missing or malformed add-ons global does not throw", () => {
   assert.equal(said.length, 1);
 });
 
-// The core still has its own copies: the two must agree until it drops them (then this test goes with them).
-test("the same answers as the core's own, for every awkward input", () => {
-  let n = 0;
+const digest = (parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+
+// The core had its own copies until it dropped them, and the two agreed on every one of these: the digests are of
+// what both gave then (DIGEST=print shows the new ones after a change that is meant).
+test("the same answers as the core's own were, for every awkward input", () => {
+  const rows = [], boards = [];
   const holidays = [undefined, { state: "none" }, { state: "christmas" }, { state: "new_year" }, { state: "unavailable" }, { state: "unknown" }];
   const tree = "Morning Room CHRISTMAS Tree";
   const places = [undefined, { state: "Couch" }, { state: "Couch", attributes: { kind: "spot", spot: "Couch", activity: "still" } },
@@ -161,54 +165,39 @@ test("the same answers as the core's own, for every awkward input", () => {
     for (const s of some) {
       const entry = { entity: LOC, person: "person.p", resting_picture: "/r.jpg", ...Object.fromEntries(s.map((k) => [`${k}_picture`, `/${k}.jpg`])) };
       delete globalThis.sextantAddons;
-      const today = core.whereRows(states, [entry], 1e6);
       register(resolver);
-      assert.deepEqual(core.whereRows(states, [entry], 1e6), today, JSON.stringify([holiday, st, entry]));
-      // The core's fallback would hide a resolver that says nothing: with the three keys out of its sight, only the resolver answers.
-      const hidden = { entity: LOC, person: "person.p", resting_picture: "/r.jpg" };
-      globalThis.sextantAddons.pictures = [{ id: "t", picture: (_, ctx) => resolver.picture(entry, ctx) }];
-      assert.deepEqual(core.whereRows(states, [hidden], 1e6), today, JSON.stringify([holiday, st, entry]));
-      n++;
+      rows.push(core.whereRows(states, [entry], 1e6));
     }
-    for (const pictures of maps) for (const span of ["day", "week", undefined]) {
-      assert.deepEqual(catBoard(states, BOARD, span, pictures), core.catBoard(states, BOARD, span, pictures));
-      n++;
-    }
+    for (const pictures of maps) for (const span of ["day", "week", undefined]) boards.push(catBoard(states, BOARD, span, pictures));
   }
-  assert.ok(n > 2000);
-  assert.deepEqual(catBoard(undefined, BOARD), core.catBoard(undefined, BOARD));
+  boards.push(catBoard(undefined, BOARD));
+  assert.ok(rows.length + boards.length > 2000);
+  if (process.env.DIGEST === "print") console.log(digest(rows), digest(boards));
+  assert.equal(digest(rows), "0ce74a5001944fe97b3fa46fcbf32cb44e52cff329d6c661fbf2b6beeabf2f7c");
+  assert.equal(digest(boards), "0c6035d9c1e95ba88a29d0d7cf62266624004a0eed4aa3452e0a32f83a9460f9");
 });
 
-test("the core's copy of the card, loaded after, throws nothing and leaves Toybox's; both draw the same", async () => {
+test("the card loaded again throws nothing and adds nothing; it draws what the core's copy drew", async () => {
   await import(CARD);
   const mine = defined.get("sextant-cat-board");
   assert.ok(mine);
   assert.deepEqual(globalThis.sextantAddons.pictures, [resolver]);
   await import(`${CARD}?again`);   // a second dashboard, a reload of the integration
   assert.equal(globalThis.sextantAddons.pictures.length, 1);
-  assert.deepEqual(window.customCards.map((c) => c.type), ["sextant-cat-board"]);
-  await import(new URL("sextant-cat-board.js", CORE));
+  assert.deepEqual(window.customCards.map((c) => c.type), ["sextant-cat-board"]);   // one entry in the card picker
   assert.equal(defined.get("sextant-cat-board"), mine);
-  assert.equal(window.customCards.length, 1);   // one entry in the card picker
 
-  defined.delete("sextant-cat-board");
-  await import(new URL("sextant-cat-board.js?alone", CORE));
-  const theirs = defined.get("sextant-cat-board");
-  assert.notEqual(theirs, mine);
-  defined.set("sextant-cat-board", mine);
-  assert.equal(mine.styles.cssText, theirs.styles.cssText);
   const cats = ["leela", "fry", "p", "meg", "socks"].map((entity, i) => ({ entity, name: entity, points: 40 - 10 * i }));
   const hass = { states: { [HOLIDAY]: { state: "christmas" }, [LOC]: { state: "away", attributes: gone }, [BOARD]: { attributes: { day: cats, week: [] } } } };
   // What a card draws, without its event handlers.
   const drawn = (Card, config) => { const c = Object.create(Card.prototype, { hass: { value: hass }, _config: { writable: true } }); c.setConfig(config); return JSON.stringify(c.render()); };
-  for (const config of [{}, { style: "meter", title: "Zoomies" }, { span: "week" }, { christmas_pictures: { leela: "/lx.jpg" }, away_pictures: { p: "/pa.jpg" } }]) {
-    assert.equal(drawn(mine, config), drawn(theirs, config));
-  }
+  const all = [mine.styles.cssText, ...[{}, { style: "meter", title: "Zoomies" }, { span: "week" }, { christmas_pictures: { leela: "/lx.jpg" }, away_pictures: { p: "/pa.jpg" } }].map((config) => drawn(mine, config))];
+  if (process.env.DIGEST === "print") console.log(digest(all));
+  assert.equal(digest(all), "8ef35fb38b25cf7e1777779bd5231b2e7440bf8c5ed61d846c7d9ce6c935ca3f");
   assert.match(drawn(mine, { christmas_pictures: { leela: "/lx.jpg" } }), /\/lx\.jpg/);
-  assert.equal(mine.prototype.getCardSize(), theirs.prototype.getCardSize());
+  assert.equal(mine.prototype.getCardSize(), 4);
   const refusal = (Card, config) => { try { Card.prototype.setConfig.call({}, config); } catch (err) { return err.message; } return null; };
   assert.equal(refusal(mine, { span: "month" }), "span: one of day, week");
-  assert.equal(refusal(theirs, { span: "month" }), "span: one of day, week");
 });
 
 test("the board asks Strimmer once a connection, with the core's own list", async () => {

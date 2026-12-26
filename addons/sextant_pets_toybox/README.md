@@ -145,9 +145,22 @@ day. The cat board and where card show their holiday pictures by it.
 ## Removing
 
 1. Under Settings > Devices & services, delete the **Sextant Pets Toybox**
-   entry. A Sextant that still has the two sensors takes them back, with their
-   history. A newer Sextant does not have them, so they stop.
+   entry.
 2. Then remove the download in the Marketplace, and restart Home Assistant.
+
+What happens to the two sensors depends on your Sextant:
+
+- **A Sextant that no longer makes them itself** (the release that moved the
+  cat board, the holiday sensor and these pictures out of Sextant, and every
+  later one). Nothing makes the sensors once Toybox is gone. They stay in Home
+  Assistant with their names and history but read unavailable, and the cat
+  board and the holiday and away pictures stop. Delete the two sensors by hand
+  if you do not want them; install Toybox again and it takes them back, with
+  their history. One whose entity id you had changed gets its standard id back
+  when Sextant next starts, if that id is free, and keeps it when Toybox takes
+  it over: check automations and templates that use your own id.
+- **An older Sextant, from 2026.12.25.1.** Deleting the entry gives the two
+  sensors back to Sextant, which runs them again, with their history.
 
 Disabling the entry is not removing it: the sensors stay with Toybox, and are
 unavailable. The same goes for a Toybox that fails to start, or whose files
@@ -156,8 +169,9 @@ Toybox is not running" in Repairs. Enable it, do what its own notice says, or
 delete its entry; the repair clears itself when Toybox runs again.
 
 If the files are gone already, download Toybox again and restart Home Assistant
-before you delete the entry. Deleted without the files, the two sensors lose the
-name and area you gave them.
+before you delete the entry. Deleted without the files, the two sensors are
+deleted with it: their history stays in the recorder, but the name and area
+you gave them are lost.
 
 ## Problems and source
 

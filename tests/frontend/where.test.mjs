@@ -107,13 +107,12 @@ test("the strip folds same-class pets on a floor, people stay single", () => {
 
 test("Strimmer: the model reads only the entities the config names", () => {
   // Behind Strimmer a dashboard gets just the entity ids its config names; an id the card
-  // worked out for itself would read as missing. So no lookups beyond the config, and the holiday sensor,
-  // which a card with holiday pictures asks Strimmer for.
+  // worked out for itself would read as missing. So no lookups beyond the config.
   const read = new Set();
   const spy = new Proxy(states, { get: (t, k) => { read.add(k); return t[k]; }, ownKeys: () => { throw new Error("scanned hass.states"); } });
   const entities = [{ entity: "sensor.david_coulson_sextant_person_location", person: "person.david_coulson" }, "sensor.fry_sextant_pet_location"];
   groupRooms(whereRows(spy, entities, NOW), []);
-  assert.deepEqual([...read].sort(), ["person.david_coulson", "sensor.david_coulson_sextant_person_location", "sensor.fry_sextant_pet_location", "sensor.sextant_holiday"]);
+  assert.deepEqual([...read].sort(), ["person.david_coulson", "sensor.david_coulson_sextant_person_location", "sensor.fry_sextant_pet_location"]);
 });
 
 test("editor: a sensor picked in the editor brings its person, when there is one", () => {
@@ -359,109 +358,20 @@ test("pets: company badges are a letter each for two, then a count of the rest",
   assert.deepEqual(companyBadges(p("Al", "Bo", "Cy", "Di", "Ed")).at(-1), { text: "+3", title: "Cy, Di and Ed" });
 });
 
-test("the cat board reads the activity sensor with each cat's picture", async () => {
-  const { catBoard } = await import("../../custom_components/sextant/frontend/sextant-where.js");
-  const states = {
-    "sensor.sextant_cat_activity": { attributes: { day: [{ entity: "leela", name: "Leela", points: 17.6 }, { entity: "fry", name: "Fry", points: 0 }], week: [] } },
-    "person.leela": { attributes: { entity_picture: "/l.jpg" } },
-  };
-  assert.deepEqual(catBoard(states, "sensor.sextant_cat_activity"), [
-    { slug: "leela", name: "Leela", points: 17.6, person: "person.leela", location: "sensor.leela_sextant_pet_location", picture: "/l.jpg" },
-    { slug: "fry", name: "Fry", points: 0, person: "person.fry", location: "sensor.fry_sextant_pet_location", picture: null },
-  ]);
-  assert.deepEqual(catBoard(states, "sensor.sextant_cat_activity", "week"), []);
-  assert.deepEqual(catBoard({}, "sensor.sextant_cat_activity"), []);
-});
-
-test("holiday pictures: New Year beats everything, Christmas by the sensor or a spot named for it", async () => {
-  const { catBoard, holidayPicture } = await import("../../custom_components/sextant/frontend/sextant-where.js");
-  assert.equal(holidayPicture("none", "Couch", "/ny", "/xm"), null);
-  assert.equal(holidayPicture("christmas", "Couch", "/ny", "/xm"), "/xm");
-  assert.equal(holidayPicture("none", "Morning Room CHRISTMAS Tree", "/ny", "/xm"), "/xm");
-  assert.equal(holidayPicture("new_year", "Morning Room Christmas Tree", "/ny", "/xm"), "/ny");   // New Year wins, at the tree too
-  assert.equal(holidayPicture("new_year", "Morning Room Christmas Tree", null, "/xm"), "/xm");    // no New Year one: the tree still counts
-  assert.equal(holidayPicture(undefined, "Couch", "/ny", "/xm"), null);                           // no sensor yet
-
-  const states = (holiday) => ({
-    "sensor.sextant_holiday": { state: holiday },
-    "sensor.sextant_cat_activity": { attributes: { day: [{ entity: "leela", points: 3 }, { entity: "fry", points: 1 }] } },
-    "person.leela": { attributes: { entity_picture: "/l.jpg" } },
-    "person.fry": { attributes: { entity_picture: "/f.jpg" } },
-    "sensor.leela_sextant_pet_location": { state: "Morning Room Christmas Tree", attributes: { spot: "Morning Room Christmas Tree" } },
-    "sensor.fry_sextant_pet_location": { state: "Couch", attributes: { spot: "Couch" } },
-  });
-  const pictures = { christmas: { leela: "/lx.jpg", fry: "/fx.jpg" }, new_year: { leela: "/ln.jpg", fry: "/fn.jpg" } };
-  const pics = (st, p = pictures) => catBoard(st, "sensor.sextant_cat_activity", "day", p).map((r) => r.picture);
-  assert.deepEqual(pics(states("none")), ["/lx.jpg", "/f.jpg"]);   // only Leela is at the tree
-  assert.deepEqual(pics(states("christmas")), ["/lx.jpg", "/fx.jpg"]);
-  assert.deepEqual(pics(states("new_year")), ["/ln.jpg", "/fn.jpg"]);
-  assert.deepEqual(pics(states("christmas"), {}), ["/l.jpg", "/f.jpg"]);   // no holiday pictures: their own photos
-  // The map goes by the person's slug when the collar has another name; an inherited key is no picture.
-  const tagged = { ...states("none"), "sensor.sextant_cat_activity": { attributes: { day: [{ entity: "leela_tag", person: "person.leela", points: 3 }] } } };
-  assert.deepEqual(catBoard(tagged, "sensor.sextant_cat_activity", "day", pictures).map((r) => [r.slug, r.picture]), [["leela", "/lx.jpg"]]);
-  assert.deepEqual(catBoard({ ...states("christmas"), "sensor.sextant_cat_activity": { attributes: { day: [{ entity: "constructor" }] } } },
-    "sensor.sextant_cat_activity", "day", { christmas: {} }).map((r) => r.picture), [null]);
-  // An unavailable sensor that kept the tree spot is no Christmas.
-  const gone = { ...states("none"), "sensor.leela_sextant_pet_location": { state: "unavailable", attributes: { spot: "Morning Room Christmas Tree" } } };
-  assert.deepEqual(pics(gone), ["/l.jpg", "/f.jpg"]);
-
-  // The where card: an entry's holiday pictures beat its resting_picture; away, only the day counts.
-  const pet = (attrs, holiday = "none") => ({ "sensor.sextant_holiday": { state: holiday },
-    "sensor.p_sextant_pet_location": { state: "x", attributes: { kind: "spot", activity: "still", ...attrs } } });
-  const entry = [{ entity: "sensor.p_sextant_pet_location", christmas_picture: "/local/p-xmas.jpg", new_year_picture: "/local/p-ny.jpg", resting_picture: "/local/p-sleepy.jpg" }];
+test("holiday and away pictures are an add-on's: with none, an entry's are ignored and the rest of the chain stays", async () => {
+  const where = await import("../../custom_components/sextant/frontend/sextant-where.js");
+  assert.deepEqual(["HOLIDAY", "holidayPicture", "catBoard"].filter((name) => name in where), []);
+  delete globalThis.sextantAddons;
+  const at = "sensor.p_sextant_pet_location";
+  const entry = [{ entity: at, person: "person.p", christmas_picture: "/p-xmas.jpg", new_year_picture: "/p-ny.jpg", away_picture: "/p-away.jpg", resting_picture: "/p-sleepy.jpg" }];
+  const read = new Set();
+  const pet = (state, attrs, holiday) => new Proxy({ "sensor.sextant_holiday": { state: holiday }, "person.p": { attributes: { entity_picture: "/p.jpg" } }, [at]: { state, attributes: attrs } },
+    { get: (t, k) => { read.add(k); return t[k]; } });
   const T = 1_000_000;
-  assert.equal(whereRows(pet({ spot: "Morning Room Christmas Tree" }), entry, T)[0].picture, "/local/p-xmas.jpg");
-  assert.equal(whereRows(pet({ spot: "Couch" }), entry, T)[0].picture, "/local/p-sleepy.jpg");
-  assert.equal(whereRows(pet({ spot: "Couch" }, "christmas"), entry, T)[0].picture, "/local/p-xmas.jpg");
-  assert.equal(whereRows(pet({ spot: "Morning Room Christmas Tree" }, "new_year"), entry, T)[0].picture, "/local/p-ny.jpg");
-  assert.equal(whereRows(pet({ kind: "zone", presence: "away", spot: "Morning Room Christmas Tree" }), entry, T)[0].picture, null);
-  assert.equal(whereRows(pet({ kind: "zone", presence: "away" }, "new_year"), entry, T)[0].picture, "/local/p-ny.jpg");
-  const stale = { "sensor.p_sextant_pet_location": { state: "unavailable", attributes: { spot: "Morning Room Christmas Tree" } } };
-  assert.notEqual(whereRows(stale, entry, T)[0].picture, "/local/p-xmas.jpg");
-});
-
-test("away pictures: shown while away, over Christmas and resting, under New Year; not while unavailable", async () => {
-  const { catBoard, holidayPicture } = await import("../../custom_components/sextant/frontend/sextant-where.js");
-  assert.equal(holidayPicture("christmas", "Couch", "/ny", "/xm", "/aw"), "/aw");
-  assert.equal(holidayPicture("new_year", null, "/ny", "/xm", "/aw"), "/ny");
-  assert.equal(holidayPicture("new_year", null, null, "/xm", "/aw"), "/aw");
-  assert.equal(holidayPicture("none", "Couch", "/ny", "/xm", null), null);
-
-  const T = 1_000_000, loc = "sensor.p_sextant_pet_location";
-  const pet = (state, attrs, holiday = "none") => ({ "sensor.sextant_holiday": { state: holiday }, [loc]: { state, attributes: attrs } });
-  const entry = [{ entity: loc, away_picture: "/local/p-away.jpg", christmas_picture: "/local/p-xmas.jpg", new_year_picture: "/local/p-ny.jpg", resting_picture: "/local/p-sleepy.jpg" }];
-  const gone = { kind: "zone", presence: "away", source: "none" };   // a collar nobody hears
-  assert.equal(whereRows(pet("away", gone), entry, T)[0].picture, "/local/p-away.jpg");
-  assert.equal(whereRows(pet("away", gone, "christmas"), entry, T)[0].picture, "/local/p-away.jpg");
-  assert.equal(whereRows(pet("away", gone, "new_year"), entry, T)[0].picture, "/local/p-ny.jpg");
-  assert.equal(whereRows(pet("Couch", { kind: "spot", spot: "Couch", activity: "still" }), entry, T)[0].picture, "/local/p-sleepy.jpg");   // home: never
-  assert.equal(whereRows(pet("Outside", { kind: "outside" }), entry, T)[0].picture, null);   // in the garden is not away
-  assert.notEqual(whereRows(pet("unavailable", gone), entry, T)[0].picture, "/local/p-away.jpg");   // a restart is not away
-  assert.notEqual(whereRows(pet("unknown", gone), entry, T)[0].picture, "/local/p-away.jpg");       // nor a sensor that kept its last attributes
-  assert.equal(whereRows(pet("away", { ...gone, activity: "still" }), entry, T)[0].picture, "/local/p-away.jpg");   // over the resting picture
-  assert.equal(whereRows(pet("away", { presence: "away" }), entry, T)[0].picture, "/local/p-away.jpg");   // either attribute alone
-  assert.equal(whereRows(pet("Work", { kind: "zone", zone: "work" }), entry, T)[0].picture, "/local/p-away.jpg");
-  // A person's entry works the same way, over the person's photo.
-  const human = { "person.q": { attributes: { entity_picture: "/q.jpg" } }, "sensor.q_sextant_person_location": { state: "away", attributes: gone } };
-  assert.equal(whereRows(human, [{ entity: "sensor.q_sextant_person_location", person: "person.q", away_picture: "/q-away.jpg" }], T)[0].picture, "/q-away.jpg");
-  assert.equal(whereRows(human, [{ entity: "sensor.q_sextant_person_location", person: "person.q" }], T)[0].picture, "/q.jpg");
-  assert.equal(whereRows(pet("away", gone), [{ entity: loc }], T)[0].picture, null);   // no away picture: as before
-
-  const board = (state, attrs, holiday = "none", pictures = { away: { p: "/pa.jpg" }, christmas: { p: "/px.jpg" }, new_year: { p: "/pn.jpg" } }) => catBoard({
-    "sensor.sextant_holiday": { state: holiday }, "person.p": { attributes: { entity_picture: "/p.jpg" } }, [loc]: { state, attributes: attrs },
-    "sensor.sextant_cat_activity": { attributes: { day: [{ entity: "p", points: 1 }] } },
-  }, "sensor.sextant_cat_activity", "day", pictures)[0].picture;
-  assert.equal(board("away", gone), "/pa.jpg");
-  assert.equal(board("away", gone, "christmas"), "/pa.jpg");
-  assert.equal(board("away", gone, "new_year"), "/pn.jpg");
-  assert.equal(board("Couch", { kind: "spot", spot: "Couch" }), "/p.jpg");
-  assert.equal(board("unavailable", gone), "/p.jpg");
-  assert.equal(board("unknown", gone), "/p.jpg");
-  assert.equal(board("Outside", { kind: "outside", presence: "away" }), "/p.jpg");   // outside is home, as on the where card
-  assert.equal(whereRows(pet("Outside", { kind: "outside", presence: "away" }), entry, T)[0].picture, null);
-  assert.equal(board("away", { presence: "away" }), "/pa.jpg");
-  assert.equal(board("Vet", { kind: "zone", zone: "vet" }), "/pa.jpg");
-  assert.equal(board("away", gone, "none", { away: {} }), "/p.jpg");   // no picture for this cat
+  assert.equal(whereRows(pet("Couch", { kind: "spot", spot: "Couch", activity: "still" }, "christmas"), entry, T)[0].picture, "/p-sleepy.jpg");
+  assert.equal(whereRows(pet("Tree", { kind: "spot", spot: "Morning Room Christmas Tree" }, "new_year"), entry, T)[0].picture, "/p.jpg");
+  assert.equal(whereRows(pet("away", { kind: "zone", presence: "away", source: "none" }, "new_year"), entry, T)[0].picture, "/p.jpg");
+  assert.ok(!read.has("sensor.sextant_holiday"), "nor is the add-on's sensor read");
 });
 
 test("daySpans: a dog's day by place, a dash indoors between trips out is one trip", async () => {
