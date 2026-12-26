@@ -5052,25 +5052,27 @@ _proxy_names = {}     # address -> Bermuda's name for it, refreshed with the ide
 def _publish_nearest_proxy(hass, eids):
     """The thing's nearest placed proxy, by the name Bermuda's Nearest Scanner gives it."""
     thing = eids["entity"]
-    placed, heard = {}, {}   # proxy -> its slug; and its nearest reading (it may be placed on two floors)
+    last, heard_at = _nearest_proxy.get(thing, (None, 0.0))
+    slugs, heard = {}, {}   # a heard proxy, and the held one while it is placed -> its slug; a heard one -> its nearest reading
     for floor in eids["data"]["floor"]:
         for r in floor["receivers"]:
             key = r.get("address") or r["entity_id"]
-            placed[key] = r["entity_id"]
-            if "distance" in r and (key not in heard or r["distance"] < heard[key]):
-                heard[key] = r["distance"]
+            if "distance" in r:   # it may be placed on two floors
+                if key not in heard or r["distance"] < heard[key]:
+                    heard[key], slugs[key] = r["distance"], r["entity_id"]
+            elif key == last and _placed(r):
+                slugs.setdefault(key, r["entity_id"])
     name = "unknown"
     if heard:
         now, secs = time.monotonic(), _tuning(eids["data"], "nearest_proxy_secs")
         best = min(heard, key=heard.get)
-        last, heard_at = _nearest_proxy.get(thing, (None, now))
         if last in heard:
             heard_at = now
             if heard[best] > heard[last] * NEAREST_PROXY_SHARE:
                 best = last
         challenge = None
         # Unheard it is held too: a thing misses a cycle at its nearest proxy often. Not for longer than the hold.
-        if best != last and last in placed and now - heard_at < secs:
+        if best != last and last in slugs and now - heard_at < secs:
             challenge = _nearest_proxy_challenge.get(thing)
             unbroken = challenge and challenge[0] == best and now - challenge[2] <= NEAREST_PROXY_GAP_S
             challenge = (best, challenge[1] if unbroken else now, now)
@@ -5080,7 +5082,7 @@ def _publish_nearest_proxy(hass, eids):
                 best = last
         _nearest_proxy_challenge[thing] = challenge
         _nearest_proxy[thing] = (best, heard_at if best == last else now)
-        name = _proxy_names.get(best.lower()) or placed[best]
+        name = _proxy_names.get(best.lower()) or slugs[best]
     else:
         _nearest_proxy.pop(thing, None)
         _nearest_proxy_challenge.pop(thing, None)

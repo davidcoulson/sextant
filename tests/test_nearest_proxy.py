@@ -50,8 +50,9 @@ def _held(monkeypatch, secs=None):
         monkeypatch.setattr(core, table, {})
     tuning = {} if secs is None else {"nearest_proxy_secs": secs}
 
-    def cycle(t, until=None, placed=("hall", "porch", "shed"), **metres):   # the placed ones it does not name are not heard
-        receivers = [{"entity_id": s} for s in placed if s not in metres] + [{"entity_id": s, "distance": d} for s, d in metres.items()]
+    def cycle(t, until=None, placed=("hall", "porch", "shed"), rows=(), **metres):   # the placed ones it does not name are not heard
+        receivers = [{"entity_id": s, "cords": {"x": 1, "y": 1}} for s in placed if s not in metres] \
+            + [{"entity_id": s, "distance": d} for s, d in metres.items()] + list(rows)
         for at in [t] if until is None else [*range(t, until, 4), until]:
             monkeypatch.setattr(core.time, "monotonic", lambda: 1000.0 + at)
             core._publish_nearest_proxy(None, {"entity": "cat", "data": {"floor": [{"receivers": receivers}], "tuning": tuning}})
@@ -108,6 +109,24 @@ def test_the_held_proxy_no_longer_placed_switches_at_once(monkeypatch):
     cycle = _held(monkeypatch)
     cycle(0, hall=2.0)
     assert cycle(4, placed=(), porch=5.0) == "porch"
+    assert cycle(8, placed=(), rows=[{"entity_id": "porch"}], shed=5.0) == "shed"    # its row stays, without a place
+
+
+def test_a_challenge_goes_on_while_the_held_proxy_is_unheard(monkeypatch):
+    cycle = _held(monkeypatch)
+    cycle(-1, hall=2.0)
+    cycle(0, until=59, hall=2.0, porch=1.4)
+    assert cycle(60, until=119, porch=1.4) == "hall"
+    assert cycle(120, porch=1.4) == "porch"
+    assert cycle(124, until=239, hall=2.0) == "porch"    # held from its own last reading
+    assert cycle(240, hall=2.0) == "hall"
+
+
+def test_the_name_is_that_of_the_nearer_placement(monkeypatch):
+    cycle = _held(monkeypatch)
+    old = {"entity_id": "old", "address": "aa", "cords": {"x": 1, "y": 1}}
+    assert cycle(0, rows=[{"entity_id": "new", "address": "aa", "distance": 1.0}, {**old, "distance": 3.0}]) == "new"
+    assert cycle(4, rows=[{"entity_id": "new", "address": "aa", "distance": 1.0}, old]) == "new"
 
 
 def test_the_pick_after_a_silence_is_a_first_pick(monkeypatch):
@@ -124,6 +143,7 @@ def test_no_hold_at_zero(monkeypatch):
     assert cycle(0, hall=2.0) == "hall"
     assert cycle(1, hall=2.0, porch=1.7) == "hall"
     assert cycle(2, hall=2.0, porch=1.5) == "porch"
+    assert cycle(3, hall=2.0) == "hall"
 
 
 def test_a_thing_gone_quiet_reads_unknown(monkeypatch):
@@ -131,7 +151,7 @@ def test_a_thing_gone_quiet_reads_unknown(monkeypatch):
     monkeypatch.setattr(core, "update_sextant_sensor_state", lambda h, e, s, a=None: said.__setitem__(e, s))
     monkeypatch.setattr(core, "get_layout", lambda h: {"floor": []})
     monkeypatch.setattr(core, "apitricords", [{"ent": "cat", "updated": time.time() - 10_000}])
-    monkeypatch.setattr(core, "_nearest_proxy", {"cat": "aa"})
+    monkeypatch.setattr(core, "_nearest_proxy", {"cat": ("aa", 0.0)})
     monkeypatch.setattr(core, "_nearest_proxy_challenge", {"cat": ("bb", 0.0, 0.0)})
     asyncio.run(core.prune_stale_positions(make_hass()))
     assert said["sensor.cat_sextant_nearest_proxy"] == "unknown" and "cat" not in core._nearest_proxy
