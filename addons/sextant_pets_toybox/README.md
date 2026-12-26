@@ -139,13 +139,14 @@ day. The cat board and where card show their holiday pictures by it.
   takes it over, but the cards read `sensor.sextant_holiday` and
   `sensor.sextant_cat_activity`. Rename it back, or the holiday pictures and
   the cat board stop.
-- **Disabling Toybox stops both sensors** until you enable it again or remove
-  it. Sextant does not run them while Toybox is only disabled.
+- **Disabling Toybox stops both sensors** until you enable it again. Disabling
+  it does not hand them to Sextant.
 
 ## Removing
 
 1. Under Settings > Devices & services, delete the **Sextant Pets Toybox**
-   entry. That gives the two sensors back to Sextant, with their history.
+   entry. A Sextant that still has the two sensors takes them back, with their
+   history. A newer Sextant does not have them, so they stop.
 2. Then remove the download in the Marketplace, and restart Home Assistant.
 
 Disabling the entry is not removing it: the sensors stay with Toybox, and are
