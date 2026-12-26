@@ -172,3 +172,20 @@ def test_the_replay_takes_cross_over_from_the_logs_own_settings_not_todays_layou
     assert [r["crossed"] for r in rows] == [None, None, None, False]
     assert "may have been" in replay.compare(sextant, was, rows, {"zone_switch_secs": 120})["note"]
     assert "note" not in replay.compare(sextant, LAYOUT, rows, {"zone_switch_secs": 120})
+
+
+def test_the_cross_over_note_needs_the_room_hysteresis_the_elector_needed():
+    """CodeRabbit on PR 452: with zone_hysteresis off the elector never acted, whatever zone_cross_secs said."""
+    lay = {"tuning": {"zone_cross_secs": 4}, "thing_classes": {"phone": "phone"}}
+    row = {"ent": "phone", "cross": None}
+    assert replay.cross_was_on(lay, row) is True      # on unless switched off
+    assert replay.cross_was_on({**lay, "tuning": {"zone_cross_secs": 4, "zone_hysteresis": False}}, row) is False
+
+
+def test_a_settings_line_that_is_no_dict_does_not_stop_the_log(tmp_path):
+    t0 = 1795000000.0
+    row = {"t": t0 + 1, "ent": "phone", "floor": "F", "cords": [150, 150], "zone_raw": "A", "zone": "A", "cross": None}
+    lines = [{"t": t0, "settings": 5}, row]
+    (tmp_path / sextant.election_log.file_for(t0)).write_text("".join(json.dumps(line) + "\n" for line in lines))
+    assert [r["crossed"] for r in replay.load_rows(str(tmp_path), 6, now=t0 + 600)] == [None]
+    assert list(replay.resolve_rows(sextant, lines)) == []

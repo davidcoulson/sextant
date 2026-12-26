@@ -4,19 +4,21 @@ import gzip
 import importlib.util
 import json
 import math
+import random
 import re
 import stat
 import sys
 import threading
+import tracemalloc
 import types
-import weakref
-from collections import deque
+from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
 import sextant  # noqa: F401 - its import registers the readers
-from sextant import bermuda_source, cycle_log, world
+from sextant import bermuda_source, const, cycle_log, world
 
 import test_bermuda_source as fake_bermuda
 
@@ -33,6 +35,12 @@ needs_zstd = pytest.mark.skipif(cycle_log.zstd is None, reason="format 2 needs P
 def format_1(monkeypatch):
     """What a Python without zstd writes."""
     monkeypatch.setattr(cycle_log, "zstd", None)
+
+
+@pytest.fixture(autouse=True)
+def made_up_readers(monkeypatch):
+    """The headers here hold no list of readers, and some of the readers are made up."""
+    monkeypatch.setattr(cycle_log, "_READERS_BEFORE", cycle_log._READERS_BEFORE | {"big", "never", "room", "sum"})
 
 
 def recording(tmp_path, *, secrets=(), until=_START + 86400, max_mb=100, on_close=None, header=None):
@@ -232,6 +240,50 @@ def test_a_unique_id_shaped_like_a_mac_is_learned_too(tmp_path):
     rec.read(1, "bermuda.async_get_tracked_devices", (), {_MAC: {"slug": "tag", "unique_id": _MAC}})
     rec.flush()
     assert_absent(tmp_path, _MAC)
+
+
+_BEACON = f"{_OTHER_ID}_101_20202"   # an iBeacon as Bermuda writes it: UUID, major and minor
+_DASHED = f"{_OTHER_ID[:8]}-{_OTHER_ID[8:12]}-{_OTHER_ID[12:16]}-{_OTHER_ID[16:20]}-{_OTHER_ID[20:]}".upper()
+
+
+@pytest.mark.parametrize("form", [_BEACON, _BEACON.upper(), f"{_DASHED}_101_20202", f"{_DASHED} 101 20202"])
+@pytest.mark.parametrize("name, value", [
+    ("bermuda.async_get_tracked_devices", lambda form: {_MAC: {"name": "Tag", "slug": form, "unique_id": _MAC}}),
+    ("bermuda.async_get_tracked_devices", lambda form: {_MAC: {"name": form, "slug": "tag", "unique_id": _MAC}}),
+    ("bermuda.async_get_findmy_accessories", lambda form: [{"address": _MAC, "name": form, "current_source": None}]),
+    ("store.layout", lambda form: {"thing_ids": {form: _MAC}}),
+    ("store.layout", lambda form: {"thing_names": {"tag": form}}),
+    ("store.layout", lambda form: {"thing_classes": {form: "pet"}, "floor": [{"zones": []}]}),
+])
+def test_a_beacon_id_that_a_thing_is_named_after_is_learned_though_its_id_is_another(tmp_path, name, value, form):
+    """A tag whose iBeacon numbers were changed keeps the slug and the name it got from the old ones."""
+    rec = recording(tmp_path)
+    rec.read(1, "state", (f"sensor.{_BEACON}_sextant_room",), {"s": "Kitchen"})   # queued before anything is known
+    rec.read(1, name, (), value(form))
+    rec.read(1, "state", (f"device_tracker.{_BEACON}_bermuda_tracker",), {"s": "home", "a": {"uuid": _DASHED}})
+    rec.flush()
+    assert_absent(tmp_path, _OTHER_ID)
+    reads = [line["a"]["__t"][0] for line in lines(tmp_path) if line["n"] == "state"]
+    stand_in = re.fullmatch(r"sensor\.(h_[0-9a-f]{16})_sextant_room", reads[0])[1]
+    assert reads[1] == f"device_tracker.{stand_in}_bermuda_tracker", "whole, and the same everywhere"
+
+
+@pytest.mark.parametrize("name, value", [
+    ("bermuda.async_get_tracked_devices", {_MAC: {"name": f"Private BLE Device {_OTHER_ID}", "slug": f"tag_{_OTHER_ID}", "unique_id": _MAC}}),
+    ("store.layout", {"thing_names": {f"tag_{_OTHER_ID}": "Tag"}}),
+])
+def test_a_bare_key_or_uuid_in_a_name_is_learned(tmp_path, name, value):
+    rec = recording(tmp_path)
+    rec.read(1, name, (), value)
+    rec.flush()
+    assert_absent(tmp_path, _OTHER_ID)
+
+
+def test_home_assistants_own_id_of_a_radar_is_not_taken_for_a_things(tmp_path):
+    rec = recording(tmp_path)
+    rec.layout(1, {"floor": [{"radars": [{"device_id": _OTHER_ID}]}]})
+    rec.flush()
+    assert _OTHER_ID in all_text(tmp_path)
 
 
 def test_ids_are_learned_from_a_layout_line(tmp_path):
@@ -520,16 +572,267 @@ def test_the_reader_gives_the_first_answer_of_the_tick_then_the_last_known_then_
     assert dict(r.misses) == {("state", y): 1}
 
 
-def test_an_answer_in_a_later_segment_than_its_tick_is_known_to_later_ticks(tmp_path):
+def test_a_ticks_reads_in_the_next_file_are_found(tmp_path):
     rec = recording(tmp_path)
+    x = ("sensor.x",)
     rec.tick(1, "cycle", _START, 0.0)
+    rec.read(1, "state", x, "old")
+    rec.tick(2, "cycle", _START + 3599, 1.0)   # still at work when the hour ends
     rec.flush()
-    rec.tick(2, "cycle", _START + 3700, 1.0)
-    rec.read(1, "state", ("sensor.x",), "late")
-    rec.tick(3, "cycle", _START + 3701, 2.0)
+    rec.push(3, "exit_door", (), _START + 3601, 2.0)
+    rec.read(3, "state", x, "new")
+    rec.read(2, "state", x, "new")
+    rec.tick(4, "cycle", _START + 3602, 3.0)
+    rec.flush()
+    files = sorted((tmp_path / "rec").glob("*.jsonl.*"))
+    assert [[line["i"] for line in map(json.loads, unpacked(p).splitlines()) if line["k"] == "read"] for p in files] == [[1], [3, 2]]
+    r = reader(tmp_path)
+    assert [r.answer(line["i"], "state", x, None) for line in r.ticks()] == ["old", "new", "new", "new"] and not r.misses
+
+
+def test_a_read_only_an_earlier_tick_still_at_work_answers_is_borrowed(tmp_path):
+    """In the house tick 2 began while tick 1 was at work, and did not ask for x. Replayed after the whole of tick 1 the
+    engine may ask: it gets what tick 1 read after tick 2 began, counted as borrowed and not as a miss."""
+    rec = recording(tmp_path)
+    x, y = ("sensor.x",), ("sensor.y",)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.tick(2, "radar", _START + 1, 1.0)
+    rec.read(1, "state", x, "on")
+    rec.read(None, "state", y, "outside every tick")
+    rec.tick(3, "radar", _START + 2, 2.0)
+    rec.read(3, "state", y, "from a tick that began later")
+    rec.read(1, "state", ("sensor.z",), "on")   # so that tick 3's line has been read when the first two ask for y
+    rec.close()
     rec.flush()
     r = reader(tmp_path)
-    assert [r.answer(line["i"], "state", ("sensor.x",), None) for line in r.ticks()] == [None, None, "late"]
+    assert [(r.answer(line["i"], "state", x, None), r.answer(line["i"], "state", y, None)) for line in r.ticks()] == [
+        ("on", None), ("on", None), ("on", "from a tick that began later")]
+    assert dict(r.borrowed) == {("state", x): 1}   # tick 2's; tick 1 has its own, and tick 3 the one before it
+    assert dict(r.misses) == {("state", y): 2}
+
+
+@pytest.mark.parametrize("read, answers, misses, borrowed", [("B", None, 1, 0), ("A", "A", 0, 1)])
+def test_a_tick_whose_late_line_says_what_it_read_does_not_borrow_something_else(tmp_path, read, answers, misses, borrowed):
+    rec = recording(tmp_path)
+    x = ("sensor.x",)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.tick(2, "radar", _START, 0.0)
+    rec.read(1, "state", x, "A")
+    for i in range(3, 73):   # by the last of them the recorder has forgotten tick 2
+        rec.tick(i, "cycle", _START, 0.0)
+        rec.read(i, "state", x, "C")
+    rec.read(2, "state", x, read)
+    rec.close()
+    rec.flush()
+    r = reader(tmp_path)
+    asked = {line["i"]: r.answer(line["i"], "state", x, None) for line in r.ticks() if line["i"] == 2}
+    assert '"late":2' in all_text(tmp_path)
+    assert (asked, r.misses.total(), r.borrowed.total()) == ({2: answers}, misses, borrowed)
+
+
+def test_a_late_line_in_a_later_file_counts_the_miss(tmp_path):
+    rec = recording(tmp_path)
+    x = ("x",)
+    for i in range(1, 73):   # by the last of them the recorder has forgotten tick 2
+        rec.tick(i, "cycle", _START, 0.0)
+        if i != 2:   # it asked, and was known to have what tick 1 had: no line
+            rec.read(i, "room", x, "A")
+    rec.flush()
+    rec.tick(73, "cycle", _START + 3600, 0.0)
+    rec.flush()
+    rec.tick(74, "cycle", _START + 7200, 0.0)
+    rec.read(2, "room", x, "B")
+    rec.tick(75, "cycle", _START + 7201, 0.0)
+    rec.flush()
+    files = sorted((tmp_path / "rec").glob("*.jsonl.*"))
+    assert len(files) == 3 and '"late":2' in unpacked(files[2]) and "late" not in unpacked(files[0]) + unpacked(files[1])
+    r = reader(tmp_path)
+    assert [r.answer(line["i"], "room", x, None) for line in r.ticks()] == ["A"] * 74 + ["B"]
+    assert dict(r.misses) == {("room", x): 1}   # tick 2 had A or B, and the recording cannot tell
+
+
+def test_the_reader_never_holds_a_whole_file(tmp_path):
+    rec = recording(tmp_path)
+    for i in range(1, 201):
+        rec.tick(i, "cycle", _START + i, 0.0)
+        rec.read(i, "big", (), cycle_log.Ready({"readings": f"{i:06d}" * 40_000}))   # 240 KB, and no two alike
+        rec.layout(i, {"floor": [i]})
+        rec.published({"t": _START + i, "e": "sensor.socks", "s": "Kitchen"})
+        rec.flush()
+    rec.close()
+    rec.flush()
+    size = len(all_text(tmp_path))
+    r = reader(tmp_path)
+    tracemalloc.start()
+    try:
+        assert [len(r.answer(line["i"], "big", (), None)["readings"]) for line in r.ticks()] == [240_000] * 200
+        assert r.layout_at(200) == {"floor": [200]} and sum(1 for _line in r.published()) == 200
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(list((tmp_path / "rec").glob("*.jsonl.*"))) == 1 and size > 48_000_000 > 10 * peak
+
+
+class ReaderBefore:
+    """The reader as it was while it loaded each file whole. Where no tick reads on into the next file it was right,
+    and there the one that streams must answer as it did."""
+
+    def __init__(self, folder):
+        self._folder = folder
+        self.misses = Counter()
+        self._inside, self._late, self._before, self._layouts = {}, {}, {}, None
+
+    def _segments(self):
+        return sorted(p.name for p in self._folder.glob("*.jsonl.*"))
+
+    def _lines(self, name):
+        with (gzip if name.endswith(".gz") else cycle_log.zstd).open(self._folder / name, "rt", encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def ticks(self):
+        self._before = {}
+        written = {}
+        for name in self._segments():
+            self._inside, self._late = {}, {}
+            yield from self._ticks_of(name, written)
+
+    def _ticks_of(self, name, written):
+        lines = self._lines(name)
+        for line in lines:
+            if line["k"] == "read":
+                key = line["key"] = cycle_log._dumps([line["n"], line["a"]])
+                if line["v"] == {"same": True}:
+                    if key not in written:
+                        line["k"] = "lost"
+                        self._miss(line["n"], cycle_log.decode(line["a"]))
+                        continue
+                    line["v"] = written[key]
+                written[key] = line["v"]
+                if "late" in line:
+                    self._late.setdefault((line["late"], key), []).append(line["v"])
+                else:
+                    self._inside.setdefault((line["i"], key), line["v"])
+        for line in lines:
+            if line["k"] == "read":
+                self._before[line["key"]] = line["v"]
+            elif line["k"] == "tick":
+                yield line
+            elif line["k"] == "push":
+                yield {**line, "a": cycle_log.decode(line["a"])}
+
+    def _miss(self, name, args):
+        try:
+            self.misses[name, args] += 1
+        except TypeError:
+            self.misses[name, repr(args)] += 1
+
+    def answer(self, i, name, args, default):
+        key = cycle_log._dumps([name, cycle_log.encode(args)])
+        if (i, key) in self._inside:
+            return cycle_log.decode(self._inside[i, key])
+        if key in self._before:
+            if any(cycle_log._dumps(v) != cycle_log._dumps(self._before[key]) for v in self._late.get((i, key), ())):
+                self._miss(name, args)
+            return cycle_log.decode(self._before[key])
+        self._miss(name, args)
+        return default
+
+    def layout_at(self, i):
+        if self._layouts is None:
+            self._layouts = [(line["i"], line["v"]) for name in self._segments() for line in self._lines(name) if line["k"] == "layout"]
+        return next((cycle_log.decode(v) for at, v in reversed(self._layouts) if at <= i), None)
+
+    def published(self):
+        for name in self._segments():
+            yield from ({k: cycle_log.decode(v) for k, v in line.items()} for line in self._lines(name) if line["k"] == "pub")
+
+
+_ASKED = [("state", ("sensor.0",)), ("state", ("sensor.1",)), ("state", ("sensor.2",)), ("room", ("x", 1)), ("big", ())]
+
+
+def random_recording(folder, seed) -> int:
+    """Three hours of ticks and pushes and what they read, none of it in a later file than its tick. Gives the last number."""
+    rng = random.Random(seed)
+    rec = recording(folder)
+    i = 0
+    for hour in range(3):
+        first, t = i + 1, _START + 3600 * hour
+        for _ in range(rng.randrange(40, 140)):   # the recorder forgets what a tick has read once 64 newer ones have read
+            i, t = i + 1, t + 1
+            if rng.random() < 0.7:
+                rec.tick(i, "cycle", t, float(i))
+            else:
+                rec.push(i, "exit_door", (f"lock.{rng.randrange(3)}", "on"), t, float(i))
+            for _ in range(rng.randrange(5)):
+                name, args = rng.choice(_ASKED)
+                value = rng.choice([None, "on", 1.5, ["a", ("b", 2)], {"s": "off", "a": {"n": rng.randrange(3)}}])
+                if name == "big":
+                    value = cycle_log.Ready({"phone|a": {"distance": rng.randrange(3)}, "tag|b": None})
+                # Read by the tick itself, by one it interrupted, by any of this hour (many long forgotten), or by nobody.
+                rec.read(rng.choice([i, i, max(first, i - rng.randrange(4)), rng.randrange(first, i + 1), None]), name, args, value)
+            if rng.random() < 0.1:
+                rec.layout(i, {"floor": [i]})
+                rec.published({"t": t, "e": "sensor.socks", "s": rng.choice(["Kitchen", "Office"])})
+            if rng.random() < 0.3:
+                rec.flush()
+        rec.flush()
+    rec.close()
+    rec.flush()
+    return i
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_the_streaming_reader_answers_like_the_old_one(tmp_path, monkeypatch, fallback):
+    if fallback:
+        monkeypatch.setattr(cycle_log, "zstd", None)
+    asked = _ASKED + [("state", ("sensor.never",)), ("never", ())]
+    late = 0
+    for seed in range(12):
+        last = random_recording(tmp_path / str(seed), seed)
+        late += sum("late" in line for line in lines(tmp_path / str(seed)))
+        seen = []
+        for r in (ReaderBefore(tmp_path / str(seed) / "rec"), reader(tmp_path / str(seed))):
+            answers = [(line, [r.answer(line["i"], name, args, "default") for name, args in asked]) for line in r.ticks()]
+            seen.append((answers, r.misses, [r.layout_at(i) for i in range(last + 2)], list(r.published())))
+        (old, old_misses, *old_rest), (new, new_misses, *new_rest) = seen
+        # They differ only where the new one borrows the answer of a tick still at work, which the old one counted as a miss.
+        differ = [was for (_line, a), (_line, b) in zip(old, new, strict=True) for was, now in zip(a, b) if was != now]
+        assert differ == ["default"] * sum(r.borrowed.values()) and old_misses == new_misses + r.borrowed
+        assert [line for line, _a in old] == [line for line, _a in new] and old_rest == new_rest
+        assert len(old) == last and len(old_misses) > 2
+    assert late > 20   # lines of ticks that read on after the recorder had forgotten them
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_every_tick_gets_its_live_answer_wherever_the_file_change_falls(tmp_path, monkeypatch, fallback):
+    """Ticks under way together, written in parts by flushes that stop anywhere, in hours that end anywhere. The reader
+    that forgot a tick's answers at each file change (ReaderBefore) gave some of these an older answer, or none."""
+    if fallback:
+        monkeypatch.setattr(cycle_log, "zstd", None)
+    keys, files, wrong_before = [("x",), ("y",)], 0, 0
+    for seed in range(150):
+        rng, folder = random.Random(seed), tmp_path / str(seed)
+        rec, live, i, t = recording(folder), {}, 0, _START
+        for _ in range(rng.randrange(10, 60)):
+            do = rng.random()
+            if do < 0.3:
+                i, t = i + 1, t + rng.choice([1, 1, 1, 3600])
+                rec.tick(i, "cycle", t, float(i))
+            elif do < 0.85 and i:
+                asker, key, value = max(1, i - rng.choice([0, 0, 0, 1, 2])), rng.choice(keys), rng.choice(["A", "A", "B", None])
+                live.setdefault((asker, key), value)   # a tick stands on the first answer it had
+                rec.read(asker, "state", key, value)
+            else:
+                rec.flush(rng.choice([None, rec.queued - 1]))
+        rec.close()
+        rec.flush()
+        files += len(list((folder / "rec").glob("*.jsonl.*")))
+        r, before = reader(folder), ReaderBefore(folder / "rec")
+        asked = [{(line["i"], key): r.answer(line["i"], "state", key, "default") for line in r.ticks() for key in keys
+                  if (line["i"], key) in live} for r in (r, before)]   # what each tick asked in the house, and no more
+        assert asked[0] == live and not r.misses, seed
+        wrong_before += sum(asked[1][at] != live[at] for at in live)
+    assert files > 300 and wrong_before > 10, (files, wrong_before)
 
 
 def write_segment(tmp_path, number, *rows):
@@ -556,36 +859,6 @@ def test_a_same_line_without_its_answer_is_a_miss_and_the_rest_is_read(tmp_path)
     assert r.answer(2, "state", ("x",), None) == "on"
 
 
-@pytest.mark.parametrize("walk", ["ticks", "published", "layout_at"])
-def test_a_segment_is_let_go_before_the_next_is_loaded(tmp_path, monkeypatch, walk):
-    for n in range(4):
-        write_segment(tmp_path, n, {"k": "tick", "i": n, "n": "cycle", "t": _START, "m": 0.0},
-                      {"k": "read", "i": n, "n": "state", "a": {"__t": ["x"]}, "v": n},
-                      {"k": "layout", "i": n, "v": {}}, {"k": "pub", "t": _START})
-    r = reader(tmp_path)
-    made, alive_at_open = [], []
-
-    class Line(dict):   # a plain dictionary takes no weak reference
-        pass
-
-    def loads(text):
-        line = Line(json.loads(text))
-        made.append(weakref.ref(line))
-        return line
-
-    def opened(*args, **kwargs):
-        alive_at_open.append(sum(ref() is not None for ref in made))
-        return gzip.open(*args, **kwargs)
-
-    monkeypatch.setattr(cycle_log, "json", types.SimpleNamespace(loads=loads, dumps=json.dumps))
-    monkeypatch.setattr(cycle_log, "gzip", types.SimpleNamespace(open=opened, BadGzipFile=gzip.BadGzipFile))
-    if walk == "layout_at":
-        r.layout_at(3)
-    else:
-        deque(getattr(r, walk)(), maxlen=0)
-    assert len(made) == 16 and alive_at_open == [0, 0, 0, 0]
-
-
 def test_the_reader_gives_the_layout_of_a_tick_and_what_was_published(tmp_path):
     rec = recording(tmp_path)
     rec.tick(1, "cycle", _START, 0.0)
@@ -606,7 +879,53 @@ def test_a_segment_cut_short_gives_what_came_before_the_cut(tmp_path, format_1):
     rec.flush()
     path = tmp_path / "rec" / "0000.jsonl.gz"
     path.write_bytes(path.read_bytes() + gzip.compress(b'{"k":"tick","i":2}\n')[:-12])
-    assert [line["i"] for line in reader(tmp_path).ticks()] == [1]
+    r = reader(tmp_path)
+    assert [line["i"] for line in r.ticks()] == [1]
+    assert r.damaged == {"0000.jsonl.gz": 1} and r.missing == []
+    path.write_bytes(b"")
+    r = reader(tmp_path)
+    assert list(r.ticks()) == [] and r.damaged == {"0000.jsonl.gz": 0}, "gzip takes an empty file for a whole one"
+
+
+def test_the_reader_keeps_which_hours_are_lost(tmp_path):
+    rec = recording(tmp_path)
+    for i, hour in enumerate((0, 1, 2, 3, 6), 1):   # nothing was written in two of them: no tick is gone
+        rec.tick(i, "cycle", _START + 3600 * hour, 0.0)
+        rec.flush()   # never closed, as after a crash
+    r = reader(tmp_path)
+    assert len(list(r.ticks())) == 5 and r.damaged == {} and r.missing == []
+    for hour in (0, 2, 3):
+        (tmp_path / "rec" / f"{hour:04d}.jsonl.{_SUFFIX}").unlink()
+    r = reader(tmp_path)
+    assert [(line["what"], line["last"]) for line in r.damage()] == [(f"no file {n:04d}", False) for n in (0, 2, 3, 4, 5)]
+
+
+def test_ticks_that_are_gone_from_among_the_files_are_damage_too(tmp_path):
+    rec = recording(tmp_path)
+    for i in (7, 8, 12):   # the first number is no loss: an earlier recording may have had those before it
+        rec.tick(i, "cycle", _START + i, 0.0)
+    rec.close()
+    rec.flush()
+    assert reader(tmp_path).damage() == [{"what": "no tick 9 to 11", "lines": None, "last": False}]
+
+
+@needs_zstd
+def test_only_the_last_file_may_be_one_that_was_never_ended(tmp_path):
+    rec = recording(tmp_path)
+    first = tmp_path / "rec" / "0000.jsonl.zst"
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.flush()
+    open_still = first.read_bytes()
+    rec.tick(2, "cycle", _START + 1, 0.0)
+    rec.flush()
+    rec.tick(3, "cycle", _START + 3600, 0.0)
+    rec.flush()
+    first.write_bytes(open_still)   # cut between two flushes: all it holds can be read
+    r = reader(tmp_path)
+    assert [line["i"] for line in r.ticks()] == [1, 3] and r.damaged == {first.name: 1}
+    first.write_bytes(b"")
+    r = reader(tmp_path)
+    assert [line["i"] for line in r.ticks()] == [3] and r.damaged == {first.name: 0}
 
 
 def test_the_folders_size(tmp_path):
@@ -650,6 +969,17 @@ def test_an_id_is_found_with_any_few_separators(written, taught):
     assert re.sub(r"[^0-9a-z]", "", _DEVICE_ID.lower()) not in re.sub(r"[^0-9a-z]", "", json.dumps(out, ensure_ascii=False).lower())
 
 
+@pytest.mark.parametrize("between", ["\u2013", "\u00a0", "\u200b\u00b7", "\U0001f436", " \u2013 "])
+def test_a_character_json_escapes_between_two_of_an_id_is_a_separator(between):
+    out = cycle_log.Scrubber([_DEVICE_ID]).scrub(json.dumps({"note": between.join(_PAIRS)}))
+    assert re.fullmatch(r"h_[0-9a-f]{16}", json.loads(out)["note"])
+
+
+def test_an_id_after_a_backslash_and_a_u_is_no_escape():
+    scrubber = cycle_log.Scrubber(["1234" + _DEVICE_ID])
+    assert "1234a0" not in scrubber.scrub(json.dumps({"note": f"x\\u1234{_DEVICE_ID.lower()}"}))
+
+
 def test_an_id_is_not_put_together_from_two_values():
     line = json.dumps([_DEVICE_ID[:16], _DEVICE_ID[16:]])
     assert cycle_log.Scrubber([_DEVICE_ID]).scrub(line) == line
@@ -665,6 +995,53 @@ def test_an_id_in_a_name_bermuda_made_is_learned_from_the_line(tmp_path, name):
     rec.read(1, "entity_ids", ("sensor",), [name])
     rec.flush()
     assert_absent(tmp_path, _OTHER_ID)
+
+
+_OLD_BEACONS = [_BEACON, f"{_DASHED}_101_20202", f"{_DASHED} 101 20202", f"{_DASHED}:101:20202", f"{_DASHED.lower().replace('-', '_')}_101_20202",
+                f"aabbccddeeff {_DASHED}_101_20202", f"\u00e9{_BEACON}"]   # the last two: hex digits stand before it, in the line of JSON too
+
+
+@pytest.mark.parametrize("form", _OLD_BEACONS)
+@pytest.mark.parametrize("put", [
+    lambda rec, form: rec.published({"t": _START, "e": "sensor.x", "s": "on", "a": {"was": form}}),
+    lambda rec, form: rec.read(1, "state", (f"sensor.{form}_area",), {"s": "on"}),
+    lambda rec, form: rec.read(1, "tags.levels_now", (), cycle_log.Ready({form: 80})),
+])
+def test_an_old_beacon_id_that_no_answer_teaches_is_learned_from_the_line(tmp_path, put, form):
+    rec = recording(tmp_path)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.read(1, "state", ("sensor.first",), {"s": f"near {_DASHED}"})   # queued before the line that teaches it
+    put(rec, form)
+    rec.flush()
+    assert_absent(tmp_path, _OTHER_ID)
+
+
+@pytest.mark.parametrize("text", [_OTHER_ID, _DASHED, f"{_OTHER_ID}_101", f"sensor.{_OTHER_ID}_3_battery", f"{_OTHER_ID}_101_202020"])
+def test_as_many_hex_digits_without_major_and_minor_stay(tmp_path, text):
+    """Home Assistant's own ids look the same."""
+    rec = recording(tmp_path)
+    rec.read(1, "state", ("sensor.x",), {"s": text})
+    rec.flush()
+    assert text in all_text(tmp_path)
+
+
+def test_the_probes_beacon_is_not_taken_for_a_things(tmp_path):
+    """The engine knows it by its UUID (ws.py), and it follows nobody."""
+    assert cycle_log._PROBE_BEACON == const.PROBE_BEACON_UUID
+    uuid = const.PROBE_BEACON_UUID
+    forms = [f"{uuid}_1_2", f"{uuid[:8]}-{uuid[8:12]}-{uuid[12:16]}-{uuid[16:20]}-{uuid[20:]}_1_2".upper()]
+    rec = recording(tmp_path)
+    rec.read(1, "state", ("sensor.x",), {"s": "on", "a": {"seen": forms}})
+    rec.flush()
+    assert lines(tmp_path)[0]["v"]["a"]["seen"] == forms
+
+
+def test_an_error_while_looking_for_a_beacon_does_not_reach_the_engine(tmp_path, monkeypatch):
+    rec = recording(tmp_path)
+    monkeypatch.setattr(cycle_log, "_beacon_ids", lambda _text: 1 / 0)
+    rec.tick(1, "cycle", _START, 0.0)
+    rec.flush()
+    assert rec.closed == "error"
 
 
 def test_an_answer_is_recorded_once_a_tick(tmp_path, format_1):
@@ -748,19 +1125,19 @@ def fill(rec):
     rec.tick(1, "cycle", _START, 0.0)
     rec.layout(1, {"floor": [1]})
     rec.read(1, "state", ("sensor.x",), {"s": "on"})
-    rec.read(1, "big", (), cycle_log.Ready(big))
+    rec.read(1, "zones", (), cycle_log.Ready(big))
     rec.published({"t": _START, "ev": "sextant_moved", "d": {"to": "Office"}})
     rec.flush()
     rec.push(2, "exit_door", ("lock.front",), _START + 1, 1.0)
     rec.read(2, "state", ("sensor.x",), {"s": "on"})
     rec.tick(3, "cycle", _START + 2, 2.0)
-    rec.read(3, "big", (), cycle_log.Ready(dict(big)))
+    rec.read(3, "zones", (), cycle_log.Ready(dict(big)))
     rec.read(3, "state", ("sensor.x",), {"s": "off"})
     rec.flush()
 
 
 def assert_filled(r):
-    seen = [(line["k"], line["i"], r.answer(line["i"], "state", ("sensor.x",), None), r.answer(line["i"], "big", (), None)) for line in r.ticks()]
+    seen = [(line["k"], line["i"], r.answer(line["i"], "state", ("sensor.x",), None), r.answer(line["i"], "zones", (), None)) for line in r.ticks()]
     big = {"phone|a": {"distance": 1.5, "age": None, "hist": [-70, -71]}, "tag|b": {"distance": None, "age": 2.0}}
     assert seen == [("tick", 1, {"s": "on"}, big), ("push", 2, {"s": "on"}, big), ("tick", 3, {"s": "off"}, big)]
     assert r.misses == {} and r.layout_at(3) == {"floor": [1]}
@@ -780,7 +1157,7 @@ def test_format_2_round_trips(tmp_path, ended):
     frame = cycle_log.zstd.ZstdDecompressor()
     frame.decompress((tmp_path / "rec" / "0000.jsonl.zst").read_bytes())
     assert frame.eof == ended   # one frame for all the flushes
-    assert [(line["i"], line["n"]) for line in lines(tmp_path) if line["k"] == "read"] == [(1, "state"), (1, "big"), (3, "state")]
+    assert [(line["i"], line["n"]) for line in lines(tmp_path) if line["k"] == "read"] == [(1, "state"), (1, "zones"), (3, "state")]
     assert_filled(r)
 
 
@@ -1489,3 +1866,22 @@ def test_a_reader_asked_with_a_list_does_not_stop_the_recording(tmp_path, house,
     house.rec.flush()
     r = reader(tmp_path)
     assert [r.answer(line["i"], "sum", (numbers,), None) for line, numbers in zip(r.ticks(), ([1, 2], [1, 2], [3]))] == [3, 3, 3]
+
+
+def test_a_reader_newer_than_the_recording_gets_the_default_and_is_counted_apart(tmp_path):
+    # A header from before it held the list: that recording knows what release 2026.12.24.7 read.
+    for folder, header, new, known in (("old", {}, "registry.has", "state"), ("listed", {"readers": ["registry.has"]}, "state", "registry.has")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "header.json").write_text(json.dumps(header))
+        reader = cycle_log.Reader(str(tmp_path / folder))
+        assert [reader.answer(1, new, ("sensor.a",), "the default") for _ in range(2)] == ["the default"] * 2
+        assert reader.unknown == {new: 2} and not reader.misses
+        assert reader.answer(1, known, ("sensor.a",), 7) == 7 and reader.misses == {(known, ("sensor.a",)): 1}
+
+
+def test_the_readers_of_the_release_before_the_list_are_44():
+    engine = Path(cycle_log.__file__).parent
+    before = importlib.util.spec_from_file_location("cycle_log_as_it_is", engine / "cycle_log.py")
+    module = importlib.util.module_from_spec(before)
+    before.loader.exec_module(module)
+    assert len(module._READERS_BEFORE) == 44 and not {"registry.device_name", "registry.has", "registry.battery", "registry.device_count"} & module._READERS_BEFORE

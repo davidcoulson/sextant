@@ -322,6 +322,12 @@ def device_trackers(hass) -> list:
     return [(st.entity_id, st.state, st.attributes) for st in _matching(hass, "device_tracker")]
 
 
+# The registry stands where hass does: both callers have it at hand.
+@reads("registry.has", default=False)
+def in_registry(ent_reg, entity_id: str) -> bool:
+    return ent_reg.async_get(entity_id) is not None
+
+
 # The entity stands where hass does: it is what gets asked, and only its id is recorded.
 # The State kept from the last run is one object too, until the entity is removed.
 @reads("last_state", plain=_plain_state, back=_recorded_state, replaced=_state_is_replaced)

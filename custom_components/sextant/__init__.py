@@ -6954,6 +6954,16 @@ _wifi_ap_cache = {"key": None, "at": 0.0, "out": None}
 WIFI_AP_CACHE_S = 60.0
 
 
+@world.reads("registry.device_count", default=0)
+def _device_count(hass):
+    """How many devices the registry has, or None without one."""
+    try:
+        from homeassistant.helpers import device_registry as dr  # noqa: PLC0415
+        return len(dr.async_get(hass).devices)
+    except Exception:  # noqa: BLE001 - tests without registries
+        return None
+
+
 def _wifi_access_points(hass, layout, macs):
     """_wifi_access_points_uncached, remembered while nothing it reads moved:
     the layout version, the wanted MACs and the device-registry size (plus a
@@ -6962,16 +6972,11 @@ def _wifi_access_points(hass, layout, macs):
     if not wanted:
         return {}
     try:
-        from homeassistant.helpers import device_registry as dr  # noqa: PLC0415
-        reg_size = len(dr.async_get(hass).devices)
-    except Exception:  # noqa: BLE001 - tests without registries
-        reg_size = None
-    try:
         version = get_layout_version(hass)
     except Exception:  # noqa: BLE001 - no layout bucket: do not cache
         version = None
     now = time.monotonic()
-    key = (version, wanted, reg_size)
+    key = (version, wanted, _device_count(hass))
     cache = _wifi_ap_cache
     if version is not None and cache["key"] == key and 0 <= now - cache["at"] < WIFI_AP_CACHE_S:
         return {m: dict(v) for m, v in cache["out"].items()}

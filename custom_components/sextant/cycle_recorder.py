@@ -98,6 +98,13 @@ def _guarded(method):
     return guarded
 
 
+def _readers() -> list:
+    """The name of every reader there is, for the header: a replay by later code then knows which of its questions this
+    recording could not have been asked."""
+    from . import sensor, watch_adverts, ws  # noqa: F401, PLC0415 - a reader is known once its module is imported, and these are imported later
+    return sorted(world.READERS)
+
+
 class Recorder:
     """The sink of world.py: the Recording, plus the layout lines, what Sextant publishes, and when to write."""
 
@@ -124,12 +131,13 @@ class Recorder:
         # start reads other stores before the layout.
         layout = get_layout(hass) or await storage._layout_store(hass).async_load()
         self._scrubber.add(cycle_log._layout_ids(layout))
+        readers = await hass.async_add_executor_job(_readers)   # it imports modules, which reads files
         started = time.time()
         header = {
             "contract": world.CONTRACT, "sextant": version, "python": platform.python_version(),
             "numpy": np.__version__, "shapely": shapely.__version__, "homeassistant": getattr(ha_const, "__version__", None),
             "tz": hass.config.time_zone, "lat": hass.config.latitude, "lon": hass.config.longitude,
-            "started": started, "until": self.until, "max_mb": self._max_mb,
+            "started": started, "until": self.until, "max_mb": self._max_mb, "readers": readers,
         }
         self.recording = await hass.async_add_executor_job(self._create, hass.config.path(FOLDER), header)
         # No await from here on: nothing can be registered or read between the seeds and the listeners.
