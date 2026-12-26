@@ -10,6 +10,8 @@
 import * as lit from "./lit.js";
 import { LitElement, html, css, nothing } from "./lit.js";
 import { SextantMap, polygonCentroid, roundShape, snapToVertex, squareUp, thingHue } from "./sextant-map.js";
+import { roomRows } from "./sextant-settings.js";
+import "./sextant-room-mmwave.js";
 import { optionMatcher } from "./sextant-find.js";
 import { sharedStyles, widgetStyles, toast, callWS, confirmAsync, fmtNum, fmtLen, uiField, uiSelect, uiSwitch, uiButton, uiIconButton, uiMenu, uiSegmented, proxyName, lenUnit, toDisplayLen, fromDisplayLen, fmtScale, isImperial, THING_CLASSES, CLASS_FAMILIES, mapOverlayStyles, renderScaleBar, uiColour, mapUrlFor } from "./sextant-ui.js";
 import * as ui from "./sextant-ui.js";
@@ -1512,18 +1514,7 @@ class SextantEdit extends LitElement {
       ${sel.kind === "zone" && !item.no_go ? html`<div class="row">${uiColour({ host: this, value: item.color || null, auto: "Automatic (from the name)", autoSwatch: `hsl(${thingHue(item.entity_id || "")}, 60%, 55%)`, custom: this._customColourFor === item, onCustom: (on) => { this._customColourFor = on ? item : null; this.requestUpdate(); }, onChange: (v) => this._edit("color", v || undefined) })}</div>` : nothing}
       ${item.no_go ? nothing : html`<div class="muted small">A thing in a room linked to an area reports the area's id (<code>area_id</code> on its room and location sensors), so an automation can act on the area itself.</div>`}
       ${sel.kind === "zone" && !item.no_go ? this._renderOccupancyOptions(item, "rest") : nothing}
-      ${sel.kind === "zone" && !item.no_go ? html`
-        <div class="row">
-          ${uiField({ label: "Stays occupied for (s)", type: "number", step: 1, min: 0, max: 3600, value: item.hold_s ?? "", placeholder: String(this.data?.layout?.tuning?.mmwave_hold_s ?? this.data?.tuning_spec?.mmwave_hold_s?.default ?? 10), onChange: (v) => this._edit("hold_s", v), style: "width: 200px" })}
-        </div>
-        <div class="row">
-          ${uiSelect({ label: "Presence sensor", value: item.presence_entity || "", options: [{ value: "", label: "none" },
-            ...Object.values(this.hass?.states || {}).filter((s) => s.entity_id.startsWith("binary_sensor.") && ["occupancy", "presence", "motion"].includes(s.attributes?.device_class) && !s.entity_id.endsWith("_sextant_occupancy"))
-              .map((s) => ({ value: s.entity_id, label: s.attributes.friendly_name || s.entity_id })).sort((a, b) => a.label.localeCompare(b.label))],
-            onChange: (v) => this._edit("presence_entity", v || undefined), style: "flex: 1" })}
-        </div>
-        <div class="muted small">An occupancy sensor that says someone is here without saying where (the LD2412 half of an Apollo R PRO-1): the room is occupied while it is on, and for the time above after it goes off. It sees someone sitting still, which a tracking sensor loses.</div>
-        <div class="muted small">After an mmWave sensor loses everyone in this room, how long the room stays occupied and the last person stays on the map. Blank follows <code>mmwave_hold_s</code> on the Tuning page. Give a bedroom or a reading corner minutes: someone lying still drops out of a radar's view.</div>` : nothing}
+      ${sel.kind === "zone" && !item.no_go ? roomRows(this.hass?.user?.is_admin === true, { lit, ui, room: item, edit: (field, value) => this._edit(field, value), data: this.data, hass: this.hass }) : nothing}
       </details>` : nothing}
       ${sel.kind === "subzone" ? html`
         <div class="row">
