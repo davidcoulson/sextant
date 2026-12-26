@@ -56,9 +56,11 @@ test("a ceiling sensor covers a circle; a wall sensor its range less the slant",
 const { readFileSync } = await import("node:fs");
 const { runInNewContext } = await import("node:vm");
 const editorSource = readFileSync(new URL("../../custom_components/sextant/frontend/sextant-edit.js", import.meta.url), "utf8");
+const addons = await import("../../custom_components/sextant/frontend/sextant-addons.js");
+await import("../../custom_components/sextant/frontend/sextant-tool-radar.js");
 const Editor = runInNewContext(editorSource.replace(/^import .*;$/gm, "") + "\nSextantEdit;", {
   LitElement: class {}, css: () => "", sharedStyles: "", widgetStyles: "", mapOverlayStyles: "",
-  customElements: { get: () => true }, radarCalibration,
+  customElements: { get: () => true }, ...addons, lit: {}, ui: {},
 });
 const { SextantMap } = await import("../../custom_components/sextant/frontend/sextant-map.js");
 
@@ -79,21 +81,24 @@ for (const rearm of [false, true]) {
     editor._tool = "radar";
     editor._snapshot = () => {};
     editor._pushFloor = () => {};
-    editor._pollRadar = () => {};
+    editor._made = new Map();
+    editor.requestUpdate = () => {};
+    const radar = editor._toolFor(addons.slot("tools").find((t) => t.id === "radar"));
+    radar.poll = () => {};
     editor._edit = (key, value) => { floor.radars[editor._selection.index][key] = value; };
     const map = editor._map = new SextantMap(canvas, {
-      isPlacing: () => editor._calib?.stage === "place",
-      onMapClick: (pt) => editor._calibAt(pt),
-      onSelect: (sel) => { editor._selection = sel; editor._calibCancel(); },
+      isPlacing: () => !!editor._tap,
+      onMapClick: (pt) => editor._tap?.(pt),
+      onSelect: (sel) => { editor._selection = sel; radar.calibCancel(); },
     });
     map.floor = floor;
     map.view = { k: 1, tx: 0, ty: 0 };
     map.invalidate = () => {};
     map.setMode("edit");
-    editor._calibStart();
+    radar.calibStart();
     assert.equal(editor._tool, "select");
     assert.equal(map.tool, "select");
-    editor._calibFreeze({ index: 1, cords: [300, 0], x_m: 0, y_m: 3 });
+    radar.calibFreeze({ index: 1, cords: [300, 0], x_m: 0, y_m: 3 });
     if (rearm) editor._setTool("radar");
     const ev = (type) => ({ type, pointerId: 1, clientX: 0, clientY: 300, button: 0, pointerType: "mouse" });
     map._down(ev("pointerdown"));
@@ -101,11 +106,11 @@ for (const rearm of [false, true]) {
     editor._onCanvasClick(ev("click"));
     assert.equal(floor.radars.length, 1);
     assert.equal(editor._selection, selection);
-    assert.equal(editor._calib.stage, "done");
-    assert.equal(editor._calib.result.heading, 180);
-    editor._calibApply(false);
+    assert.equal(radar.calib.stage, "done");
+    assert.equal(radar.calib.result.heading, 180);
+    radar.calibApply(false);
     assert.equal(floor.radars[0].heading, 180);
-    assert.equal(editor._calib, null);
+    assert.equal(radar.calib, null);
     // The next ordinary tap can dispatch placement again.
     map.host.isPlacing = () => false;
     map._down(ev("pointerdown"));

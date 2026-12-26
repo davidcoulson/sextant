@@ -7,31 +7,35 @@
  * measured distance. A new floor is a map image upload (through the HTTP
  * view, the one thing the websocket does not carry).
  */
+import * as lit from "./lit.js";
 import { LitElement, html, css, nothing } from "./lit.js";
-import { SextantMap, polygonCentroid, roundShape, snapToVertex, squareUp, thingHue, radarCalibration } from "./sextant-map.js";
+import { SextantMap, polygonCentroid, roundShape, snapToVertex, squareUp, thingHue } from "./sextant-map.js";
 import { optionMatcher } from "./sextant-find.js";
 import { sharedStyles, widgetStyles, toast, callWS, confirmAsync, fmtNum, fmtLen, uiField, uiSelect, uiSwitch, uiButton, uiIconButton, uiMenu, uiSegmented, proxyName, lenUnit, toDisplayLen, fromDisplayLen, fmtScale, isImperial, THING_CLASSES, CLASS_FAMILIES, mapOverlayStyles, renderScaleBar, uiColour, mapUrlFor } from "./sextant-ui.js";
+import * as ui from "./sextant-ui.js";
+import { slot, guarded, said, toolRows, mapTool } from "./sextant-addons.js";
+import "./sextant-tool-wifi.js";
+import "./sextant-tool-radar.js";
 import { lostShapes, planKey, freeName, sameName, slugTwin } from "./sextant-shapes.js";
 import { ROOM_STEPS, areaEntities, suggestions, picked, toggled } from "./sextant-room-setup.js";
 
-// [id, label under the icon, icon, tooltip]
 /** The Anchor tool's "New anchor" choice (not a name any anchor can have). */
 const NEW_PIN = "\u0000new";
 
 // Fields on the draft that are drawn or derived, never edited (see _serial).
 const DERIVED_KEYS = new Set(["linked", "miss", "missLabel", "label", "unmatched"]);
+// The editor's own tools: [id, label under the icon, icon, tooltip, order]. Registered ones (mmWave 85, Wi-Fi 90,
+// add-ons 100 unless they say) take their places by order.
 const TOOLS = [
-  ["select", "Select", "mdi:cursor-default-outline", "Select and drag proxies, rooms and vertices. A dragged proxy snaps onto a nearby wall on the side you are dragging from; hold Alt to place it freely. A room dragged whole takes its spots along (hold Shift to take everything inside it) and snaps back home near where it started. Esc cancels a drag, Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z redoes, Delete removes the selection"],
-  ["receiver", "Proxy", "mdi:access-point-plus", "Place a proxy: pick one Bermuda knows, then click the map"],
-  ["zone", "Room", "mdi:vector-polygon", "Draw a room: click corners, close on the first one"],
-  ["subzone", "Spot", "mdi:vector-rectangle", "Draw a spot (a couch, a desk, a bedside table) inside a room"],
-  ["circle", "Round spot", "mdi:circle-outline", "Draw a round spot (a Christmas tree, a dog bed): click the centre, then the edge"],
-  ["nogo", "No-go", "mdi:cancel", "Draw an area things can never be in (a void, a wall)"],
-  ["measure", "Scale", "mdi:ruler", "Set the map scale from a known distance"],
-  ["pin", "Anchor", "mdi:crosshairs-gps", "Anchor a point that lines up through the house - an outside corner, a stair post. The same name on another floor says how the floors stack. It lands on a room corner when one is near; hold Alt to place it freely"],
-  ["radar", "mmWave", "mdi:radar", "Place an mmWave presence sensor (Everything Presence, Apollo R PRO-1) and set the way it faces. Its targets land on the plan: a thing near one is placed on it, one still target and one still thing make a location pin, and a target no thing accounts for is someone Sextant has no device for"],
-  ["ap", "Wi-Fi", "mdi:wifi", "Place a Wi-Fi access point: pick one UniFi knows, then click the map. Nothing positions by it - it shows where the access points are, and tells the Wi-Fi floor hint exactly which floor and room each is on"],
-  ["remark", "Note", "mdi:note-text-outline", "Leave a note on the plan - where a proxy is going, what to check, what a room is really called. Notes are for people; nothing about positioning reads them"],
+  ["select", "Select", "mdi:cursor-default-outline", "Select and drag proxies, rooms and vertices. A dragged proxy snaps onto a nearby wall on the side you are dragging from; hold Alt to place it freely. A room dragged whole takes its spots along (hold Shift to take everything inside it) and snaps back home near where it started. Esc cancels a drag, Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z redoes, Delete removes the selection", 10],
+  ["receiver", "Proxy", "mdi:access-point-plus", "Place a proxy: pick one Bermuda knows, then click the map", 20],
+  ["zone", "Room", "mdi:vector-polygon", "Draw a room: click corners, close on the first one", 30],
+  ["subzone", "Spot", "mdi:vector-rectangle", "Draw a spot (a couch, a desk, a bedside table) inside a room", 40],
+  ["circle", "Round spot", "mdi:circle-outline", "Draw a round spot (a Christmas tree, a dog bed): click the centre, then the edge", 50],
+  ["nogo", "No-go", "mdi:cancel", "Draw an area things can never be in (a void, a wall)", 60],
+  ["measure", "Scale", "mdi:ruler", "Set the map scale from a known distance", 70],
+  ["pin", "Anchor", "mdi:crosshairs-gps", "Anchor a point that lines up through the house - an outside corner, a stair post. The same name on another floor says how the floors stack. It lands on a room corner when one is near; hold Alt to place it freely", 80],
+  ["remark", "Note", "mdi:note-text-outline", "Leave a note on the plan - where a proxy is going, what to check, what a room is really called. Notes are for people; nothing about positioning reads them", 95],
 ];
 // The tools always in the toolbar; the rest sit under More: Scale is set once, the others are for now and then.
 const BASIC_TOOLS = ["select", "zone", "receiver", "subzone"];
@@ -44,6 +48,8 @@ const LOCKS = [
   ["receiver", "Proxies", "mdi:access-point"],
   ["pin", "Anchors", "mdi:crosshairs-gps"],
 ];
+// The kinds of thing the editor handles itself; any other is a layer's (sextant-addons.js).
+const CORE_KINDS = ["receiver", "zone", "subzone", "pin", "remark"];
 const UNDO_DEPTH = 50;
 // What snaps while you draw and drag: corners square up and land on each
 // other, proxies land on walls. Alt always places freely, whatever the mode.
@@ -99,11 +105,6 @@ class SextantEdit extends LitElement {
     _redo: { state: true },
     _history: { state: true },     // the kept copies of the plan, once asked for
     _alignment: { state: true },
-    _radarDevices: { state: true },   // devices reporting mmWave target coordinates
-    _radarLive: { state: true },      // the selected radar's targets right now
-    _calib: { state: true },          // lining the selected radar up: {stage: "freeze" | "place" | "done", ...}
-    _placingAp: { state: true },
-    _apFilter: { state: true },       // the Wi-Fi tool's search box      // the Wi-Fi tool's access point, waiting for a click
     _snapMode: { state: true },       // SNAP_MODES key, kept in localStorage
     _autosave: { state: true },       // save a moment after each change, kept in localStorage
   };
@@ -117,9 +118,9 @@ class SextantEdit extends LitElement {
     this._placing = null; // scanner address chosen for the next receiver click
     this._finds = new WeakMap(); // item -> what was typed in its device picker's Find box
     this._proxyFilter = "";
-    this._apFilter = "";
     this._proxyShow = "unplaced"; // proxy picker: unplaced = not placed and heard in the last 15 min; all
-    this._placingAp = null; // access point MAC chosen for the next Wi-Fi click
+    this._made = new Map();  // tool id -> {reg, tool}: what each registered tool's create() answered
+    this._tap = null;        // a tool waiting for the next tap on the plan
     let snap = "all", autosave = false;
     try { snap = localStorage.getItem("sextant.edit.snap") || "all"; autosave = localStorage.getItem("sextant.edit.autosave") === "on"; } catch { /* ignore */ }
     this._snapMode = SNAP_MODES.some(([k]) => k === snap) ? snap : "all";
@@ -275,6 +276,8 @@ class SextantEdit extends LitElement {
   connectedCallback() {
     super.connectedCallback();
     if (this.hasUpdated && this._tornDown) { this._tornDown = false; this._setup(false); }
+    this._onAddons = () => { if (this._map) this._startTools(false); this.requestUpdate(); };
+    window.addEventListener("sextant-addons", this._onAddons);
     this._mq = typeof matchMedia === "function" ? matchMedia("(max-width: 720px)") : null;
     this._onMq = () => this.requestUpdate();
     this._mq?.addEventListener("change", this._onMq);
@@ -284,9 +287,9 @@ class SextantEdit extends LitElement {
     this._map = new SextantMap(this.renderRoot.querySelector("canvas"), {
       fetch: (url) => this.hass.fetchWithAuth(url),
       onSelect: (hit) => { this._selection = hit; },
-      // Lining a radar up: the next tap on the plan is where you were standing.
-      isPlacing: () => this._calib?.stage === "place",
-      onMapClick: (pt) => this._calibAt(pt),
+      // A tool asked for the next tap (lining a radar up: where you were standing).
+      isPlacing: () => !!this._tap,
+      onMapClick: (pt) => this._tap?.(pt),
       // A press on an item may only select it: its undo step is kept only
       // once the drag has changed something (see _commitDragStep).
       onDragStart: () => { this._dragStep = this._serial(); },
@@ -307,11 +310,11 @@ class SextantEdit extends LitElement {
     this._autosaveTimer = setInterval(() => this._autosaveTick(), 1000);
     this._syncDraft(first);
     // A rebuilt map starts blank: give it what updated() would only push on a
-    // change - the tool in hand, and the radars' devices.
-    this._map.setTool(["measure", "receiver", "pin", "remark", "radar", "ap"].includes(this._tool) ? "select" : this._tool);
+    // change - the tool in hand, and what the tools show (the radars' devices).
+    this._map.setTool(mapTool(this._tool));
     this._map.setAreas(this.hass?.areas);
     this._map.setAccessPoints(Array.isArray(this.data?.access_points) ? this.data.access_points : null);
-    this._loadRadarDevices();
+    this._startTools(true);
     if (!first) this._loadBiasView();
     if (!first && this._keptDraft) { this._map.draft = this._keptDraft; this._map.invalidate(); }
     this._keptDraft = null;
@@ -326,8 +329,9 @@ class SextantEdit extends LitElement {
     super.disconnectedCallback();
     this._mq?.removeEventListener("change", this._onMq);
     clearTimeout(this._alignTimer);
-    clearInterval(this._radarTimer);
     clearInterval(this._autosaveTimer);
+    window.removeEventListener("sextant-addons", this._onAddons);
+    for (const { reg, tool } of this._made?.values() || []) this._call(reg, "stop", () => tool?.stop?.());
     window.removeEventListener("beforeunload", this._warnUnload);
     window.removeEventListener("keydown", this._keys);
     // The corners of a shape being drawn live in the map, which goes now:
@@ -344,8 +348,9 @@ class SextantEdit extends LitElement {
    * waiting for a click, nothing to redo, no Add-a-floor form half filled, no question open. */
   get atRest() {
     return !this.unsaved && this._tool === "select" && !this._wizard && !this._measure && !this._placing
-      && !this._placingAp && !this._calib && !this._proposal && !this._busy && !this._redo?.length
+      && !this._proposal && !this._busy && !this._redo?.length
       && !document.querySelector('[role="alertdialog"]')
+      && ![...this._made.values()].some(({ reg, tool }) => this._call(reg, "placing", () => !!tool?.placing?.(), false))
       && ![...(this.renderRoot?.querySelectorAll("form input") || [])].some((i) => i.value);
   }
 
@@ -362,6 +367,11 @@ class SextantEdit extends LitElement {
     return confirmAsync(msg, { ok: "Leave", danger: true });
   }
 
+  // Before the render, which starts what the new selection needs (a radar's live targets).
+  willUpdate(changed) {
+    if (changed.has("_selection")) for (const { reg, tool } of this._made.values()) this._call(reg, "stop", () => tool?.stop?.());
+  }
+
   updated(changed) {
     if (!this._map) return;
     // The focused room was deleted or made a no-go: back to the whole floor.
@@ -372,8 +382,7 @@ class SextantEdit extends LitElement {
     if (changed.has("data")) this._map.setAccessPoints(Array.isArray(this.data?.access_points) ? this.data.access_points : null);
     if (changed.has("floor") || changed.has("data")) this._loadBiasView();
     if (changed.has("spots") || changed.has("floor")) this._map.setSuggestions((this.spots || []).filter((s) => s.floor === this.floor).map((s) => ({ x: s.x, y: s.y, label: s.label || `add a proxy here · ${s.room}` })));
-    if (changed.has("_tool")) { this._map.setTool(["measure", "receiver", "pin", "remark", "radar", "ap"].includes(this._tool) ? "select" : this._tool); }
-    if (changed.has("_selection")) this._watchRadar();
+    if (changed.has("_tool")) { this._map.setTool(mapTool(this._tool)); }
   }
 
   _syncDraft(replace) {
@@ -517,260 +526,9 @@ class SextantEdit extends LitElement {
     this.updateComplete.then(() => this.renderRoot?.querySelector(".remark-text input, .remark-text textarea")?.focus());
   }
 
-  /** An mmWave sensor where the click was, facing up the plan until told
-   * otherwise; the device is picked in the inspector. */
-  _placeRadar(e) {
-    const f = this._floorObj();
-    if (!f || this._map.hover?.kind === "radar") return;   // a click on one selects it
-    const p = this._mapPoint(e);
-    this._snapshot();
-    f.radars = f.radars || [];
-    f.radars.push({ radar_id: uid("radar"), device_id: null, heading: 0, flip: false, cords: { x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000 } });
-    this._dirty = true;
-    this._selection = { kind: "radar", index: f.radars.length - 1 };
-    this._map.setSelection(this._selection);
-    this.requestUpdate();
-  }
-
-  async _loadRadarDevices() {
-    const r = this.hass ? await callWS(this, this.hass, { type: "sextant/radar/devices" }) : null;
-    this._radarDevices = r?.devices || [];
-    this._map?.setRadarInfo(Object.fromEntries(this._radarDevices.map((d) => [d.device_id, { name: d.name, range_m: d.range_m, fov_deg: d.fov_deg }])));
-  }
-
-  /** While an mmWave sensor is selected, show its targets as they are now,
-   * placed as the draft has it: walk in front of it and watch yourself move. */
-  _watchRadar() {
-    clearInterval(this._radarTimer);
-    this._radarTimer = null;
-    this._calibCancel();
-    if (this._selection?.kind !== "radar") { this._radarLive = null; this._map?.setRadarLive(null); return; }
-    this._pollRadar();
-    this._radarTimer = setInterval(() => this._pollRadar(), 2000);
-  }
-
-  async _pollRadar() {
-    const f = this._floorObj(), sel = this._selection;
-    const item = sel?.kind === "radar" ? f?.radars?.[sel.index] : null;
-    if (!item?.device_id || !item.cords) { this._radarLive = null; this._map?.setRadarLive(null); return; }
-    const r = await this.hass.callWS({ type: "sextant/radar/targets", device_id: item.device_id, floor: this.floor,
-      x: item.cords.x, y: item.cords.y, heading: item.heading || 0, flip: !!item.flip,
-      height_m: item.height_m ?? null, room: item.room ?? null, mount: item.mount ?? null, z_ref: item.z_ref ?? null }).catch(() => null);
-    if (this._selection !== sel) return;
-    this._radarLive = (r?.targets || []).map((t) => ({ ...t,
-      heightLabel: t.height_m != null ? `${t.posture ? `${t.posture} · ` : ""}${fmtLen(t.height_m, this.hass)} up` : null }));
-    this._radarRoom = r?.room ?? null;
-    this._map?.setRadarLive({ radar_id: item.radar_id, targets: this._radarLive });
-  }
-
-  // --- lining a radar up ---------------------------------------------------------
-  //
-  // Stand still where the sensor sees you, freeze the dot it puts you at, and
-  // tap where you really are: the turn between the two is how far its facing
-  // is off (radarCalibration), and for a sensor on the wall the distance says
-  // whether the mounting height is right. Nothing changes until Apply, and
-  // nothing is kept until the plan is saved.
-
-  _calibStart() { this._setTool("select"); this._map?.setTool("select"); this._calib = { stage: "freeze" }; this._map?.setRadarCalib(null); }
-
-  _calibFreeze(t) {
-    const f = this._floorObj(), item = f?.radars?.[this._selection?.index];
-    if (!item?.cords) return;
-    this._calib = { stage: "place", index: t.index, frozen: [...t.cords], x_m: t.x_m, y_m: t.y_m,
-      from: [item.cords.x, item.cords.y], heading: item.heading || 0 };
-    this._map?.setRadarCalib({ from: this._calib.from, frozen: this._calib.frozen, at: null });
-  }
-
-  _calibAt(pt) {
-    const c = this._calib, f = this._floorObj(), item = f?.radars?.[this._selection?.index];
-    if (c?.stage !== "place" || !item) return;
-    const dev = (this._radarDevices || []).find((d) => d.device_id === item.device_id);
-    const at = [Math.round(pt.x * 10) / 10, Math.round(pt.y * 10) / 10];
-    const result = radarCalibration({ from: c.from, frozen: c.frozen, at, heading: c.heading, scale: f.scale,
-      x_m: c.x_m, y_m: c.y_m, mount: item.mount, has_z: !!dev?.has_z });
-    this._calib = { ...c, stage: "done", at, result };
-    this._map?.setRadarCalib({ from: c.from, frozen: c.frozen, at });
-  }
-
-  _calibApply(useHeight) {
-    const r = this._calib?.result;
-    if (!r || r.tooClose) return;
-    this._edit("heading", r.heading);
-    if (useHeight && r.height != null) this._edit("height_m", r.height);
-    this._calibCancel();
-    this._pollRadar();
-  }
-
-  _calibCancel() { this._calib = null; this._map?.setRadarCalib(null); }
-
-  _renderCalib(item, live, dev) {
-    const c = this._calib;
-    if (!item.device_id || !item.cords) return nothing;
-    if (!c) {
-      return html`<div class="row">${uiButton({ label: "Line it up", icon: "mdi:crosshairs-gps", onClick: () => this._calibStart() })}
-        <span class="muted small">Stand where it sees you, freeze your dot, tap where you are: it works out the facing${(item.mount || "wall") === "wall" && !dev?.has_z ? " and the height" : ""}.</span></div>`;
-    }
-    const cancel = uiButton({ label: "Cancel", onClick: () => this._calibCancel() });
-    if (c.stage === "freeze") {
-      return html`<div class="calib"><div class="small"><b>1.</b> Stand still a couple of metres out, off to one side of its centre line, and freeze the dot that's you - hollow or not: while it faces the wrong way, you may be shown outside the room.</div>
-        <div class="row">${live.length ? live.map((t) => uiButton({ label: `Freeze ${t.index}${t.outside ? " (outside the room)" : ""}`, icon: "mdi:snowflake", onClick: () => this._calibFreeze(t) })) : html`<span class="muted small">No target yet - step into its view.</span>`}
-        <span class="grow"></span>${cancel}</div></div>`;
-    }
-    if (c.stage === "place") {
-      return html`<div class="calib"><div class="small"><b>2.</b> Now tap the plan where you were standing (the orange dot is where it put you).</div>
-        <div class="row"><span class="grow"></span>${cancel}</div></div>`;
-    }
-    const r = c.result || {};
-    if (r.tooClose) {
-      return html`<div class="calib"><div class="small">That's too close to the sensor to judge the direction. Stand at least a metre and a half out and try again.</div>
-        <div class="row">${uiButton({ label: "Again", onClick: () => this._calibStart() })}<span class="grow"></span>${cancel}</div></div>`;
-    }
-    const pct = Math.round((r.reportedM / r.actualM - 1) * 100);
-    // Two places in the user's unit: fmtLen rounds feet past five to whole ones, and a few inches is the point here.
-    const len = (m) => `${Number(toDisplayLen(m, this.hass)).toFixed(2)} ${lenUnit(this.hass)}`;
-    return html`<div class="calib">
-      <div class="small">${r.turn === 0 ? html`It's facing the right way.` : html`Turn it <b>${Math.abs(r.turn)}° ${r.turn > 0 ? "clockwise" : "anticlockwise"}</b>, to ${r.heading}°.`}
-        ${Math.abs(pct) >= 5 ? html` It read the distance ${Math.abs(pct)} % ${pct > 0 ? "long" : "short"} (${len(r.reportedM)} against ${len(r.actualM)}).` : nothing}
-        ${r.height != null ? html` A mount height of <b>${len(r.height)}</b> (now ${item.height_m != null ? len(item.height_m) : "unset"}) would account for that.` : Math.abs(pct) >= 10 ? html` Check the floor's scale${(item.mount || "wall") === "wall" && !dev?.has_z ? " and the mount height" : ""}.` : nothing}</div>
-      <div class="row">${uiButton({ label: r.turn === 0 ? "OK" : "Apply the turn", kind: "primary", onClick: () => this._calibApply(false) })}
-        ${r.height != null ? uiButton({ label: "Apply turn and height", onClick: () => this._calibApply(true) }) : nothing}
-        ${uiButton({ label: "Again", onClick: () => this._calibStart() })}<span class="grow"></span>${cancel}</div>
-      <div class="muted small">Applied changes go into the plan; Save keeps them. One spot is a rough answer - do it again from somewhere else to check.</div></div>`;
-  }
-
   /** uiSelect's Find box for this item's device picker; each item keeps its own text. */
   _find(item) {
     return { search: this._finds.get(item) || "", onSearch: (q) => { this._finds.set(item, q); this.requestUpdate(); } };
-  }
-
-  _renderRadar(item) {
-    const devices = this._radarDevices || [];
-    const dev = devices.find((d) => d.device_id === item.device_id);
-    const placed = new Set((this._draft?.floor || []).flatMap((fl) => (fl.radars || []).filter((r) => r !== item).map((r) => r.device_id)));
-    const turn = (deg) => this._edit("heading", ((((item.heading || 0) + deg) % 360) + 360) % 360);
-    const live = this._radarLive || [];
-    const counted = live.filter((t) => !t.outside);
-    const rooms = (this._floorObj()?.zones || []).filter((z) => !z.no_go && z.entity_id).map((z) => z.entity_id);
-    const auto = item.room == null || item.room === "";
-    const ceiling = item.mount === "ceiling";
-    const zRef = item.z_ref || (ceiling ? "down" : "up");
-    return html`<div class="card">
-      <h4>mmWave sensor</h4>
-      <div class="row">${uiSelect({ label: "Device", value: item.device_id || "", options: [{ value: "", label: devices.length ? "pick one" : "no mmWave sensors found" }, ...devices.map((d) => ({ value: d.device_id, find: d.macs, label: `${d.name}${d.model ? ` · ${d.model}` : ""}${placed.has(d.device_id) ? " (placed elsewhere)" : ""}` }))], onChange: (v) => { this._edit("device_id", v || null); this._pollRadar(); }, style: "flex: 1", ...this._find(item) })}</div>
-      <div class="row">
-        ${uiSelect({ label: "Mounted", value: ceiling ? "ceiling" : "wall", style: "width: 180px",
-          options: [{ value: "wall", label: "On the wall" }, { value: "ceiling", label: "On the ceiling" }],
-          onChange: (v) => { this._edit("mount", v === "ceiling" ? "ceiling" : undefined); this._pollRadar(); } })}
-        ${uiField({ label: ceiling ? "Its y axis points (degrees clockwise from up)" : "Facing (degrees clockwise from up)", type: "number", step: 1, min: 0, max: 359, value: item.heading ?? 0, onChange: (v) => { this._edit("heading", (((Number(v) || 0) % 360) + 360) % 360); this._pollRadar(); }, style: "flex: 1; min-width: 200px" })}
-      </div>
-      ${ceiling && dev && !dev.has_z ? html`<div class="warn small">This sensor reports only x and y (an LD2450-type radar). Those are made to look out from a wall: looking down, one floor direction is lost, so its positions will be off. A 3D radar such as the LD6004 is made for the ceiling.</div>` : nothing}
-      <div class="iconrow">
-        ${[["mdi:arrow-up", 0, "up"], ["mdi:arrow-right", 90, "right"], ["mdi:arrow-down", 180, "down"], ["mdi:arrow-left", 270, "left"]].map(([icon, a, way]) =>
-          uiIconButton({ icon, box: true, active: (item.heading ?? 0) === a, title: `Face ${way} the plan (${a}°)`, onClick: () => { this._edit("heading", a); this._pollRadar(); } }))}
-        <span class="gap"></span>
-        ${uiIconButton({ icon: "mdi:rotate-left", box: true, title: "Turn 15° anticlockwise", onClick: () => { turn(-15); this._pollRadar(); } })}
-        ${uiIconButton({ icon: "mdi:rotate-right", box: true, title: "Turn 15° clockwise", onClick: () => { turn(15); this._pollRadar(); } })}
-      </div>
-      ${uiSwitch({ label: "Flip left/right", checked: !!item.flip, onChange: (v) => { this._edit("flip", !!v); this._pollRadar(); } })}
-      <div class="row">
-        ${uiField({ label: `Mount height (${lenUnit(this.hass)})`, type: "number", step: 0.05, min: 0, max: isImperial(this.hass) ? 16 : 5,
-          value: toDisplayLen(item.height_m, this.hass), onChange: (v) => { this._edit("height_m", v === "" ? undefined : fromDisplayLen(v, this.hass)); this._pollRadar(); }, style: "width: 170px" })}
-        ${uiSelect({ label: "Counts people in", value: auto ? "auto" : item.room, style: "flex: 1",
-          // "auto", not "": HA's select shows an option with an empty value as blank.
-          options: [{ value: "auto", label: `The room it's in${auto && this._radarRoom ? ` (${this._radarRoom})` : ""}` }, ...rooms.map((n) => ({ value: n, label: n })), { value: "*", label: "Everywhere it sees" }],
-          onChange: (v) => { this._edit("room", v && v !== "auto" ? v : undefined); this._pollRadar(); } })}
-      </div>
-      ${dev?.has_z ? html`<div class="row">${uiSelect({ label: "Its z is", value: zRef, style: "flex: 1",
-          options: [{ value: "down", label: "Down from the sensor" }, { value: "up", label: "Up from the sensor" }, { value: "floor", label: "Height above the floor" }],
-          onChange: (v) => { this._edit("z_ref", v === (ceiling ? "down" : "up") ? undefined : v); this._pollRadar(); } })}</div>
-        <div class="muted small">It's a 3D sensor: it reports how high each target is. Stand under it and check the height on your dot reads about chest height (around ${fmtLen(1.2, this.hass)}); if not, pick the other reading of z.${zRef !== "floor" ? " Measured from the sensor, the mount height must be set." : ""}</div>` : nothing}
-      <div class="muted small">${ceiling ? html`On the ceiling it sees a circle below it; set the mount height to size it. ` : dev?.has_z ? html`It reports positions across the floor already, so the height only sizes the wedge. ` : html`The height turns what it measures - a straight line down to your chest - into distance across the floor; from 2 m up, someone a metre out otherwise reads 40 % too far. `}It sees through drywall, so targets outside the room are ignored (hollow dots here, and the ${ceiling ? "circle" : "wedge"} is filled only inside the room).</div>
-      <div class="muted small">${dev ? html`Sees ${fmtLen(dev.range_m, this.hass)} out, ±${Math.round((dev.fov_deg || 120) / 2)}° either side (the range set on the device).${dev.installation_angle ? html` Its installation angle is set to ${dev.installation_angle}° on the device, which already turns the coordinates it reports: face this marker the way that turned frame points.` : nothing}` : "Pick the device, then turn the marker the way the sensor faces."}</div>
-      ${item.device_id ? html`<div class="small"><b>${counted.length}</b> target${counted.length === 1 ? "" : "s"} right now${live.length > counted.length ? html` (and ${live.length - counted.length} outside the room)` : nothing}${live.length ? html` - the pink dots. ${ceiling ? "Walk across below it: the dot should follow you; if it goes the wrong way, turn the marker, and if it mirrors you, flip." : "Walk straight away from it: the dot should move along the wedge's centre line; if it goes off at an angle, turn the marker; if it moves the wrong way sideways, flip."}` : html` - walk in front of it to see yourself as a pink dot.`}</div>` : nothing}
-      ${this._renderCalib(item, live, dev)}
-      <div class="muted small">Save the plan to put it to work: a thing whose Bluetooth fix is near a target is placed on the target, one still target and one still thing make a location pin, and a target nobody's device accounts for counts in sensor.sextant_untracked_people.</div>
-      <div class="row"><span class="grow"></span>${uiButton({ label: "Delete", kind: "danger", onClick: () => this._deleteSelection() })}</div>
-    </div>`;
-  }
-
-  // --- Wi-Fi access points ------------------------------------------------------
-
-  /** The access point's name: what UniFi (or the HA device) calls it now, else
-   * the name kept when it was placed, else its MAC. */
-  _apName(item) {
-    const info = (this.data?.access_points || []).find((a) => a.mac === item?.mac);
-    return info?.name || item?.name || item?.mac || "access point";
-  }
-
-  /** MAC -> the floor it is placed on, over the whole draft. */
-  _apPlaced() {
-    const out = new Map();
-    for (const fl of this._draft?.floor || []) for (const ap of fl.access_points || []) if (ap.mac && !out.has(ap.mac)) out.set(ap.mac, fl.name);
-    return out;
-  }
-
-  _renderApPicker() {
-    const aps = this.data?.access_points || [];
-    const placed = this._apPlaced();
-    if (!aps.length) return html`<div class="hint">${Array.isArray(this.data?.access_points)
-      ? "The UniFi controller lists no access points."
-      : "No access points to place yet. They come from Home Assistant's UniFi Network integration: add it (or wait for it to finish starting), then reload this page."}</div>`;
-    const left = aps.filter((a) => !placed.has(a.mac)).length;
-    const hit = optionMatcher(this._apFilter);
-    return html`<div class="hint">
-      <input type="search" placeholder="Search access points…" aria-label="Search access points" .value=${this._apFilter || ""} @input=${(e) => { this._apFilter = e.target.value; }}>
-      <select aria-label="Access point to place" @change=${(e) => { this._placingAp = e.target.value || null; }}>
-        <option value="" ?selected=${!this._placingAp}>Pick an access point, then click the map…</option>
-        ${aps.filter((a) => a.mac === this._placingAp || hit({ label: a.name, find: a.mac })).map((a) => html`<option value=${a.mac} ?selected=${this._placingAp === a.mac} ?disabled=${placed.has(a.mac)}>${a.name}${placed.has(a.mac) ? ` (placed${placed.get(a.mac) !== this.floor ? ` on ${placed.get(a.mac)}` : ""})` : ""}${a.area_id && this.hass?.areas?.[a.area_id] ? ` · ${this.hass.areas[a.area_id].name}` : ""}</option>`)}
-      </select>
-      <span class="muted small">${left ? `${left} of ${aps.length} not placed yet` : `All ${aps.length} placed`}</span></div>`;
-  }
-
-  _placeAp(e) {
-    const f = this._floorObj();
-    if (!f || this._map.hover?.kind === "ap") return;   // a click on one selects it
-    const mac = this._placingAp;
-    if (this._apPlaced().has(mac)) { this._placingAp = null; return; }
-    const info = (this.data?.access_points || []).find((a) => a.mac === mac);
-    const p = this._mapPoint(e);
-    this._snapshot();
-    f.access_points = f.access_points || [];
-    f.access_points.push({ ap_id: uid("ap"), mac, name: info?.name || mac, cords: { x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000 } });
-    this._dirty = true;
-    // The picker empties again, as the Proxy tool's does: the next click on
-    // the map must not drop an access point nobody picked.
-    this._placingAp = null;
-    this._selection = { kind: "ap", index: f.access_points.length - 1 };
-    this._map.setSelection(this._selection);
-    this._map.invalidate();
-    this.requestUpdate();
-  }
-
-  _renderAp(item, f) {
-    const aps = this.data?.access_points || [];
-    const info = aps.find((a) => a.mac === item.mac);
-    const placed = this._apPlaced();
-    const others = new Set((this._draft?.floor || []).flatMap((fl) => (fl.access_points || []).filter((a) => a !== item).map((a) => a.mac)));
-    const area = info?.area_id ? this.hass?.areas?.[info.area_id] : null;
-    const fp = this.data?.wifi?.footprints?.[item.mac];
-    const floors = Object.entries(fp?.floors || {}).sort((a, b) => b[1] - a[1]);
-    const total = floors.reduce((n, [, c]) => n + c, 0);
-    const clients = Object.values(this.data?.wifi?.candidates || {}).filter((c) => c.ap === item.mac).map((c) => c.name);
-    return html`<div class="card">
-      <h4>Wi-Fi access point</h4>
-      <div class="row">${uiSelect({ label: "Access point", value: item.mac || "", style: "flex: 1",
-        options: [...(info || !item.mac ? [] : [{ value: item.mac, label: `${item.name || item.mac} (not found in UniFi)` }]),
-          ...aps.map((a) => ({ value: a.mac, find: a.mac, label: `${a.name}${others.has(a.mac) ? " (placed elsewhere)" : ""}` }))], ...this._find(item),
-        onChange: (v) => { const a = aps.find((x) => x.mac === v); if (!a || others.has(v)) return toast(this, "That access point is already on the plan"); this._snapshot(); item.mac = a.mac; item.name = a.name; this._dirty = true; this._map.invalidate(); this.requestUpdate(); } })}</div>
-      <div class="small">${info
-        ? html`${info.online ? "Online" : html`<span class="warn">Offline</span>`}${info.clients != null ? html` · ${info.clients} client${info.clients === 1 ? "" : "s"} on it now` : nothing}${area ? html` · Home Assistant area ${area.name}` : nothing}`
-        : html`<span class="warn">UniFi does not list this access point any more.</span> Replaced or removed? Pick its replacement above, or delete it.`}</div>
-      <div class="muted small">${item.mac}</div>
-      ${clients.length ? html`<div class="small">Phones and watches on it now: ${clients.join(", ")}</div>` : nothing}
-      ${floors.length && total ? html`<div class="small">Where people are when their phone is on it: ${floors.slice(0, 3).map(([n, c]) => `${n} ${Math.round((100 * c) / total)} %`).join(", ")}${floors[0][0] !== f.name && floors[0][1] / total >= 0.6 ? html` <span class="warn">- mostly ${floors[0][0]}, not ${f.name}: is it on the right floor?</span>` : nothing}</div>` : nothing}
-      <div class="muted small">Nothing positions by an access point. Placed, it tells the Wi-Fi floor hint which floor and room it is on until Sextant has learned where it reaches. The signal it gives is on the Live page's Signal map.</div>
-      <div class="row"><span class="grow"></span>${uiButton({ label: "Delete", kind: "danger", onClick: () => this._deleteSelection() })}</div>
-    </div>`;
   }
 
   /** The draft as it should be stored: without the marks the map draws with.
@@ -785,17 +543,101 @@ class SextantEdit extends LitElement {
     return draft;
   }
 
-  _listFor(kind, f) { return kind === "receiver" ? f.receivers : kind === "zone" ? f.zones : kind === "pin" ? f.pins : kind === "remark" ? f.remarks : kind === "radar" ? (f.radars = f.radars || []) : kind === "ap" ? (f.access_points = f.access_points || []) : f.subzones; }
+  /** The floor's list a selection of this kind is in; empty for a kind nobody registers. */
+  _listFor(kind, f) {
+    if (CORE_KINDS.includes(kind)) return kind === "receiver" ? f.receivers : kind === "zone" ? f.zones : kind === "pin" ? f.pins : kind === "remark" ? f.remarks : f.subzones;
+    const key = this._layerFor(kind)?.list;
+    if (typeof key !== "string") return [];
+    if (f[key] == null) f[key] = [];
+    return Array.isArray(f[key]) ? f[key] : [];
+  }
+
+  _layerFor(kind) { return slot("layers").find((l) => l.kind === kind && l.list); }
 
   // --- tools -------------------------------------------------------------------
 
+  _admin() { return this.hass?.user?.is_admin === true; }
+
+  /** The toolbar's tools: the editor's own and the registered ones. */
+  _toolRows() {
+    return toolRows(TOOLS.map(([id, label, icon, tip, order]) => ({ id, label, icon, tip, order })), slot("tools"), { admin: this._admin(), basic: BASIC_TOOLS });
+  }
+
+  /** The registered tools this user has; none may take one of the editor's own ids. */
+  _toolRegs() { return slot("tools").filter((r) => (this._admin() || !r.admin) && !TOOLS.some(([id]) => id === r.id)); }
+
+  /** Add-on code, caught and reported once - a promise that rejects too. */
+  _call(reg, what, fn, fallback) {
+    const out = guarded(reg, what, fn, fallback);
+    if (typeof out?.then === "function") out.then(null, (err) => guarded(reg, what, () => { throw err; }));
+    return out;
+  }
+
+  /** A tool's piece of the page; a promise counts as nothing. */
+  _view(reg, what, fn) {
+    const out = this._call(reg, what, fn, null);
+    return typeof out?.then === "function" ? null : out;
+  }
+
+  /** What the tool's create() answered, asked once per registration. */
+  _toolFor(reg) {
+    if (!reg) return null;
+    let made = this._made.get(reg.id);
+    if (made?.reg !== reg) {
+      if (made) this._call(made.reg, "stop", () => made.tool?.stop?.());
+      made = { reg, tool: this._call(reg, "create", () => reg.create({ lit, ui, editor: this._editor() }), null) };
+      this._made.set(reg.id, made);
+    }
+    return made.tool;
+  }
+
+  /** Make and start the tools (all of them for a new map, else only new ones), and drop those that went away. */
+  _startTools(all) {
+    const regs = this._toolRegs();
+    for (const [id, { reg, tool }] of this._made) {
+      if (regs.some((r) => r.id === id)) continue;
+      this._call(reg, "stop", () => tool?.stop?.());
+      this._made.delete(id);
+    }
+    if (this._tool !== "select" && !this._toolRows().some((t) => t.id === this._tool)) this._setTool("select");
+    for (const reg of regs) {
+      const had = this._made.get(reg.id)?.reg === reg, tool = this._toolFor(reg);
+      if (all || !had) this._call(reg, "start", () => tool?.start?.());
+    }
+  }
+
+  /** What a tool gets of the editor: not the element. */
+  _editor() {
+    const el = this;
+    return {
+      get data() { return el.data; },
+      get hass() { return el.hass; },
+      floor: () => el._floorObj(),
+      floors: () => el._draft?.floor || [],
+      selection: () => el._selection,
+      edit: (key, value) => el._edit(key, value),
+      change: (fn) => {   // one undo step
+        el._snapshot();
+        try { fn(); } finally { el._dirty = true; el._map?.invalidate(); el.requestUpdate(); }
+      },
+      select: (kind, index) => { el._selection = { kind, index }; el._map?.setSelection(el._selection); },
+      remove: () => el._deleteSelection(),
+      useSelect: () => { el._setTool("select"); el._map?.setTool("select"); },
+      awaitTap: (fn) => { el._tap = fn; },
+      message: (text, ms) => toast(el, text, ms),
+      refresh: () => el.requestUpdate(),
+      map: { setLayerData: (id, value) => el._map?.setLayerData(id, value) },
+    };
+  }
+
   _setTool(tool) {
+    const left = tool !== this._tool && this._made.get(this._tool);
+    if (left) this._call(left.reg, "left", () => left.tool?.left?.());
     if ((tool === "circle") !== (this._tool === "circle")) this._map?.cancelDraft();   // a room's corners are not a round spot's centre
     this._tool = tool;
     this._measure = null;
     if (tool !== "receiver") this._placing = null;
-    if (tool !== "ap") this._placingAp = null;
-    if (["receiver", "measure", "pin", "remark", "radar", "ap"].includes(tool)) this._map.setTool("select");
+    if (tool !== "select" && mapTool(tool) === "select") this._map.setTool("select");
     if (tool === "pin" && this._locks.pin) this._setLock("pin", false);   // you are placing pins: they must be reachable
   }
 
@@ -805,8 +647,19 @@ class SextantEdit extends LitElement {
     else if (this._tool === "measure") this._measureClick(e);
     else if (this._tool === "pin") this._placePin(e);
     else if (this._tool === "remark") this._placeRemark(e);
-    else if (this._tool === "radar") this._placeRadar(e);
-    else if (this._tool === "ap" && this._placingAp) this._placeAp(e);
+    else this._placeWithTool(e);
+  }
+
+  _placeWithTool(e) {
+    const reg = this._toolRegs().find((r) => r.id === this._tool), tool = this._toolFor(reg);
+    if (!tool?.place || (reg.kind && this._map.hover?.kind === reg.kind)) return;   // a click on one selects it
+    const failed = (err) => { toast(this, `${reg.label || reg.id}: ${said(err)}`); throw err; };
+    this._call(reg, "place", () => {
+      try {
+        const out = tool.place(this._mapPoint(e));
+        return typeof out?.then === "function" ? out.then(null, failed) : out;
+      } catch (err) { return failed(err); }
+    });
   }
 
   _mapPoint(e) {
@@ -1158,10 +1011,12 @@ class SextantEdit extends LitElement {
     const sel = this._selection, f = this._floorObj();
     if (!sel || !f) return;
     const list = this._listFor(sel.kind, f);
-    const item = list[sel.index];
-    const what = { receiver: "proxy", zone: "room", pin: "anchor", remark: "note", radar: "mmWave sensor", ap: "access point" }[sel.kind] || "spot";
+    const item = list?.[sel.index];
+    if (!item) return;
+    const reg = this._toolRegs().find((r) => r.kind === sel.kind), tool = this._toolFor(reg);
+    const what = { receiver: "proxy", zone: "room", subzone: "spot", pin: "anchor", remark: "note" }[sel.kind] || reg?.noun || "item";
     // An empty note has nothing to name and nothing to lose: no dialog for it.
-    const named = sel.kind === "ap" ? this._apName(item) : item.entity_id ?? item.name ?? item.text;
+    const named = tool?.name ? this._call(reg, "name", () => tool.name(item), null) : item.entity_id ?? item.name ?? item.text;
     if (named && !(await confirmAsync(`Delete ${what} "${named}"?`, { ok: "Delete", danger: true }))) return;
     this._snapshot();
     list.splice(sel.index, 1);
@@ -1177,18 +1032,25 @@ class SextantEdit extends LitElement {
     const sel = this._selection, f = this._floorObj();
     if (!sel || !f) return;
     const list = this._listFor(sel.kind, f);
-    const item = list[sel.index];
+    const item = list?.[sel.index];
+    if (!item) return;
     this._snapshot();
     if (sel.kind === "pin") this._refreshAlignment();
     if (field === "calibrate" || field === "solve" || field === "floor_vote") { if (value === undefined) delete item[field]; else item[field] = value; }
     else if (field === "height" || field === "correction" || field === "hold_s" || field === "near_only_m") item[field] = value === "" || value == null ? undefined : Number(value);
     else if (field === "no_go") item.no_go = !!value;
     else if (field === "entity_id" && sel.kind === "zone") {
-      // A radar limited to this room follows it to its new name - when this is
-      // the room the radar resolves to (the first of that name that is not a no-go area).
+      // What names this room (a radar limited to it) follows it to its new name - when
+      // this is the room that name resolves to (the first of that name that is not a no-go area).
       const target = (f.zones || []).find((z) => !z.no_go && z.entity_id === item.entity_id);
       const free = value && value !== "*" && value !== "auto" && !(f.zones || []).some((z) => z !== item && !z.no_go && z.entity_id === value);
-      if (target === item && free) for (const r of f.radars || []) if (r.room && r.room === item.entity_id) r.room = value;
+      if (target === item && free) {
+        const from = item.entity_id;
+        for (const reg of this._toolRegs()) {
+          const tool = this._toolFor(reg);
+          this._call(reg, "renamedRoom", () => tool?.renamedRoom?.(from, value, f));
+        }
+      }
       item.entity_id = value;
     }
     else item[field] = value;
@@ -1395,6 +1257,8 @@ class SextantEdit extends LitElement {
     const scanners = Object.entries(this.data?.scanners || {}).sort((a, b) => (a[1].name || "").localeCompare(b[1].name || ""));
     const placedAddr = new Set((this._draft?.floor || []).flatMap((fl) => (fl.receivers || []).map((r) => r.address)));
     const proxyHit = optionMatcher(this._proxyFilter);
+    const tools = this._toolRows();
+    const reg = this._toolRegs().find((r) => r.id === this._tool), chosen = this._toolFor(reg);
     return html`
       <div class="modebar">
         ${uiSegmented({ value: listing ? "list" : "map", onChange: (v) => this._setList(v === "list"), options: [{ value: "list", label: "Rooms" }, { value: "map", label: "Map" }] })}
@@ -1411,10 +1275,10 @@ class SextantEdit extends LitElement {
           <button title="Zoom out" aria-label="Zoom out" @click=${() => this._map.zoomBy(1 / 1.3)}><ha-icon icon="mdi:minus"></ha-icon></button>
         </div>
         <div class="toolbar">
-          ${[...BASIC_TOOLS.map((id) => TOOLS.find((t) => t[0] === id)), ...TOOLS.filter(([id]) => id === this._tool && !BASIC_TOOLS.includes(id))]
-            .map(([id, label, icon, tip]) => html`<button class="tool ${this._tool === id ? "active" : ""}" title=${`${label}: ${tip.split(". ")[0]}`} aria-label=${label} aria-pressed=${this._tool === id} @click=${() => this._setTool(id)}><ha-icon icon=${icon}></ha-icon><span>${label}</span></button>`)}
-          ${uiMenu({ label: "More tools", icon: "mdi:dots-horizontal", items: TOOLS.filter(([id]) => !BASIC_TOOLS.includes(id))
-            .map(([id, label, icon, tip]) => ({ label, icon, title: tip, onClick: () => this._setTool(id) })) })}
+          ${[...BASIC_TOOLS.map((id) => tools.find((t) => t.id === id)), ...tools.filter((t) => t.basic && !BASIC_TOOLS.includes(t.id)), ...tools.filter((t) => t.id === this._tool && !t.basic)]
+            .map(({ id, label, icon, tip }) => html`<button class="tool ${this._tool === id ? "active" : ""}" title=${`${label}: ${tip.split(". ")[0]}`} aria-label=${label} aria-pressed=${this._tool === id} @click=${() => this._setTool(id)}><ha-icon icon=${icon}></ha-icon><span>${label}</span></button>`)}
+          ${uiMenu({ label: "More tools", icon: "mdi:dots-horizontal", items: tools.filter((t) => !t.basic)
+            .map(({ id, label, icon, tip }) => ({ label, icon, title: tip, onClick: () => this._setTool(id) })) })}
           <span class="sep"></span>
           ${rooms.length ? uiMenu({ label: "Show one room: zoom to it and fade the rest", icon: "mdi:image-filter-center-focus",
             items: [{ label: "Whole floor", icon: "mdi:floor-plan", onClick: () => this._setFocus(null) }, { divider: true },
@@ -1447,9 +1311,8 @@ class SextantEdit extends LitElement {
               .sort((a, b) => placedAddr.has(a[0]) - placedAddr.has(b[0])) /* unplaced first; stable, so still by name */
               .map(([addr, s]) => html`<option value=${addr} ?selected=${addr === this._placing} ?disabled=${placedAddr.has(addr)}>${s.name || s.slug}${placedAddr.has(addr) ? " (placed)" : ""}${s.area ? ` · ${s.area}` : ""}</option>`)}
           </select></div>` : nothing}
-        ${this._tool === "ap" ? this._renderApPicker() : nothing}
+        ${(chosen?.renderPicker && this._view(reg, "renderPicker", () => chosen.renderPicker())) || nothing}
         ${this._tool === "select" && !sel ? html`<div class="hint passive">Click a proxy, room or spot to edit it; drag it to move it.${locked.length ? ` Locked: ${locked.join(", ")} (the padlock in the toolbar).` : ""}${this._locks.zone ? " A locked room still opens its settings." : ""}</div>` : nothing}
-        ${this._tool === "radar" ? html`<div class="hint">Click where the mmWave sensor is mounted, then pick the device and the way it faces in the side panel.</div>` : nothing}
         ${this._tool === "remark" ? html`<div class="hint">Click where the note goes, then type it in the side panel.</div>` : nothing}
         ${this._tool === "measure" ? html`<div class="hint">
           ${this._measure?.b ? html`${uiField({ label: `Distance between the two points (${lenUnit(this.hass)})`, type: "number", step: 0.01, min: 0.1, onChange: (v) => { this._metres = v; }, style: "width: 240px" })} ${uiButton({ label: "Set scale", kind: "primary", onClick: () => this._applyMeasure(this._metres) })}`
@@ -1571,12 +1434,24 @@ class SextantEdit extends LitElement {
     </div>`;
   }
 
+  /** A layer's item: its tool's card, else its name and Delete. */
+  _renderLayerItem(sel, item, f) {
+    const reg = this._toolRegs().find((r) => r.kind === sel.kind), tool = this._toolFor(reg);
+    const card = tool?.renderSelection ? this._view(reg, "renderSelection", () => tool.renderSelection(item, f)) : null;
+    if (card) return card;
+    const layer = this._layerFor(sel.kind);
+    const name = item.entity_id ?? item.name ?? item.text ?? guarded(layer, "itemId", () => layer.itemId?.(item)) ?? sel.kind;
+    return html`<div class="card">
+      <h4>${name}</h4>
+      <div class="row"><span class="grow"></span>${uiButton({ label: "Delete", kind: "danger", onClick: () => this._deleteSelection() })}</div>
+    </div>`;
+  }
+
   _renderSelection(sel, f) {
     const list = this._listFor(sel.kind, f);
     const item = list?.[sel.index];
     if (!item) return nothing;
-    if (sel.kind === "radar") return this._renderRadar(item);
-    if (sel.kind === "ap") return this._renderAp(item, f);
+    if (!CORE_KINDS.includes(sel.kind)) return this._renderLayerItem(sel, item, f);
     if (sel.kind === "remark") {
       return html`<div class="card">
         <h4>Note</h4>

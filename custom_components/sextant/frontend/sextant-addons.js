@@ -55,6 +55,24 @@
 //   itemId(item)  its id
 //   hit     "before": found before the notes, as access points are; else after them, as mmWave sensors are
 // toggle: { option, label, tip, icon } gives it a switch in Live; there it is drawn and found only while on.
+//
+// A tool is one of the editor's toolbar buttons: { id, order, admin, label, icon, tip, kind, noun, basic,
+// create({ lit, ui, editor }) }. kind is a layer's: selecting one of its items shows this tool's card. noun names one
+// in "Delete ...?". basic keeps the button in the toolbar; others are under More. The editor's own ids are refused.
+// Built-in orders: 10 to 80, mmWave 85, Wi-Fi 90, Note 95.
+// create is asked once per editor and registration, and answers an object; every method is optional:
+//   start()              the editor's map was (re)built: load what the map shows
+//   place(point)         a click on the plan while the tool is chosen (not one on an item of its kind)
+//   renderPicker()       the strip over the map while the tool is chosen
+//   renderSelection(item, floor)  the side card; without it, a name and Delete
+//   placing()            true while something is in hand that a reload would lose
+//   name(item)           its name in "Delete ...?"; nothing means delete without asking
+//   renamedRoom(from, to, floor)  a room got a new name, within the same undo step
+//   left()               another tool was chosen
+//   stop()               the selection changed, or the tool or the editor goes: end polls
+// editor: data, hass, floor(), floors(), selection(), edit(key, value), change(fn) (one undo step), select(kind, index),
+// remove() (delete the selection), useSelect(), awaitTap(fn or null) (the next tap on the plan), message(text, ms),
+// refresh() (render again), map.setLayerData(layerId, value).
 
 export function addons() {
   return (globalThis.sextantAddons ||= { interface: 1, pictures: [], tabs: [] });
@@ -231,4 +249,18 @@ export function tabTag(tab, ctx, defined = (tag) => customElements.get(tag)) {
     asked.catch(() => { if (tags.get(tab) === asked) tags.delete(tab); });
   }
   return tags.get(tab);
+}
+
+// Tools that put no corners on the map: the map stays on "select" for every one but these.
+const DRAWING = ["zone", "subzone", "circle", "nogo"];
+export const mapTool = (tool) => (DRAWING.includes(tool) ? tool : "select");
+
+/** The editor's toolbar: its own tools and the registered ones, in order. basic are those always shown. */
+export function toolRows(builtIn, registered, { admin, basic }) {
+  const own = new Set(builtIn.map((t) => t.id));
+  const added = registered.filter((t) => !own.has(t.id) && (admin || !t.admin)).map((t) => {
+    const label = text(t.label) ? t.label : t.id;
+    return { id: t.id, order: t.order, label, icon: text(t.icon) ? t.icon : "mdi:puzzle", tip: text(t.tip) ? t.tip : label, basic: t.basic === true };
+  });
+  return [...builtIn.map((t) => ({ ...t, basic: basic.includes(t.id) })), ...added].sort((a, b) => a.order - b.order);
 }
