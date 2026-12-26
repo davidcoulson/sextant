@@ -220,7 +220,7 @@ def test_a_cycle_logged_with_the_cross_over_on_says_so_without_a_floor_pull(tmp_
     assert all(out["cross_on"] is False for _row, out in replay.resolve_rows(sextant, rows))
     for row in rows:
         if "settings" in row:
-            row["settings"]["layout"]["tuning"] = {**(row["settings"]["layout"].get("tuning") or {}), "zone_cross_secs": 4}
+            row["settings"]["layout"]["tuning"] = {**(row["settings"]["layout"].get("tuning") or {}), "zone_cross_secs": 4, "zone_hysteresis": True}
             row["settings"]["layout"]["thing_classes"] = {"e": "phone"}
     assert all(out["cross_on"] is False for _row, out in replay.resolve_rows(sextant, rows))   # stored, but rows written since it went
     for row in rows:

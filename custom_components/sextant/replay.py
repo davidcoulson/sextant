@@ -43,15 +43,17 @@ def cross_was_on(layout, row):
 
     Every row carried ``cross`` while the elector existed (its answer was logged at 0 too), so a row
     without it was written since. With it, the ``settings`` line the row was made under (``layout``)
-    says whether zone_cross_secs was above 0; a phone's or watch's room only. Not decidable from the
-    log: whether the elector did move the room on that cycle (no reason was logged), unless it pulled
-    the floor (``rp.el.xo``, see resolve)."""
+    says whether zone_cross_secs was above 0 and zone_hysteresis on; a phone's or watch's room only.
+    Not decidable from the log: whether the elector did move the room on that cycle (no reason was
+    logged), unless it pulled the floor (``rp.el.xo``, see resolve)."""
     if "cross" not in row:
         return False
     if not isinstance(layout, dict):
         return None
-    secs = (layout.get("tuning") or {}).get("zone_cross_secs") if isinstance(layout.get("tuning"), dict) else None
+    tuning = layout.get("tuning") if isinstance(layout.get("tuning"), dict) else {}
+    secs = tuning.get("zone_cross_secs")
     return (isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs > 0
+            and bool(tuning.get("zone_hysteresis", True))
             and (layout.get("thing_classes") or {}).get(row.get("ent")) in ("phone", "watch"))
 
 
@@ -63,7 +65,7 @@ def load_rows(dirpath: str, hours: float, now: float | None = None) -> list:
     was = None   # the layout of the settings line in force
     for r in election_log.iter_rows(dirpath, since):
         if "settings" in r:
-            was = (r["settings"] or {}).get("layout")
+            was = r["settings"].get("layout") if isinstance(r["settings"], dict) else None
         elif r.get("cords") and r.get("floor") and r.get("zone_raw"):
             rows.append({**{k: r.get(k) for k in ("t", "ent", "floor", "cords", "zone_raw", "zone", "anchor", "rms_m", "speed", "activity", "beacon", "closed", "floor_cands", "floors")},
                          "crossed": cross_was_on(was, r)})
@@ -386,7 +388,8 @@ def resolve_rows(core, rows, tuning=None, edit=None, rematch=False):
     vectors = {}
     for r in rows:
         if "settings" in r:
-            layout, marks = r["settings"].get("layout"), r["settings"].get("mark_refs")
+            settings = r["settings"] if isinstance(r["settings"], dict) else {}
+            layout, marks = settings.get("layout"), settings.get("mark_refs")
             if edit is not None and layout:
                 layout = edit(copy.deepcopy(layout)) or layout
             continue
