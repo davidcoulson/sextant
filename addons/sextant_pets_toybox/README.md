@@ -155,8 +155,10 @@ What happens to the two sensors depends on your Sextant:
   later one). Nothing makes the sensors once Toybox is gone. They stay in Home
   Assistant with their names and history but read unavailable, and the cat
   board and the holiday and away pictures stop. Delete the two sensors by hand
-  if you do not want them; install Toybox again and it takes them back as they
-  are.
+  if you do not want them; install Toybox again and it takes them back, with
+  their history. One whose entity id you had changed gets its standard id back
+  when Sextant next starts, if that id is free, and keeps it when Toybox takes
+  it over: check automations and templates that use your own id.
 - **An older Sextant, from 2026.12.25.1.** Deleting the entry gives the two
   sensors back to Sextant, which runs them again, with their history.
 

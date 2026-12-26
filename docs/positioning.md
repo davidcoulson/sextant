@@ -60,9 +60,10 @@ from its dialog on the Things page: **Positioning** is the estimator for
 that thing alone, so a tag the fingerprint makes worse can be geometric
 only. The references are sampled from the proxies' own beacons, and a proxy
 set up to forward those only during a calibration run (it follows
-`binary_sensor.sextant_calibrating`) sends none otherwise: a home on the
-fused or fingerprint estimator wants the add-on
+`binary_sensor.sextant_calibrating`) sends none otherwise: a home with such
+proxies on the fused or fingerprint estimator wants the add-on
 [Sextant Calibration](calibration.md) installed, with auto-calibration on.
+Proxies that forward them all the time need no add-on for this.
 
 **Smoothing.** A constant-velocity Kalman filter on the position, in
 metres so it behaves the same on any plan resolution; it resets on a floor
