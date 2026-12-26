@@ -5045,29 +5045,33 @@ def update_sextant_sensor_state(hass, entity_id, state, attributes=None, now=Non
 NEAREST_PROXY_SHARE = 0.8
 # A cycle with too few readings never reaches the sensor: a longer gap than this (cycles are 4 to 10 s apart) breaks a challenge.
 NEAREST_PROXY_GAP_S = 30.0
-_nearest_proxy = {}   # thing -> the proxy last picked: its address, or the slug when it has none
+_nearest_proxy = {}   # thing -> (the proxy last picked: its address, or the slug when it has none; when it was last heard)
 _nearest_proxy_challenge = {}   # thing -> (the proxy picked over the held one, since when, last the pick)
 _proxy_names = {}     # address -> Bermuda's name for it, refreshed with the identities
 
 def _publish_nearest_proxy(hass, eids):
     """The thing's nearest placed proxy, by the name Bermuda's Nearest Scanner gives it."""
     thing = eids["entity"]
-    heard = {}   # proxy -> its nearest reading (it may be placed on two floors)
+    placed, heard = {}, {}   # proxy -> its slug; and its nearest reading (it may be placed on two floors)
     for floor in eids["data"]["floor"]:
         for r in floor["receivers"]:
             key = r.get("address") or r["entity_id"]
-            if "distance" in r and (key not in heard or r["distance"] < heard[key]["distance"]):
-                heard[key] = r
+            placed[key] = r["entity_id"]
+            if "distance" in r and (key not in heard or r["distance"] < heard[key]):
+                heard[key] = r["distance"]
     name = "unknown"
     if heard:
-        best = min(heard, key=lambda k: heard[k]["distance"])
-        last = _nearest_proxy.get(thing)
-        if last in heard and heard[best]["distance"] > heard[last]["distance"] * NEAREST_PROXY_SHARE:
-            best = last
+        now, secs = time.monotonic(), _tuning(eids["data"], "nearest_proxy_secs")
+        best = min(heard, key=heard.get)
+        last, heard_at = _nearest_proxy.get(thing, (None, now))
+        if last in heard:
+            heard_at = now
+            if heard[best] > heard[last] * NEAREST_PROXY_SHARE:
+                best = last
         challenge = None
-        secs = _tuning(eids["data"], "nearest_proxy_secs")
-        if secs > 0 and last in heard and best != last:
-            now, challenge = time.monotonic(), _nearest_proxy_challenge.get(thing)
+        # Unheard it is held too: a thing misses a cycle at its nearest proxy often. Not for longer than the hold.
+        if best != last and last in placed and now - heard_at < secs:
+            challenge = _nearest_proxy_challenge.get(thing)
             unbroken = challenge and challenge[0] == best and now - challenge[2] <= NEAREST_PROXY_GAP_S
             challenge = (best, challenge[1] if unbroken else now, now)
             if now - challenge[1] >= secs:
@@ -5075,8 +5079,8 @@ def _publish_nearest_proxy(hass, eids):
             else:
                 best = last
         _nearest_proxy_challenge[thing] = challenge
-        _nearest_proxy[thing] = best
-        name = _proxy_names.get(best.lower()) or heard[best]["entity_id"]
+        _nearest_proxy[thing] = (best, heard_at if best == last else now)
+        name = _proxy_names.get(best.lower()) or placed[best]
     else:
         _nearest_proxy.pop(thing, None)
         _nearest_proxy_challenge.pop(thing, None)

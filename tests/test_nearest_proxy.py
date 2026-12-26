@@ -50,8 +50,8 @@ def _held(monkeypatch, secs=None):
         monkeypatch.setattr(core, table, {})
     tuning = {} if secs is None else {"nearest_proxy_secs": secs}
 
-    def cycle(t, until=None, **metres):
-        receivers = [{"entity_id": s, "distance": d} for s, d in metres.items()]
+    def cycle(t, until=None, placed=("hall", "porch", "shed"), **metres):   # the placed ones it does not name are not heard
+        receivers = [{"entity_id": s} for s in placed if s not in metres] + [{"entity_id": s, "distance": d} for s, d in metres.items()]
         for at in [t] if until is None else [*range(t, until, 4), until]:
             monkeypatch.setattr(core.time, "monotonic", lambda: 1000.0 + at)
             core._publish_nearest_proxy(None, {"entity": "cat", "data": {"floor": [{"receivers": receivers}], "tuning": tuning}})
@@ -87,12 +87,27 @@ def test_cycles_that_never_reach_the_sensor_start_the_challenger_over(monkeypatc
     assert cycle(250, hall=2.0, porch=1.4) == "porch"
 
 
-def test_the_held_proxy_unheard_switches_at_once(monkeypatch):
+def test_the_held_proxy_missing_a_cycle_keeps_its_name(monkeypatch):
     cycle = _held(monkeypatch)
     cycle(0, hall=2.0)
-    cycle(10, hall=2.0, porch=1.4)
-    assert cycle(11, porch=5.0, shed=6.0) == "porch"
-    assert cycle(12, porch=5.0, shed=1.0) == "porch"    # and is held in its turn
+    assert cycle(10, porch=5.0, shed=6.0) == "hall"
+    assert cycle(14, hall=2.0, porch=5.0) == "hall"
+    assert cycle(18, until=133, porch=5.0) == "hall"
+    assert cycle(134, porch=5.0) == "porch"    # 120 s since the hall was last heard
+
+
+def test_the_held_proxy_unheard_for_the_whole_hold_goes_to_whichever_is_nearest(monkeypatch):
+    cycle = _held(monkeypatch)
+    cycle(0, hall=2.0)
+    for t in range(4, 116, 8):    # two rivals take turns: neither lasts
+        assert cycle(t, porch=5.0, shed=6.0) == cycle(t + 4, porch=6.0, shed=4.0) == "hall"
+    assert cycle(120, porch=5.0, shed=6.0) == "porch"
+
+
+def test_the_held_proxy_no_longer_placed_switches_at_once(monkeypatch):
+    cycle = _held(monkeypatch)
+    cycle(0, hall=2.0)
+    assert cycle(4, placed=(), porch=5.0) == "porch"
 
 
 def test_the_pick_after_a_silence_is_a_first_pick(monkeypatch):
