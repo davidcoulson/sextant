@@ -188,8 +188,8 @@ def test_the_election_log_says_which_rules_the_recording_exercised(pair, tmp_pat
     folder = tmp_path / "kept" / election_log.LOG_DIRNAME
     folder.mkdir(parents=True)
     rows = [{"t": 1.0, "settings": {}},
-            {"t": 1.0, "ent": "robins_phone", "estimator": "fused", "zone_locked": True, "closed": ["Den"], "anchor": "den_proxy", "cross": None},
-            {"t": 2.0, "ent": "robins_phone", "estimator": "fused", "zone_locked": False, "closed": [], "anchor": None, "cross": None}]
+            {"t": 1.0, "ent": "robins_phone", "estimator": "fused", "zone_locked": True, "closed": ["Den"], "anchor": "den_proxy"},
+            {"t": 2.0, "ent": "robins_phone", "estimator": "fused", "zone_locked": False, "closed": [], "anchor": None}]
     (folder / election_log.file_for(1000.0)).write_text("".join(json.dumps(row) + "\n" for row in rows))
     out = _json(*pair, "--kept", tmp_path / "kept")["rules"]
     assert out["rows"] == 2 and out["fields"]["estimator"] == {"fused": 2}

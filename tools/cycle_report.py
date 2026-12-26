@@ -55,7 +55,7 @@ def _is_set(value) -> str:
 
 
 # The fields of an election log row (election_log.KEEP) that say which rule had its hand in it, and how to name the value.
-RULES = {"estimator": str, "activity": str, "zone_locked": str, "closed": _is_set, "anchor": _is_set, "cross": _is_set}
+RULES = {"estimator": str, "activity": str, "zone_locked": str, "closed": _is_set, "anchor": _is_set}
 
 
 def _run_lines(f):
