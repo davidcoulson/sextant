@@ -12,14 +12,18 @@
  * "screen" = CSS pixels on the canvas. view = {k, tx, ty}: screen = map*k + t.
  */
 
+import { slot, guarded } from "./sextant-addons.js";
+import "./sextant-layer-wifi.js";
+import { PX_PER_M_FALLBACK, radarRoomZone } from "./sextant-layer-radars.js";
+
+export { radarFloorReach } from "./sextant-layer-radars.js";
+
 export const MAP_FRAME_WIDTH = 2000;
 const RECEIVER_SIZE = 10;
 const RECEIVER_SIZE_EDIT = 13;   // proxies are the things people drag: give them a target
 const VERTEX_SIZE = 6;
 const PIN_SIZE = 11;
 const REMARK_SIZE = 9;           // the note's dot; its text hangs off to the right
-const RADAR_SIZE = 11;           // an mmWave sensor's marker
-const AP_SIZE = 10;              // a Wi-Fi access point's marker
 const HIT_SLOP = 8;
 const CIRCLE_MIN_PX = 3;   // a round spot's least radius on screen; the preview starts there too
 // Closest zoom: 20 screen px per map px, enough for a bedside table to fill a phone.
@@ -29,6 +33,8 @@ const HUES = [205, 25, 140, 95, 320, 45, 260, 180, 0, 60];
 // Who wins a crowded patch of plan when labels are laid out (see _flushLabels).
 // The thing you picked out first, then the things, then the plan they sit on.
 const LABEL_PRIO = { focus: 4, thing: 3, place: 2, other: 2, proxy: 1 };
+// The kinds the map handles itself, with the floor list of those that are one point. Any other kind is a layer's.
+const CORE_KINDS = { thing: null, receiver: "receivers", pin: "pins", remark: "remarks", zone: null, subzone: null };
 /** A signal level's colour: red at -80 dBm and below, through amber, to green
  * from -50 dBm up. Shared with the Live page's legend. */
 export function signalColour(dbm, alpha = 1) {
@@ -305,20 +311,6 @@ function distToSegment(p, a, b) {
 export const WALL_SNAP_M = 0.25;
 export const WALL_RELEASE_M = 0.6;
 export const WALL_INSET_M = 0.05;
-const PX_PER_M_FALLBACK = 40; // an unscaled floor: 2000 px frame at ~50 m
-
-/** How far across the floor an mmWave sensor covers, in metres
- * (radars.floor_reach_m): on the wall its range less the slant from its
- * height down to a chest (1 m up); on the ceiling the circle its ±fov/2
- * cone makes at chest height, no further than the range reaches. */
-export function radarFloorReach(r, rangeM = 6, fovDeg = 120) {
-  const dh = (Number(r?.height_m) || 0) - 1.0;
-  if (r?.mount === "ceiling") {
-    if (!(dh > 0)) return rangeM;
-    return Math.min(dh * Math.tan((fovDeg / 2) * Math.PI / 180), Math.sqrt(Math.max(rangeM * rangeM - dh * dh, 0)));
-  }
-  return dh > 0 ? Math.sqrt(Math.max(rangeM * rangeM - dh * dh, 0)) : rangeM;
-}
 
 /** Lining an mmWave sensor up from one target: where it put you (`frozen`)
  * and where you were (`at`), both on the plan, the sensor at `from`.
@@ -804,11 +796,8 @@ export class SextantMap {
     this.tool = "select";
     this.selection = null; // {kind:'receiver'|'zone'|'subzone'|'pin'|'thing', index, vertex?}
     this.pinGhosts = [];
-    this.radarInfo = {};     // device_id -> {name, range_m, fov_deg}: how far each radar sees
-    this.radarTargets = [];  // mmWave targets on this floor: [{cords, thing, room, radar_name}]
-    this.radarLive = null;   // the Edit page's selected radar, live: {radar_id, targets: [{index, cords}]}
-    this.radarCalib = null;  // lining a radar up: {from: [x, y] the sensor, frozen: [x, y], at: [x, y] | null}
-    this.apInfo = null;      // mac -> {name, clients, online}: the UniFi access points, null until known
+    this.layerData = new Map();   // layer id -> what the host last gave it (setLayerData)
+    this.isAdmin = false;    // whether admin-only layers are shown
     this.focusWifi = null;   // the focused thing's Wi-Fi link: {ent, x, y, name}, or null
     this.errorMap = null;    // the Advice page's predicted-error map: {grid, err, err_after, bad, stars, after}
     this.wifiHeat = null;    // the Wi-Fi signal map: {cells, mode: "signal"|"ap", names: {mac: name}, colours: {mac: css}}
@@ -824,9 +813,12 @@ export class SextantMap {
     this._resize = new ResizeObserver(() => this._onResize());
     this._resize.observe(canvas);
     this._onResize();
+    this._onAddons = () => this.invalidate();   // an add-on's layer can arrive after the page is open
+    globalThis.window?.addEventListener?.("sextant-addons", this._onAddons);
   }
 
   destroy() {
+    globalThis.window?.removeEventListener?.("sextant-addons", this._onAddons);
     this._resize.disconnect();
     cancelAnimationFrame(this._raf);
     this._raf = 0;
@@ -1071,18 +1063,19 @@ export class SextantMap {
       if (this.host.onSelect) this.host.onSelect(hit);
       const m = this.toMap(p);
       const origin = this._itemPoints(hit);
-      this._drag = { kind: "item", hit, start: m, moved: false, origin, initial: origin.map((q) => ({ ...q })),
+      this._drag = { kind: "item", hit, list: this._pointList(hit.kind), start: m, moved: false, origin, initial: origin.map((q) => ({ ...q })),
                      // A room dragged whole takes its spots along; with Shift, everything inside it.
                      carry: hit.kind === "zone" && hit.vertex == null && hit.edge == null ? this._roomContents(hit.index, e.shiftKey) : [] };
       if (this.host.onDragStart) this.host.onDragStart(hit);
       this.invalidate();
       return;
     }
-    if (hit && e.button === 0 && this.mode !== "edit" && (hit.kind === "thing" || hit.kind === "receiver" || hit.kind === "ap")) {
+    const point = !!hit && this._isLayerKind(hit.kind);
+    if (hit && e.button === 0 && this.mode !== "edit" && (hit.kind === "thing" || hit.kind === "receiver" || point)) {
       // A proxy is worth a click outside the editor too: the host shows what
       // it is and what it is doing. An access point is selected on the map
       // only, so a tap names it on a phone, where nothing hovers.
-      this.selection = hit.kind === "thing" || hit.kind === "ap" ? hit : null;
+      this.selection = hit.kind === "thing" || point ? hit : null;
       if (this.host.onSelect) this.host.onSelect(hit);
     } else if (this.mode !== "edit" && this.host.onSelect && (!hit || e.button === 0)) {
       // Outside the editor a room or a spot is not something to select, so a
@@ -1094,7 +1087,7 @@ export class SextantMap {
       if (this.host.onSelect) this.host.onSelect(null);
     }
     // On the error map a proxy's hit region may cover a whole 1 m square: the square wins.
-    const onThing = !this.errorMap && hit && (hit.kind === "thing" || hit.kind === "receiver" || hit.kind === "ap");
+    const onThing = !this.errorMap && hit && (hit.kind === "thing" || hit.kind === "receiver" || point);
     const planClick = e.button === 0 && this.mode !== "edit" && !onThing ? this.toMap(p) : null;
     this._drag = { kind: "pan", start: p, view: { ...this.view }, moved: false, slop: e.pointerType === "touch" ? 10 : 3, planClick };
   }
@@ -1121,12 +1114,8 @@ export class SextantMap {
   _restoreDrag(d) {
     if (d?.kind !== "item" || !d.moved) return false;
     const f = this.floor, hit = d.hit, at = d.initial || d.origin;
-    if (hit.kind === "receiver") f.receivers[hit.index].cords = { ...at[0] };
-    else if (hit.kind === "pin") f.pins[hit.index].cords = { ...at[0] };
-    else if (hit.kind === "remark") f.remarks[hit.index].cords = { ...at[0] };
-    else if (hit.kind === "radar") f.radars[hit.index].cords = { ...at[0] };
-    else if (hit.kind === "ap") f.access_points[hit.index].cords = { ...at[0] };
-    else (hit.kind === "zone" ? f.zones : f.subzones)[hit.index].cords = at.map((q) => ({ ...q }));
+    if (hit.kind === "zone" || hit.kind === "subzone") (hit.kind === "zone" ? f.zones : f.subzones)[hit.index].cords = at.map((q) => ({ ...q }));
+    else if (d.list && at[0]) f[d.list][hit.index].cords = { ...at[0] };
     for (const c of d.carry || []) f[c.list][c.index].cords = Array.isArray(c.origin) ? c.origin.map((q) => ({ ...q })) : { ...c.origin };
     this._snap = null; this._pinSnap = null;
     return true;
@@ -1148,8 +1137,8 @@ export class SextantMap {
   }
 
   /** What dragging room ``index`` takes along: its spots (a spot belongs to
-   * its room), and with ``everything`` also the proxies, mmWave sensors,
-   * access points and notes inside it. Anchors never move - they are how the
+   * its room), and with ``everything`` also the proxies, notes and every
+   * layer's items (mmWave sensors, access points, ...) inside it. Anchors never move - they are how the
    * floors line up. */
   _roomContents(index, everything) {
     const f = this.floor, room = f?.zones?.[index];
@@ -1165,8 +1154,10 @@ export class SextantMap {
       }
     });
     if (everything) {
-      for (const list of ["receivers", "radars", "access_points", "remarks"]) {
-        (f[list] || []).forEach((it, i) => { if (it.cords && pointInPolygon(it.cords, ring)) out.push({ list, index: i, origin: { ...it.cords } }); });
+      // Every list of points on the floor, also one whose layer is not registered. Pins are anchors.
+      const others = Object.keys(f).filter((key) => Array.isArray(f[key]) && !["zones", "subzones", "pins"].includes(key));
+      for (const list of new Set(["receivers", "radars", "access_points", "remarks", ...others])) {
+        (f[list] || []).forEach((it, i) => { if (it?.cords && pointInPolygon(it.cords, ring)) out.push({ list, index: i, origin: { ...it.cords } }); });
       }
     }
     return out;
@@ -1188,13 +1179,19 @@ export class SextantMap {
     this.invalidate();
   }
 
+  /** The floor list a one-point kind is kept in; null for rooms, spots, things and a layer that is gone. */
+  _pointList(kind) {
+    return Object.hasOwn(CORE_KINDS, kind) ? CORE_KINDS[kind] : slot("layers").find((l) => l.kind === kind && l.list)?.list ?? null;
+  }
+
+  _isLayerKind(kind) { return !Object.hasOwn(CORE_KINDS, kind) && !!this._pointList(kind); }
+
   _itemPoints(hit) {
     const f = this.floor;
-    if (hit.kind === "receiver") { const r = f.receivers[hit.index]; return [{ x: r.cords.x, y: r.cords.y }]; }
-    if (hit.kind === "pin") { const q = f.pins[hit.index]; return [{ x: q.cords.x, y: q.cords.y }]; }
-    if (hit.kind === "remark") { const q = f.remarks[hit.index]; return [{ x: q.cords.x, y: q.cords.y }]; }
-    if (hit.kind === "radar") { const q = f.radars[hit.index]; return [{ x: q.cords.x, y: q.cords.y }]; }
-    if (hit.kind === "ap") { const q = f.access_points[hit.index]; return [{ x: q.cords.x, y: q.cords.y }]; }
+    if (hit.kind !== "zone" && hit.kind !== "subzone") {
+      const q = f[this._pointList(hit.kind)]?.[hit.index];
+      return q ? [{ x: q.cords.x, y: q.cords.y }] : [];
+    }
     const list = hit.kind === "zone" ? f.zones : f.subzones;
     return (list[hit.index].cords || []).map((q) => ({ x: q.x, y: q.y }));
   }
@@ -1245,6 +1242,7 @@ export class SextantMap {
     const dx = m.x - d.start.x, dy = m.y - d.start.y;
     if (Math.abs(dx) + Math.abs(dy) > 0.5) d.moved = true;
     const f = this.floor, hit = d.hit;
+    d.list ??= this._pointList(hit.kind);
     if (hit.kind === "receiver") {
       const raw = { x: d.origin[0].x + dx, y: d.origin[0].y + dy };
       if (this.options.wallSnap !== false && !e.altKey) {
@@ -1264,18 +1262,13 @@ export class SextantMap {
       const corner = this._free(e) ? null : snapToVertex(raw, f.zones, (HIT_SLOP * 1.5) / this.view.k);
       f.pins[hit.index].cords = corner || raw;
       this._pinSnap = corner;
-    } else if (hit.kind === "remark") {
-      // A note has to be caught here: the branch below is rooms-or-spots, and
-      // a note used to fall into it and have its one point written over the
-      // spot at the same index. That is how two bedside tables lost every
-      // corner but one and vanished from the plan (2026-09-22).
-      f.remarks[hit.index].cords = { x: d.origin[0].x + dx, y: d.origin[0].y + dy };
-    } else if (hit.kind === "radar") {
-      // Caught for the same reason as a note: the branch below is rooms-or-spots.
-      f.radars[hit.index].cords = { x: d.origin[0].x + dx, y: d.origin[0].y + dy };
-    } else if (hit.kind === "ap") {
-      // And an access point: one point, never the rooms-or-spots branch below.
-      f.access_points[hit.index].cords = { x: d.origin[0].x + dx, y: d.origin[0].y + dy };
+    } else if (hit.kind !== "zone" && hit.kind !== "subzone") {
+      // A note or a layer's item: one point. It has to be caught here: the
+      // branch below is rooms-or-spots, and a note used to fall into it and
+      // have its one point written over the spot at the same index. That is
+      // how two bedside tables lost every corner but one and vanished from the
+      // plan (2026-09-22). A layer that has gone leaves no list: nothing moves.
+      if (d.list) f[d.list][hit.index].cords = { x: d.origin[0].x + dx, y: d.origin[0].y + dy };
     } else {
       const list = hit.kind === "zone" ? f.zones : f.subzones;
       const item = list[hit.index];
@@ -1330,12 +1323,8 @@ export class SextantMap {
     if (d.kind === "item" && d.moved && !d.home) {
       const f = this.floor, hit = d.hit;
       const round = (q) => ({ x: Math.round(q.x * 1000) / 1000, y: Math.round(q.y * 1000) / 1000 });
-      if (hit.kind === "receiver") f.receivers[hit.index].cords = round(f.receivers[hit.index].cords);
-      else if (hit.kind === "pin") f.pins[hit.index].cords = round(f.pins[hit.index].cords);
-      else if (hit.kind === "remark") f.remarks[hit.index].cords = round(f.remarks[hit.index].cords);
-      else if (hit.kind === "radar") f.radars[hit.index].cords = round(f.radars[hit.index].cords);
-      else if (hit.kind === "ap") f.access_points[hit.index].cords = round(f.access_points[hit.index].cords);
-      else { const list = hit.kind === "zone" ? f.zones : f.subzones; list[hit.index].cords = list[hit.index].cords.map(round); }
+      if (hit.kind === "zone" || hit.kind === "subzone") { const list = hit.kind === "zone" ? f.zones : f.subzones; list[hit.index].cords = list[hit.index].cords.map(round); }
+      else if (d.list) f[d.list][hit.index].cords = round(f[d.list][hit.index].cords);
       for (const c of d.carry || []) { const it = f[c.list][c.index]; it.cords = Array.isArray(it.cords) ? it.cords.map(round) : round(it.cords); }
       if (this.host.onChange) this.host.onChange(hit.kind, hit.index);
     }
@@ -1389,12 +1378,23 @@ export class SextantMap {
       }
     }
     const edit = this.mode === "edit";
-    if (edit || this.options.access_points) {
-      for (let i = (f.access_points || []).length - 1; i >= 0; i--) {
-        const q = f.access_points[i].cords;
-        if (q && Math.hypot(q.x - m.x, q.y - m.y) <= (AP_SIZE * 1.3) / this.view.k) return { kind: "ap", index: i, id: f.access_points[i].mac };
+    // Topmost first: the reverse of the order they are drawn in.
+    const points = this._layers().filter((l) => l.list && l.kind && !Object.hasOwn(CORE_KINDS, l.kind)).reverse();
+    const layerHit = (before) => {
+      for (const l of points) {
+        if ((l.hit === "before") !== before || !Array.isArray(f[l.list])) continue;
+        const items = f[l.list];
+        for (let i = items.length - 1; i >= 0; i--) {
+          const q = items[i]?.cords;
+          if (q && Math.hypot(q.x - m.x, q.y - m.y) <= guarded(l, "radius", () => l.radius(items[i])) / this.view.k) {
+            return { kind: l.kind, index: i, id: guarded(l, "itemId", () => l.itemId(items[i])) };
+          }
+        }
       }
-    }
+      return null;
+    };
+    const first = layerHit(true);
+    if (first) return first;
     if (edit) {
       // Notes before everything: a note is deliberately placed ON the thing it
       // is about - the proxy that is going here, the spot to check - so it has
@@ -1404,11 +1404,9 @@ export class SextantMap {
         const q = f.remarks[i].cords;
         if (q && Math.hypot(q.x - m.x, q.y - m.y) <= REMARK_SIZE / this.view.k) return { kind: "remark", index: i, id: f.remarks[i].remark_id };
       }
-      for (let i = (f.radars || []).length - 1; i >= 0; i--) {
-        const q = f.radars[i].cords;
-        if (q && Math.hypot(q.x - m.x, q.y - m.y) <= (RADAR_SIZE * 1.3) / this.view.k) return { kind: "radar", index: i, id: f.radars[i].radar_id };
-      }
     }
+    const next = layerHit(false);
+    if (next) return next;
     if (edit && !this.locks.pin) {
       // Pins first: they sit on corners, where walls and proxies also are,
       // and a pin under a proxy would otherwise be unreachable. The reverse
@@ -1512,9 +1510,7 @@ export class SextantMap {
     // Notes draw in both modes: one is written while planning and read while
     // standing in the room with the Live page open, which is the whole point.
     this._drawRemarks(ctx, f.remarks || []);
-    if (this.mode === "edit") this._drawRadars(ctx, f.radars || []);
-    if (this.mode === "edit" || this.options.access_points) this._drawAccessPoints(ctx, f.access_points || []);
-    this._drawRadarTargets(ctx);
+    for (const layer of this._layers()) this._drawLayer(ctx, layer, f);
     if (this.suggestions.length) {
       // Everything labelled so far belongs to the plan, so it goes down before
       // the scrim and fades with it. Labels queued after this line are the
@@ -1553,6 +1549,38 @@ export class SextantMap {
     // Every frame is a chance the view moved: the host's own overlays (the
     // quick-pin ring's "Couch · Great Room") follow the plan under them.
     if (this.host.onView) this.host.onView(this.view);
+  }
+
+  /** The layers of this mode, in the order they are drawn: the plan's, then the live ones. In Live, one with a
+   * switch only while it is on. */
+  _layers() {
+    const edit = this.mode === "edit";
+    const shown = slot("layers").filter((l) => (!l.admin || this.isAdmin)
+      && (!Array.isArray(l.modes) || l.modes.includes(edit ? "edit" : "live"))
+      && (edit || !l.toggle || this.options[l.toggle.option]));
+    return [...shown.filter((l) => l.place !== "live"), ...shown.filter((l) => l.place === "live")];
+  }
+
+  _drawLayer(ctx, layer, f) {
+    const is = (at, i) => !!layer.kind && at?.kind === layer.kind && at.index === i;
+    const m = {
+      k: this.view.k, mode: this.mode === "edit" ? "edit" : "live", floor: f, scale: f.scale || PX_PER_M_FALLBACK,
+      dark: this.dark, options: this.options, data: this.layerData.get(layer.id), thingRadius: THING_RADIUS,
+      items: Array.isArray(f[layer.list]) ? f[layer.list] : [],
+      selected: (i) => is(this.selection, i), hovered: (i) => is(this.hover, i),
+      label: (text, x, y, { px = 11, alpha, glyph, prio } = {}) => this._label(ctx, text, x, y, px, alpha, glyph, LABEL_PRIO[prio]),
+      css: (name, fallback) => this._css(name, fallback),
+    };
+    // Canvas does not tell how deep its saves are: they are counted while the layer draws, so that one that threw
+    // half way (or restores too often) leaves the state as it found it.
+    const { save, restore } = ctx;
+    let depth = 0;
+    save.call(ctx);
+    ctx.save = () => { depth++; save.call(ctx); };
+    ctx.restore = () => { if (depth) { depth--; restore.call(ctx); } };
+    guarded(layer, "draw", () => layer.draw(ctx, m));   // never throws
+    Object.assign(ctx, { save, restore });
+    while (depth-- >= 0) restore.call(ctx);
   }
 
   /** The floor plan with the dark-theme filter already applied, made once per
@@ -1874,10 +1902,15 @@ export class SextantMap {
    * pin disagrees with the others (`miss`, metres, set by the editor). */
   /** Where the other floors say this floor's pins are, in this floor's px. */
   setPinGhosts(ghosts) { this.pinGhosts = ghosts || []; this.invalidate(); }
-  setRadarInfo(info) { this.radarInfo = info || {}; this.invalidate(); }
-  setRadarTargets(list) { this.radarTargets = list || []; this.invalidate(); }
-  setRadarLive(live) { this.radarLive = live || null; this.invalidate(); }
-  setRadarCalib(calib) { this.radarCalib = calib || null; this.invalidate(); }
+  setLayerData(layerId, value) { this.layerData.set(layerId, value); this.invalidate(); }
+  /** device_id -> {name, range_m, fov_deg}: how far each radar sees. */
+  setRadarInfo(info) { this.setLayerData("radars", info || {}); }
+  /** mmWave targets on this floor: [{cords, thing, room, radar_name}]. */
+  setRadarTargets(list) { this.setLayerData("radar_targets", list || []); }
+  /** The Edit page's selected radar, live: {radar_id, targets: [{index, cords}]}. */
+  setRadarLive(live) { this.setLayerData("radar_live", live || null); }
+  /** Lining a radar up: {from: [x, y] the sensor, frozen: [x, y], at: [x, y] | null}. */
+  setRadarCalib(calib) { this.setLayerData("radar_calib", calib || null); }
   /** The Advice page's error map for this floor, or null: {grid: {x0, y0
    * (first cell centre), step, w, h}, err, err_after (metres, row-major),
    * bad: [{x, y, size}], stars: [{x, y}], after (draw err_after)}. */
@@ -1947,7 +1980,7 @@ export class SextantMap {
   /** Whether what is under the pointer hides the map's readout: a thing or
    * an access point does. A proxy does not - the proxies sample their own
    * squares, so one sits in most of them - nor does the room under it. */
-  _wifiCellBlocked(hit) { return !!hit && (hit.kind === "thing" || hit.kind === "ap"); }
+  _wifiCellBlocked(hit) { return !!hit && (hit.kind === "thing" || this._isLayerKind(hit.kind)); }
 
   /** The point the readout is for, kept as a plan point: the map reloads
    * every minute, and a still pointer must stay read across it. */
@@ -2007,187 +2040,11 @@ export class SextantMap {
 
   /** The UniFi access points: [{mac, name, clients, online}], or null when
    * the list is not known (then none is marked as missing). */
-  setAccessPoints(list) { this.apInfo = Array.isArray(list) ? Object.fromEntries(list.map((a) => [a.mac, a])) : null; this.invalidate(); }
-
-  /** Wi-Fi access points: a round marker with the Wi-Fi fan in it, so it is
-   * never mistaken for a proxy (a diamond) - nothing positions by these. One
-   * the controller says is offline is red; one it does not know (replaced,
-   * or the integration is gone) is orange, like an unmatched proxy. */
-  _drawAccessPoints(ctx, aps) {
-    const k = this.view.k, edit = this.mode === "edit";
-    aps.forEach((ap, index) => {
-      if (!ap.cords) return;
-      const info = this.apInfo?.[ap.mac];
-      const selected = this.selection?.kind === "ap" && this.selection.index === index;
-      const hovered = this.hover?.kind === "ap" && this.hover.index === index;
-      const missing = this.apInfo && !info;
-      const face = missing ? "#e0a54a" : info && info.online === false ? "#d9534f" : "#4f5bd5";
-      const s = ((selected || hovered) ? AP_SIZE * 1.3 : AP_SIZE) / k;
-      const { x, y } = ap.cords;
-      ctx.save();
-      ctx.globalAlpha = edit ? 1 : 0.9;
-      ctx.fillStyle = face; ctx.strokeStyle = selected ? "#ffd166" : "#ffffff"; ctx.lineWidth = (selected ? 3 : 1.5) / k;
-      ctx.beginPath(); ctx.arc(x, y, s, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      // The fan: a dot low in the circle and two arcs opening upwards from it.
-      const cy = y + s * 0.42;
-      ctx.fillStyle = "#ffffff";
-      ctx.beginPath(); ctx.arc(x, cy, s * 0.14, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = "#ffffff"; ctx.lineWidth = Math.max(s * 0.16, 1 / k); ctx.lineCap = "round";
-      for (const r of [0.42, 0.74]) { ctx.beginPath(); ctx.arc(x, cy, s * r, -Math.PI * 0.78, -Math.PI * 0.22); ctx.stroke(); }
-      ctx.restore();
-      if (this.options.labels && (edit || hovered || selected)) {
-        const name = info?.name || ap.name || ap.mac || "access point";
-        const text = !ap.mac ? "Wi-Fi: pick the access point" : !edit && info?.clients != null ? `${name} · ${info.clients} client${info.clients === 1 ? "" : "s"}` : name;
-        this._label(ctx, text, x, y + (AP_SIZE + 10) / k, 10, 0.85, null, selected || hovered ? LABEL_PRIO.focus : LABEL_PRIO.proxy);
-      }
-    });
-  }
+  setAccessPoints(list) { this.setLayerData("access_points", Array.isArray(list) ? Object.fromEntries(list.map((a) => [a.mac, a])) : null); }
 
   /** Placed mmWave sensors (Edit): a marker, the way it faces, and the wedge
    * it sees - its range as set on the device, ±60 degrees. */
-  /** The room an mmWave sensor's targets are kept to, as the backend picks it
-   * (_radar_room): its `room` by name, "*" for none, else the room it is in or
-   * within half a metre of - it is usually on the wall. */
-  _radarRoomZone(r) {
-    if (r.room === "*") return null;
-    const zones = (this.floor?.zones || []).filter((z) => !z.no_go && (z.cords || []).length >= 3);
-    if (r.room && r.room !== "auto") { const named = zones.find((z) => z.entity_id === r.room); if (named) return named; }
-    const scale = this.floor?.scale || PX_PER_M_FALLBACK;
-    const p = r.cords;
-    const inside = (pts) => {
-      let hit = false;
-      for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-        const a = pts[i], b = pts[j];
-        if ((a.y > p.y) !== (b.y > p.y) && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) hit = !hit;
-      }
-      return hit;
-    };
-    const edgeDist = (pts) => Math.min(...pts.map((a, i) => {
-      const b = pts[(i + 1) % pts.length];
-      const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy || 1;
-      const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2));
-      return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
-    }));
-    let best = null, bestD = Infinity;
-    for (const z of zones) {
-      const d = inside(z.cords) ? 0 : edgeDist(z.cords);
-      if (d < bestD) { best = z; bestD = d; }
-    }
-    return bestD <= 0.5 * scale ? best : null;
-  }
-
-  _drawRadars(ctx, radars) {
-    const k = this.view.k, scale = this.floor?.scale || PX_PER_M_FALLBACK;
-    radars.forEach((r, index) => {
-      if (!r.cords) return;
-      const info = this.radarInfo[r.device_id] || {};
-      // On the wall the range is a slant from the mounting height to a chest
-      // (1 m up): across the floor it reaches that much less. On the ceiling
-      // it covers a circle below it (radars.floor_reach_m).
-      const reach = radarFloorReach(r, info.range_m || 6, info.fov_deg || 120) * scale;
-      const room = this._radarRoomZone(r);
-      const half = ((info.fov_deg || 120) / 2) * Math.PI / 180;
-      const a0 = ((r.heading || 0) * Math.PI) / 180 - Math.PI / 2;   // 0 = up the plan, clockwise
-      const ceiling = r.mount === "ceiling";
-      const selected = this.selection?.kind === "radar" && this.selection.index === index;
-      const hovered = this.hover?.kind === "radar" && this.hover.index === index;
-      const colour = r.device_id ? "#1f9e89" : "#e0a54a";
-      ctx.save();
-      const wedge = new Path2D();
-      if (ceiling) wedge.arc(r.cords.x, r.cords.y, reach, 0, Math.PI * 2);
-      else { wedge.moveTo(r.cords.x, r.cords.y); wedge.arc(r.cords.x, r.cords.y, reach, a0 - half, a0 + half); wedge.closePath(); }
-      ctx.fillStyle = colour;
-      if (room) {
-        // Kept to a room: the part it counts is filled, the rest of what it
-        // sees (through the walls) is only outlined.
-        ctx.save();
-        const clip = new Path2D();
-        room.cords.forEach((c, i) => (i ? clip.lineTo(c.x, c.y) : clip.moveTo(c.x, c.y))); clip.closePath();
-        ctx.clip(clip);
-        ctx.globalAlpha = selected ? 0.22 : 0.1;
-        ctx.fill(wedge);
-        ctx.restore();
-      } else {
-        ctx.globalAlpha = selected ? 0.22 : 0.1;
-        ctx.fill(wedge);
-      }
-      ctx.globalAlpha = selected ? 0.9 : 0.45;
-      ctx.strokeStyle = colour; ctx.lineWidth = 1.5 / k; ctx.setLineDash([6 / k, 4 / k]); ctx.stroke(wedge); ctx.setLineDash([]);
-      ctx.globalAlpha = 1;
-      const s = ((selected || hovered) ? RADAR_SIZE * 1.3 : RADAR_SIZE) / k;
-      ctx.fillStyle = colour; ctx.strokeStyle = selected ? "#ffd166" : "#ffffff"; ctx.lineWidth = (selected ? 3 : 1.5) / k;
-      ctx.beginPath(); ctx.arc(r.cords.x, r.cords.y, s, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      // Which way it faces: a stroke from the centre out past the rim.
-      ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2.5 / k;
-      ctx.beginPath(); ctx.moveTo(r.cords.x, r.cords.y); ctx.lineTo(r.cords.x + Math.cos(a0) * s * 1.9, r.cords.y + Math.sin(a0) * s * 1.9); ctx.stroke();
-      ctx.restore();
-      this._label(ctx, info.name || (r.device_id ? "mmWave" : "mmWave: pick the device"), r.cords.x, r.cords.y + (RADAR_SIZE + 10) / k, 10, 0.85, null,
-                  selected || hovered ? LABEL_PRIO.focus : LABEL_PRIO.proxy);
-    });
-  }
-
-  /** mmWave targets. Edit, with a radar selected: its targets right now,
-   * numbered, to check the direction against. Live: a target no tracked
-   * thing accounts for, as a hollow marker - someone Sextant has no device for. */
-  _drawRadarTargets(ctx) {
-    const k = this.view.k;
-    if (this.mode === "edit") {
-      for (const t of this.radarLive?.targets || []) {
-        const [x, y] = t.cords;
-        ctx.save();
-        // A target outside the sensor's room is hollow: seen, not counted.
-        ctx.fillStyle = t.outside ? "rgba(214,51,132,0.15)" : "#d63384"; ctx.strokeStyle = t.outside ? "#d63384" : "#ffffff"; ctx.lineWidth = 2 / k;
-        if (t.outside) ctx.setLineDash([3 / k, 2 / k]);
-        ctx.beginPath(); ctx.arc(x, y, 7 / k, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); ctx.setLineDash([]);
-        ctx.fillStyle = t.outside ? "#d63384" : "#ffffff"; ctx.font = `700 ${9 / k}px system-ui, sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.fillText(String(t.index), x, y);
-        ctx.restore();
-        // A 3D radar knows how high the target is (the host words it, in its units).
-        if (t.heightLabel) this._label(ctx, t.heightLabel, x, y + 15 / k, 9, 0.8, null, LABEL_PRIO.thing);
-      }
-      this._drawRadarCalib(ctx);
-      return;
-    }
-    for (const t of this.radarTargets) {
-      if (t.thing) continue;          // a tracked thing is drawn as itself
-      const [x, y] = t.cords;
-      // A track the sensor has just found is faint until it has been seen
-      // long enough to count; one the sensor has lost stays, fainter, where
-      // it was until its hold runs out.
-      const fresh = t.state === "new", held = t.state === "held";
-      const r = (fresh ? THING_RADIUS * 0.7 : THING_RADIUS) / k;
-      ctx.save();
-      if (fresh || held) ctx.globalAlpha = 0.45;
-      ctx.fillStyle = this.dark ? "rgba(40,46,56,0.85)" : "rgba(255,255,255,0.85)";
-      ctx.strokeStyle = this.dark ? "#9fb3c8" : "#5b6b7c"; ctx.lineWidth = 2 / k; ctx.setLineDash([4 / k, 3 / k]);
-      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); ctx.setLineDash([]);
-      ctx.fillStyle = ctx.strokeStyle; ctx.font = `700 ${13 / k}px system-ui, sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText("?", x, y + 0.5 / k);
-      ctx.restore();
-      if (!fresh) this._label(ctx, held ? "untracked · held" : "untracked", x, y + r + 9 / k, 10, held ? 0.5 : 0.8, null, LABEL_PRIO.thing);
-    }
-  }
-
-  /** Lining a radar up (Edit): the target frozen where the sensor put it, and,
-   * once clicked, where you were really standing - the turn between the two
-   * lines from the sensor is how far its facing is off. */
-  _drawRadarCalib(ctx) {
-    const c = this.radarCalib;
-    if (!c?.frozen || !c.from) return;
-    const k = this.view.k, [sx, sy] = c.from;
-    ctx.save();
-    ctx.lineWidth = 2 / k; ctx.setLineDash([5 / k, 4 / k]);
-    ctx.strokeStyle = "#f08c00";
-    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(c.frozen[0], c.frozen[1]); ctx.stroke();
-    if (c.at) { ctx.strokeStyle = "#2b8a3e"; ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(c.at[0], c.at[1]); ctx.stroke(); }
-    ctx.setLineDash([]);
-    ctx.fillStyle = "#f08c00"; ctx.strokeStyle = "#ffffff";
-    ctx.beginPath(); ctx.arc(c.frozen[0], c.frozen[1], 8 / k, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    if (c.at) { ctx.fillStyle = "#2b8a3e"; ctx.beginPath(); ctx.arc(c.at[0], c.at[1], 8 / k, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
-    ctx.restore();
-    this._label(ctx, "where it saw you", c.frozen[0], c.frozen[1] - 16 / k, 10, 0.9, null, LABEL_PRIO.focus);
-    if (c.at) this._label(ctx, "where you were", c.at[0], c.at[1] + 16 / k, 10, 0.9, null, LABEL_PRIO.focus);
-  }
+  _radarRoomZone(r) { return radarRoomZone(this.floor, r); }
 
   /** Notes: a small dot where the click was, the text on a plate beside it.
    *

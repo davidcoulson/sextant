@@ -19,7 +19,7 @@ import { signalColour, distanceColour, SextantMap, thingColor, thingHue, stalene
 import { sharedStyles, widgetStyles, fmtAge, fmtNum, toast, confirmAsync, ensureHaComponents, uiSelect, uiButton, callWS, sortFloors, thingName, proxyName, fmtLen, fmtSpeed, classIcon, pronounsFor, uiIconButton, uiSegmented, uiMenu, expertMode, setExpertMode, isImperial, mapOverlayStyles, renderScaleBar, signalLegend, mapUrlFor, retryWait, loadLayout, subscribePositions } from "./sextant-ui.js";
 import { personGroups, petBattery, PET_CLASSES } from "./sextant-groups.js";
 import { spotInRoom, askStrimmer } from "./sextant-occupancy-data.js";
-import { panelTabs, allowed, shown, tabTag, said } from "./sextant-addons.js";
+import { panelTabs, allowed, shown, tabTag, said, slot } from "./sextant-addons.js";
 
 // What this page is running: the version of the files it was loaded from
 // (sextant-version.js), not the one in its URL - see that file.
@@ -687,7 +687,7 @@ class SextantLive extends LitElement {
       fetch: (url) => this.hass.fetchWithAuth(url),
       onSelect: (hit) => {
         if (hit?.kind === "receiver") return this._openProxy(hit.index);
-        if (hit?.kind === "ap") return;   // named on the map; the focused thing and the proxy card stay
+        if (hit && hit.kind !== "thing") return;   // a layer's item: named on the map; the focused thing and the proxy card stay
         this._proxy = null;
         this._select(hit?.kind === "thing" ? hit.ent : null);
       },
@@ -696,6 +696,7 @@ class SextantLive extends LitElement {
       onView: () => { this._pinViewChanged(); this._scaleViewChanged(); },
       onFloorReady: () => { if (this._pin?.step === "where") requestAnimationFrame(() => this._pinZoom()); },
     });
+    this._map.isAdmin = this._isAdmin();
     this._linksTimer = setInterval(() => { if (this._selected) this._loadLinks(); }, 10000);
     // The signal map changes slowly: a minute between looks is plenty.
     this._wifiHeatTimer = setInterval(() => { if (this._options.wifi_heat) this._loadWifiHeat(); }, 60000);
@@ -1834,7 +1835,8 @@ class SextantLive extends LitElement {
         ["subzones", "Spots", "Draw the spots (a couch, a desk, a bedside table)", "mdi:sofa-outline"],
       ]),
       ["receivers", "Proxies", "Draw the proxies. Whichever one you point at is named; Labels names the rooms and things", "mdi:access-point"],
-      ["access_points", "Wi-Fi", "Draw the Wi-Fi access points placed on the plan. Point at one (or tap it) for its name and how many clients it has", "mdi:wifi"],
+      ...slot("layers").filter((l) => l.toggle && (!l.admin || this._isAdmin()) && (!Array.isArray(l.modes) || l.modes.includes("live")))
+        .map(({ toggle: t }) => [t.option, t.label, t.tip, t.icon]),
       ...(deep ? [] : [
         ...(this._isAdmin() ? [["wifi_heat", "Signal", "The Wi-Fi signal map: how strong the signal is in each square metre, or which access point clients are on there, measured from the proxies and the people's phones and watches", "mdi:wifi-strength-3"]] : []),
         ["links", "Signal lines", "With a thing selected: a line to each proxy that heard it, green when close and red by ten metres, thicker for the ones that count most - and for a phone or watch, a dashed line to its Wi-Fi access point. Also numbers the pins where you said it really was", "mdi:transit-connection-variant"],

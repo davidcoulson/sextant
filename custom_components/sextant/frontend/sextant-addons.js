@@ -38,6 +38,23 @@
 // and these, which must be functions: layers draw; tools and thingsSections create; thingOptions render, read and
 // write; roomOptions, liveBadges and cardBadges render; liveDetails rows. A registration without them, or with a wrong
 // field, is skipped with a warning. Every field is read once, into a frozen copy: register a new object to change one.
+//
+// A layer draws on the map: { id, order, place, modes, draw(ctx, m) }.
+//   place   "plan" (the default): after the notes; "live": after every plan layer. Both under the advice scrim,
+//           the things and the labels. Built-in orders: mmWave 10, access points 20, mmWave targets 30 to 32.
+//   modes   ["live", "edit"]; both when absent
+//   draw    is inside a save/restore pair. ctx is in floor pixels; divide screen sizes by m.k. Change nothing in m.
+//   m       k (zoom), mode, floor, scale (floor pixels per metre), dark, options (the map's), thingRadius,
+//           data (the host's last map.setLayerData(id, value)), items (floor[list], or []), selected(i), hovered(i),
+//           label(text, x, y, { px, alpha, prio }) (placed with the map's own; prio "focus", "thing", "place" or
+//           "proxy"), css(name, fallback)
+// For points on the floor that can be pointed at, dragged and carried with a room, also:
+//   list    the floor's key for them, each with cords {x, y}
+//   kind    the name of a selected one; not thing, receiver, pin, remark, zone or subzone
+//   radius(item)  how close a pointer counts, in screen pixels
+//   itemId(item)  its id
+//   hit     "before": found before the notes, as access points are; else after them, as mmWave sensors are
+// toggle: { option, label, tip, icon } gives it a switch in Live; there it is drawn and found only while on.
 
 export function addons() {
   return (globalThis.sextantAddons ||= { interface: 1, pictures: [], tabs: [] });

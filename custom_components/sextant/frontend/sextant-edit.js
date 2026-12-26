@@ -299,6 +299,7 @@ class SextantEdit extends LitElement {
       onContextMenu: (hit) => this._context(hit),
     });
     this._map.setMode("edit");
+    this._map.isAdmin = this.hass?.user?.is_admin === true;
     this._map.focusZone = this._focus || null;   // a rebuilt map keeps the room it was showing
     this._map.setOptions({ labels: true, subzones: true, receivers: true, trails: false });
     this._applySnap();
