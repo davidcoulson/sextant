@@ -14,7 +14,7 @@
 
 import { slot, guarded } from "./sextant-addons.js";
 import "./sextant-layer-wifi.js";
-import { PX_PER_M_FALLBACK, radarRoomZone } from "./sextant-layer-radars.js";
+import { PX_PER_M_FALLBACK } from "./sextant-layer-radars.js";
 
 export { radarFloorReach } from "./sextant-layer-radars.js";
 
@@ -982,7 +982,10 @@ export class SextantMap {
     // No image yet: size to the content so an image-less floor still renders.
     let maxX = 0, maxY = 0;
     const f = this.floor || {};
-    for (const r of [...(f.receivers || []), ...(f.pins || []), ...(f.remarks || []), ...(f.radars || []), ...(f.access_points || [])]) { maxX = Math.max(maxX, r.cords?.x || 0); maxY = Math.max(maxY, r.cords?.y || 0); }
+    const lists = new Set(["receivers", "pins", "remarks", "radars", "access_points", ...slot("layers").map((l) => l.list)]);
+    for (const r of [...lists].flatMap((list) => (Array.isArray(f[list]) ? f[list] : []))) {
+      if (Number.isFinite(r?.cords?.x) && Number.isFinite(r.cords.y)) { maxX = Math.max(maxX, r.cords.x); maxY = Math.max(maxY, r.cords.y); }
+    }
     for (const list of [f.zones || [], f.subzones || []]) for (const z of list) for (const p of z.cords || []) { maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y); }
     return { w: maxX ? maxX * 1.05 : 1000, h: maxY ? maxY * 1.05 : 700 };
   }
@@ -1115,7 +1118,7 @@ export class SextantMap {
     if (d?.kind !== "item" || !d.moved) return false;
     const f = this.floor, hit = d.hit, at = d.initial || d.origin;
     if (hit.kind === "zone" || hit.kind === "subzone") (hit.kind === "zone" ? f.zones : f.subzones)[hit.index].cords = at.map((q) => ({ ...q }));
-    else if (d.list && at[0]) f[d.list][hit.index].cords = { ...at[0] };
+    else { const q = f[d.list]?.[hit.index]; if (q && at[0]) q.cords = { ...at[0] }; }
     for (const c of d.carry || []) f[c.list][c.index].cords = Array.isArray(c.origin) ? c.origin.map((q) => ({ ...q })) : { ...c.origin };
     this._snap = null; this._pinSnap = null;
     return true;
@@ -1190,7 +1193,7 @@ export class SextantMap {
     const f = this.floor;
     if (hit.kind !== "zone" && hit.kind !== "subzone") {
       const q = f[this._pointList(hit.kind)]?.[hit.index];
-      return q ? [{ x: q.cords.x, y: q.cords.y }] : [];
+      return q?.cords ? [{ x: q.cords.x, y: q.cords.y }] : [];
     }
     const list = hit.kind === "zone" ? f.zones : f.subzones;
     return (list[hit.index].cords || []).map((q) => ({ x: q.x, y: q.y }));
@@ -1268,7 +1271,8 @@ export class SextantMap {
       // have its one point written over the spot at the same index. That is
       // how two bedside tables lost every corner but one and vanished from the
       // plan (2026-09-22). A layer that has gone leaves no list: nothing moves.
-      if (d.list) f[d.list][hit.index].cords = { x: d.origin[0].x + dx, y: d.origin[0].y + dy };
+      const q = f[d.list]?.[hit.index];
+      if (q) q.cords = { x: d.origin[0].x + dx, y: d.origin[0].y + dy };
     } else {
       const list = hit.kind === "zone" ? f.zones : f.subzones;
       const item = list[hit.index];
@@ -1324,7 +1328,7 @@ export class SextantMap {
       const f = this.floor, hit = d.hit;
       const round = (q) => ({ x: Math.round(q.x * 1000) / 1000, y: Math.round(q.y * 1000) / 1000 });
       if (hit.kind === "zone" || hit.kind === "subzone") { const list = hit.kind === "zone" ? f.zones : f.subzones; list[hit.index].cords = list[hit.index].cords.map(round); }
-      else if (d.list) f[d.list][hit.index].cords = round(f[d.list][hit.index].cords);
+      else { const q = f[d.list]?.[hit.index]; if (q) q.cords = round(q.cords); }
       for (const c of d.carry || []) { const it = f[c.list][c.index]; it.cords = Array.isArray(it.cords) ? it.cords.map(round) : round(it.cords); }
       if (this.host.onChange) this.host.onChange(hit.kind, hit.index);
     }
@@ -1379,7 +1383,7 @@ export class SextantMap {
     }
     const edit = this.mode === "edit";
     // Topmost first: the reverse of the order they are drawn in.
-    const points = this._layers().filter((l) => l.list && l.kind && !Object.hasOwn(CORE_KINDS, l.kind)).reverse();
+    const points = this._layers().filter((l) => l.list && l.kind).reverse();
     const layerHit = (before) => {
       for (const l of points) {
         if ((l.hit === "before") !== before || !Array.isArray(f[l.list])) continue;
@@ -2041,10 +2045,6 @@ export class SextantMap {
   /** The UniFi access points: [{mac, name, clients, online}], or null when
    * the list is not known (then none is marked as missing). */
   setAccessPoints(list) { this.setLayerData("access_points", Array.isArray(list) ? Object.fromEntries(list.map((a) => [a.mac, a])) : null); }
-
-  /** Placed mmWave sensors (Edit): a marker, the way it faces, and the wedge
-   * it sees - its range as set on the device, ±60 degrees. */
-  _radarRoomZone(r) { return radarRoomZone(this.floor, r); }
 
   /** Notes: a small dot where the click was, the text on a plate beside it.
    *

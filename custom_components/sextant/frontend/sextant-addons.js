@@ -50,7 +50,7 @@
 //           "proxy"), css(name, fallback)
 // For points on the floor that can be pointed at, dragged and carried with a room, also:
 //   list    the floor's key for them, each with cords {x, y}
-//   kind    the name of a selected one; not thing, receiver, pin, remark, zone or subzone
+//   kind    the name of a selected one; not thing, receiver, pin, remark, zone or subzone, nor another layer's
 //   radius(item)  how close a pointer counts, in screen pixels
 //   itemId(item)  its id
 //   hit     "before": found before the notes, as access points are; else after them, as mmWave sensors are
@@ -158,6 +158,22 @@ function known(kind) {
   return kind;
 }
 
+// The kinds of thing the map handles itself.
+const MAP_KINDS = ["thing", "receiver", "pin", "remark", "zone", "subzone"];
+
+/** A layer's optional fields, each absent or of its type; toggle is read once, into its own frozen copy. */
+function checkLayer(d) {
+  const ok = (v, is) => v == null || is(v);
+  if (!(ok(d.modes, Array.isArray) && ok(d.list, text) && ok(d.kind, text) && ok(d.radius, (v) => typeof v === "function")
+    && ok(d.itemId, (v) => typeof v === "function") && ok(d.place, (v) => v === "plan" || v === "live") && ok(d.hit, (v) => v === "before"))) {
+    throw new Error("a field is wrong");
+  }
+  if (d.toggle == null) return;
+  const { option, label, tip, icon } = d.toggle;
+  if (!(text(option) && text(label))) throw new Error("toggle needs an option and a label");
+  d.toggle = Object.freeze({ option, label, tip, icon });
+}
+
 /** A checked, frozen copy of every field of one registration, or null. Methods stay bound to the object itself. */
 function copy(kind, r) {
   if (!r || typeof r !== "object") return null;
@@ -182,6 +198,7 @@ function copy(kind, r) {
     d.admin ??= false;
     if (!(text(d.id) && typeof d.order === "number" && !Number.isNaN(d.order) && typeof d.admin === "boolean"
       && REQUIRED[kind].every((f) => typeof d[f] === "function"))) throw new Error("a field is missing or wrong");
+    if (kind === "layers") checkLayer(d);
     copies[kind].set(r, Object.freeze(d));
     return d;
   } catch (err) {
@@ -198,7 +215,21 @@ export function builtin(kind, registration) {
 /** What is registered of one kind, checked, in the order to use it. Admin-only ones too: the page leaves them out. */
 export function slot(kind) {
   const all = [...builtins[known(kind)], ...list(kind)].map((r) => copy(kind, r)).filter(Boolean);
-  return [...new Map(all.map((r) => [r.id, r])).values()].sort((a, b) => a.order - b.order);
+  const out = [...new Map(all.map((r) => [r.id, r])).values()].sort((a, b) => a.order - b.order);
+  return kind === "layers" ? ownKinds(out) : out;
+}
+
+/** Without the layers whose kind is the map's or another layer's: an item found by its kind must lead to one list.
+ * A built-in's id has the first claim, then the order of the slot. */
+function ownKinds(layers) {
+  const core = new Set(builtins.layers.map((r) => r.id)), taken = new Set(MAP_KINDS), left = new Set();
+  for (const l of [...layers.filter((l) => core.has(l.id)), ...layers.filter((l) => !core.has(l.id))]) {
+    if (!l.kind) continue;
+    if (!taken.has(l.kind)) { taken.add(l.kind); continue; }
+    left.add(l);
+    warnOnce(l, "left out of layers", new Error(`the kind ${l.kind} is taken`), "left out");
+  }
+  return layers.filter((l) => !left.has(l));
 }
 
 /** fn's answer, or fallback when it throws, which is reported once. */
