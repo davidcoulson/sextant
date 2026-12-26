@@ -39,6 +39,18 @@
 // write; roomOptions, liveBadges and cardBadges render; liveDetails rows. A registration without them, or with a wrong
 // field, is skipped with a warning. Every field is read once, into a frozen copy: register a new object to change one.
 //
+// thingsSections, thingOptions and roomOptions (sextant-settings.js calls them; lit and ui are the panel's own):
+//   thingsSections  create({ lit, ui, host }) answers { load(), render(), stop() }, a section of the Things page. host
+//             has hass, data, callWS(message), refresh() (draw again), busy(value) (holds the page's other buttons),
+//             layoutChanged(), and renderRoot for ui.toast(host, ...). load() may be async. stop() is called when the
+//             page goes or another registration takes the id.
+//   thingOptions    a row under More options in a thing's settings. read(settings) gives the dialog's value, from
+//             the thing's stored settings by the names Save sends; render({ lit, ui, value, set, thing, hass, data })
+//             draws it; write(value) gives the settings Save adds. The core's keys win, and Sextant refuses a key
+//             sextant/thing/tune does not have. applies(thing), optional.
+//   roomOptions     rows under a room's More options: render({ lit, ui, room, edit, data, hass }), edit(field, value)
+//             being one undo step. applies(room), optional.
+//
 // A layer draws on the map: { id, order, place, modes, draw(ctx, m) }.
 //   place   "plan" (the default): after the notes; "live": after every plan layer. Both under the advice scrim,
 //           the things and the labels. Built-in orders: mmWave 10, access points 20, mmWave targets 30 to 32.
