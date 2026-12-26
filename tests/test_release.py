@@ -42,7 +42,7 @@ def held(tmp_path):
     sextant._engine.floor_since["willow"] = 1.0
     sextant._engine.last_floor = {"willow": "Second Floor"}
     yield hass
-    sextant._released.discard("willow")
+    sextant._engine.released.discard("willow")
     for table in (sextant._last_seen, sextant._zone_state, sextant._shut_in, sextant._engine.floor_since):
         table.pop("willow", None)
 

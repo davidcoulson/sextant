@@ -729,11 +729,10 @@ NO_GO_SNAP_MARGIN_PX = 3.0
 # crossing a void means walking round it, through rooms, where nothing snaps.
 NO_GO_SNAP_STICK_M = 1.5
 
-# The floor election's and the position filter's tables (engine_state.py). Never rebound.
+# The per-thing tables that have moved to engine_state.py. Never rebound.
 _engine = EngineState()
 
-# Per-thing zone election state (see _elect_zone) and the published
-# sub-zone's dwell state (see _elect_subzone). Reset on floor change and
+# Per-thing zone election state (see _elect_zone). Reset on floor change and
 # on prune, like the Kalman state.
 _zone_state = {}
 _shut_in = {}   # entity -> (floor, room, door's last_changed or None) it was in when that room's door shut
@@ -748,9 +747,6 @@ _habits_step = {}                   # entity -> (when, since, room key): the ste
 _worn_read = {}     # watch -> (worn: True, False or None, when the person stage last read it), for _phone_with_watch_out
 _local_tz = None                    # the house's time zone, for the hour of the day
 HABIT_CONFIDENT_SHARE = 0.8         # an election counts toward the habits only when this sure
-_subzone_state = {}
-# thing -> {"out_since", "in_since", "outside"}: the outside-the-house election.
-_outside_state = {}
 _tag_beacons: dict = {}  # slug -> its latest advert's iBeacon minors (tag_battery.beacons_now), for the election log
 _tag_activity: dict = {}  # slug -> this cycle's _activity of that advert, read once at the start of the cycle
 _minor_counts: dict = {}  # slug -> Counter of the cycles each motion-slot minor was heard in
@@ -962,7 +958,7 @@ def _faint_signal(n_prox, nearest_m, max_prox, far_m, near_m):
     return "between"
 
 
-def _outside_election(entity, dist_m, margin_m, secs, now, faint=None):
+def _outside_election(state, entity, dist_m, margin_m, secs, now, faint=None):
     """Whether a thing reads "outside the house": its smoothed fix has been more
     than ``margin_m`` beyond every room for ``secs`` (and is back inside the
     margin for ``secs`` before it reads inside again). ``dist_m`` is None when
@@ -973,7 +969,7 @@ def _outside_election(entity, dist_m, margin_m, secs, now, faint=None):
     like a far fix, ``"in"`` like a near one, and ``"between"`` holds an
     outside dog outside until a proxy is close again. None for everything
     that is not a dog."""
-    st = _outside_state.setdefault(entity, {"out_since": None, "in_since": None, "outside": False})
+    st = state.outside_state.setdefault(entity, {"out_since": None, "in_since": None, "outside": False})
     far = dist_m is not None and margin_m > 0 and dist_m > margin_m
     if (dist_m is None or margin_m <= 0) and faint is None:
         if st["outside"]:
@@ -1036,9 +1032,6 @@ def _new_subzone_state(floor_name, zone, now):
     return {"floor": floor_name, "zone": zone, "value": ("unknown", zone), "probs": {},
             "pending": None, "since": now, "probs_at": None}
 
-
-# Near-field anchor per thing: {"slug", "floor", "since", "pending": (slug, since) | None}
-_anchor_state = {}
 
 # --- Runtime tuning (sextant.set_tuning) ------------------------------------------
 # Knobs for the accuracy work that are safe to flip on a live install without
@@ -4119,8 +4112,8 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         # Neither may the zone election: its polygons are that floor's.
         state.kf_position_state.pop(entity, None)
         _zone_state.pop(entity, None)
-        _subzone_state.pop(entity, None)
-        _anchor_state.pop(entity, None)
+        state.subzone_state.pop(entity, None)
+        state.anchor_state.pop(entity, None)
         state.floor_since[entity] = now
         if came_from is not None:
             state.floor_arrived[entity] = now
@@ -4141,7 +4134,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
     scale = elected["scale"]
     tricords = elected["fix"]
     # A thing sitting on a proxy is placed on the proxy (see _elect_anchor).
-    anchor = _elect_anchor(entity, lowest_floor_name, _floor_receivers(layout, lowest_floor_name), layout, now=now)
+    anchor = _elect_anchor(state, entity, lowest_floor_name, _floor_receivers(layout, lowest_floor_name), layout, now=now)
     if anchor is not None and tricords is not None:
         tricords = (anchor["x"], anchor["y"])
         elected["conf"] = max(elected["conf"], ANCHOR_CONF)
@@ -4201,7 +4194,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         if walk_out and thing_class(layout, entity) == "dog" and _tuning(layout, "outside_faint_prox") > 0:
             faint = _faint_signal(n_prox, nearest_m, _tuning(layout, "outside_faint_prox"),
                                   _tuning(layout, "outside_faint_m"), _tuning(layout, "outside_near_m"))
-        is_outside = _outside_election(entity, outside_m, _tuning(layout, "outside_margin_m"),
+        is_outside = _outside_election(state, entity, outside_m, _tuning(layout, "outside_margin_m"),
                                        _tuning(layout, "outside_secs"), now, faint)
         snapped = snap_point_into_zones(
             zone_polys, test_point, prefer=incumbent_room,
@@ -4228,7 +4221,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         closed = _closed_rooms(hass, zone_polys, layout, now)
         doors_shut = _doors_shut(hass, zone_polys, now)
         if closed:
-            closed -= _companion_rooms(hass, layout, entity, lowest_floor_name, now)
+            closed -= _companion_rooms(state, hass, layout, entity, lowest_floor_name, now)
             closed -= _arrived_through(state, entity, lowest_floor_name, doors_shut, layout, now)
         activity = _tag_activity.get(entity)
         share = _slot_share(entity, _tag_beacons.get(entity), now)
@@ -4243,7 +4236,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
             closed=closed, doors_shut=doors_shut,
             new_floor=came_from is not None and came_from != lowest_floor_name,
             still=_still_hold(entity, activity, now, layout, test_point, scale, floor=lowest_floor_name),
-            unattended=_unattended(hass, layout, entity, lowest_floor_name, now),
+            unattended=_unattended(state, hass, layout, entity, lowest_floor_name, now),
             parks=(layout.get("thing_classes") or {}).get(entity) in UNATTENDED_CLASSES,
             slot=_slot_says(activity, _tag_beacons.get(entity)),
             near_point=(Point(*min(weighted, key=lambda pt: pt[2])[:2])
@@ -4253,7 +4246,7 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         # membership smoothing, exit hysteresis, dwell and the zone lock (see
         # _elect_subzone). parent_zone always names the enclosing main zone.
         sub_zone, parent_zone = _elect_subzone(
-            entity, lowest_floor_name, zone, zone_locked, test_point, kf_for_election,
+            state, entity, lowest_floor_name, zone, zone_locked, test_point, kf_for_election,
             _floor_sub_zone_polygons(hass, new_global_data, entity, lowest_floor_name), scale, layout, now=now,
             fp=elected.get("fp"),
         )
@@ -4266,8 +4259,8 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
         if not is_outside:
             _keep_pins_fresh(hass, entity, lowest_floor_name, now)
         # Back from outside: the room and spot times start then, not when the election last moved.
-        back_at = (_outside_state.get(entity) or {}).get("back_at")
-        room_since, spot_since = ((_zone_state.get(entity) or {}).get("since"), (_subzone_state.get(entity) or {}).get("since"))
+        back_at = (state.outside_state.get(entity) or {}).get("back_at")
+        room_since, spot_since = ((_zone_state.get(entity) or {}).get("since"), (state.subzone_state.get(entity) or {}).get("since"))
         if back_at is not None:
             room_since, spot_since = (None if t is None else max(t, back_at) for t in (room_since, spot_since))
         row = {
@@ -4292,12 +4285,12 @@ async def update_trilateration_and_zone(state, hass, new_global_data, entity):
                 # When this room and this spot were entered: kept across a
                 # restart, where the sensors' own timestamps are not.
                 # Outside: when the spell outside began (not kept over a restart: the election starts again).
-                "since": (_outside_state.get(entity) or {}).get("outside_at") if is_outside else room_since,
+                "since": (state.outside_state.get(entity) or {}).get("outside_at") if is_outside else room_since,
                 "spot_since": spot_since,
                 "sub_zone": sub_zone,
                 # Smoothed sub-zone membership shares (name -> share, plus
                 # "unknown"), the sub-zone counterpart of "floors" below.
-                "sub_zones": _subzone_probs(entity),
+                "sub_zones": _subzone_probs(state, entity),
                 # The proxy the thing is anchored to (near-field), or None.
                 "anchor": None if anchor is None else anchor["slug"],
                 "speed": None if zone_speed is None else round(zone_speed, 2),
@@ -4552,16 +4545,11 @@ def _forget_thing_state(ent, keep_sighting=False):
     purpose (ws_thing_forget) that memory is the point, and its radar pin,
     robot and error bookkeeping go too."""
     _engine.forget(ent)
-    tables = [_zone_state, _shut_in, _let_out, _door_out, _held_out, _worn_read, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state,
-              _arrivals, _nearest_proxy, _nearest_proxy_challenge]
+    tables = [_zone_state, _shut_in, _let_out, _door_out, _held_out, _worn_read, _away_since, _behind_since]
     if not keep_sighting:
         tables += [_last_seen, _presence_published, _radar_still, _radar_last_pin, _auto_pin_declined, _robot_state, _thing_error_counts]
     for table in tables:
         table.pop(ent, None)
-
-
-# Things released (release_thing) that their next cycle has yet to start afresh.
-_released = set()
 
 
 def release_thing(hass, ent):
@@ -4574,7 +4562,7 @@ def release_thing(hass, ent):
         return False
     _forget_thing_state(ent, keep_sighting=True)
     # Again when its next cycle starts: one already solving it would write the old floor back.
-    _released.add(ent)
+    _engine.released.add(ent)
     _LOGGER.info("Released %s: its room and floor are elected afresh", ent)
     return True
 
@@ -4582,8 +4570,8 @@ def release_thing(hass, ent):
 def _start_released(state, entity, now):
     """At the start of a released thing's cycle: forget it again, and let it in as one arriving
     from another floor, which cannot be placed in a shut room (nor shut in it) on the first pick."""
-    if entity in _released:
-        _released.discard(entity)
+    if entity in state.released:
+        state.released.discard(entity)
         _forget_thing_state(entity, keep_sighting=True)
         _zone_state[entity] = _new_zone_state(None, now)
 
@@ -4619,7 +4607,7 @@ async def prune_stale_positions(state, hass, left=()):
     # here, and would otherwise keep its incumbency (and be saved again)
     # forever. It is as old as the last time the thing was seen.
     live = {e["ent"] for e in apitricords}
-    restored = (set(state.kf_position_state) | set(_zone_state) | set(_subzone_state)
+    restored = (set(state.kf_position_state) | set(_zone_state) | set(state.subzone_state)
                 | set(state.last_floor)) - live
     stale_ents |= {
         ent for ent in restored
@@ -5032,14 +5020,12 @@ def update_sextant_sensor_state(hass, entity_id, state, attributes=None, now=Non
 NEAREST_PROXY_SHARE = 0.8
 # A cycle with too few readings never reaches the sensor: a longer gap than this (cycles are 4 to 10 s apart) breaks a challenge.
 NEAREST_PROXY_GAP_S = 30.0
-_nearest_proxy = {}   # thing -> (the proxy last picked: its address, or the slug when it has none; when it was last heard)
-_nearest_proxy_challenge = {}   # thing -> (the proxy picked over the held one, since when, last the pick)
 _proxy_names = {}     # address -> Bermuda's name for it, refreshed with the identities
 
-def _publish_nearest_proxy(hass, eids):
+def _publish_nearest_proxy(state, hass, eids):
     """The thing's nearest placed proxy, by the name Bermuda's Nearest Scanner gives it."""
     thing = eids["entity"]
-    last, heard_at = _nearest_proxy.get(thing, (None, 0.0))
+    last, heard_at = state.nearest_proxy.get(thing, (None, 0.0))
     slugs, heard = {}, {}   # a heard proxy, and the held one while it is placed -> its slug; a heard one -> its nearest reading
     for floor in eids["data"]["floor"]:
         for r in floor["receivers"]:
@@ -5060,26 +5046,26 @@ def _publish_nearest_proxy(hass, eids):
         challenge = None
         # Unheard it is held too: a thing misses a cycle at its nearest proxy often. Not for longer than the hold.
         if best != last and last in slugs and now - heard_at < secs:
-            challenge = _nearest_proxy_challenge.get(thing)
+            challenge = state.nearest_proxy_challenge.get(thing)
             unbroken = challenge and challenge[0] == best and now - challenge[2] <= NEAREST_PROXY_GAP_S
             challenge = (best, challenge[1] if unbroken else now, now)
             if now - challenge[1] >= secs:
                 challenge = None
             else:
                 best = last
-        _nearest_proxy_challenge[thing] = challenge
-        _nearest_proxy[thing] = (best, heard_at if best == last else now)
+        state.nearest_proxy_challenge[thing] = challenge
+        state.nearest_proxy[thing] = (best, heard_at if best == last else now)
         name = _proxy_names.get(best.lower()) or slugs[best]
     else:
-        _nearest_proxy.pop(thing, None)
-        _nearest_proxy_challenge.pop(thing, None)
+        state.nearest_proxy.pop(thing, None)
+        state.nearest_proxy_challenge.pop(thing, None)
     update_sextant_sensor_state(hass, f"sensor.{thing}_sextant_nearest_proxy", name)
 
 
 async def process_single_entity(state, hass, new_global_data, eids):
     """Process a single entity: first receivers, then trilateration"""
     await update_receiver_radii(hass, eids)  # Wait for the receivers to update
-    _publish_nearest_proxy(hass, eids)
+    _publish_nearest_proxy(state, hass, eids)
     await update_trilateration_and_zone(state, hass, new_global_data, eids["entity"])  # When it is complete → perform trilateration
 
 def _thing_layout(layout):
@@ -6246,9 +6232,6 @@ async def _publish_robot(hass, layout, vac, cfg, map_xy, at, state):
                                  "trail_d": (_robot_state.get(vac) or {}).get("trail_d")})
 
 
-# thing -> {"floor", "x", "y", "since", "away"}: where an owned thing has
-# stayed (within persons.STAY_RADIUS_M) and since when, for persons.pick.
-_arrivals = {}
 # Where each thing was last heard, kept across restarts: {ent: last dict}.
 # The Live page reads it to say "away since 5:32 PM" for a thing nothing is
 # hearing, which the sensors cannot answer after a restart.
@@ -6358,7 +6341,7 @@ def _update_people(hass):
     cycle with too few readings to solve: that is the house everyone has left,
     and nothing else would ever tell their sensors they went."""
     try:
-        _update_person_sensors(hass)
+        _update_person_sensors(_engine, hass)
     except Exception as e:  # noqa: BLE001 - a person's sensor must never stop the things'
         _LOGGER.warning("Person locations not updated: %s", e)
     _maintain_rooms(hass)
@@ -6613,10 +6596,10 @@ async def _restore_runtime(hass):
         if (isinstance(pending, list) and len(pending) == 2
                 and isinstance(pending[0], list) and len(pending[0]) == 2):
             state = {**state, "pending": (tuple(pending[0]), pending[1])}
-        _subzone_state[entity] = {**_new_subzone_state(state.get("floor"), state.get("zone"), now), **state}
-    _arrivals.update(back["arrivals"])
+        _engine.subzone_state[entity] = {**_new_subzone_state(state.get("floor"), state.get("zone"), now), **state}
+    _engine.arrivals.update(back["arrivals"])
     # Near-field anchors: without them every anchored thing drops from 0.9 confidence until it has dwelt again.
-    _anchor_state.update(back.get("anchors") or {})
+    _engine.anchor_state.update(back.get("anchors") or {})
     _person_visits.update(back.get("visits") or {})
     _person_sleep.update(back.get("sleep") or {})
     _gps_asked.update(back.get("asked") or {})
@@ -6773,7 +6756,7 @@ async def _save_runtime(hass, final=False):
         # a dying tag, was gone entirely after the 15:34 restart.
         rows = _rows_with_last_seen(rows, _last_seen)
         data = runtime_mod.snapshot(time.time(), kf=_engine.kf_position_state, zones=_zone_state,
-                                    spots=_subzone_state, arrivals=_arrivals, rows=rows, visits=_person_visits, sleep=_person_sleep, asked=_gps_asked, wifi=_wifi_store, charging=_last_charging, anchors=_anchor_state, collars=_minor_counts, activity=_cat_activity,
+                                    spots=_engine.subzone_state, arrivals=_engine.arrivals, rows=rows, visits=_person_visits, sleep=_person_sleep, asked=_gps_asked, wifi=_wifi_store, charging=_last_charging, anchors=_engine.anchor_state, collars=_minor_counts, activity=_cat_activity,
                                     doors={"seen": {d: v for d, v in _door_seen.items() if rooms_mod.door_closed(v[0])
                                                     and (_door_kept.get(d) or (0, 0, 0, 1))[3] is not None},   # not one still waiting to be heard: a reload must not renew the wait
                                            "in": _shut_in, "out": _let_out, "away": _away_since},
@@ -6864,7 +6847,7 @@ def _metres_at(layout, row):
     return floor, float(cords[0]) / float(scale), float(cords[1]) / float(scale)
 
 
-def _arrived_at(hass, layout, ent, row, now):
+def _arrived_at(state, hass, layout, ent, row, now):
     """When this thing arrived within a couple of metres of where it is now.
 
     The position history decides, whenever a thing is first seen or has
@@ -6878,7 +6861,7 @@ def _arrived_at(hass, layout, ent, row, now):
     if at is None:
         return now
     floor, x, y = at
-    st = _arrivals.get(ent)
+    st = state.arrivals.get(ent)
     if st is not None and st["floor"] == floor and math.hypot(x - st["x"], y - st["y"]) <= persons_mod.STAY_RADIUS_M:
         st["away_since"] = None
         if st["provisional"] and now - st["first_seen"] <= ARRIVAL_RETRY_SECS:
@@ -6896,9 +6879,9 @@ def _arrived_at(hass, layout, ent, row, now):
             return st["since"]
         fallback = st["away_since"]
     found = _history_arrival(hass, ent, floor, x, y, now)
-    _arrivals[ent] = {"floor": floor, "x": x, "y": y, "since": found if found is not None else fallback,
-                      "provisional": found is None, "first_seen": now, "away_since": None}
-    return _arrivals[ent]["since"]
+    state.arrivals[ent] = {"floor": floor, "x": x, "y": y, "since": found if found is not None else fallback,
+                           "provisional": found is None, "first_seen": now, "away_since": None}
+    return state.arrivals[ent]["since"]
 
 
 def _unifi_access_points(hass):
@@ -7483,7 +7466,7 @@ def _exit_door_reads(entity_id, state):
         _exit_door_opened[entity_id] = time.time()
 
 
-def _update_person_sensors(hass):
+def _update_person_sensors(state, hass):
     """Each owner's location from the thing that speaks for them (persons.py)."""
     layout = get_layout(hass)
     by_person = persons_mod.owners(layout)
@@ -7500,8 +7483,8 @@ def _update_person_sensors(hass):
         except Exception as e:  # noqa: BLE001
             _LOGGER.debug("Person trackers not pruned: %s", e)
         hass.data["sextant_person_owners"] = owning
-    for ent in [e for e in _arrivals if not any(e in things for things in by_person.values())]:
-        del _arrivals[ent]
+    for ent in [e for e in state.arrivals if not any(e in things for things in by_person.values())]:
+        del state.arrivals[ent]
     for person in [p for p in _person_visits if p not in by_person]:
         del _person_visits[person]
     for person in [p for p in _person_sleep if p not in by_person]:
@@ -7566,7 +7549,7 @@ def _update_person_sensors(hass):
             row = rows.get(ent)
             if not row:
                 continue
-            arrived = _arrived_at(hass, layout, ent, row, now)
+            arrived = _arrived_at(state, hass, layout, ent, row, now)
             at = _metres_at(layout, row)
             charging = False
             if chargers.get(ent):
@@ -7730,7 +7713,7 @@ def _update_person_sensors(hass):
                 ap_floor, _room = wifi_mod.best_place(_wifi_store, c["ap"], (info.get("floor"), info.get("room")))
                 same_floor = (ap_floor == ble_floor) if ap_floor else None
             wifi_mod.match_update(_wifi_store, tracker, person, wifi_mod.agreement(c["home"], person_home, same_floor), now)
-        for suffix, (state, attrs) in persons_mod.fuse(best, why if best else held_why, presence, held, gps, ignored, home, wifi_home,
+        for suffix, (shown, attrs) in persons_mod.fuse(best, why if best else held_why, presence, held, gps, ignored, home, wifi_home,
                                                              dog=bool(things) and all(classes.get(t) == "dog" for t in things)).items():
             # What kind of thing speaks for them (phone, watch, cat...), so a card need not guess from its name.
             attrs["via_class"] = classes.get(attrs["via"]) if attrs.get("via") else None
@@ -7749,9 +7732,9 @@ def _update_person_sensors(hass):
                 persons_mod.keep_since(prev.attributes if prev else None, attrs, arrived, now)
                 if (settled := rooms_mod.settled_conf_of(attrs, now, arrived)) is not None:
                     attrs["settled_conf"] = settled
-            update_sextant_sensor_state(hass, sensor_id, state, attrs)
+            update_sextant_sensor_state(hass, sensor_id, shown, attrs)
             if suffix == "sextant_person_location":
-                logged = (state, attrs.get("source"))
+                logged = (shown, attrs.get("source"))
                 # A dog's GPS Outside is no room to sleep in or move between.
                 room_ok = attrs.get("room") not in (None, "unknown") and attrs.get("source") != "gps"
                 _person_places[person] = (attrs["room"], attrs.get("floor")) if room_ok else None
@@ -8531,7 +8514,7 @@ def _door_let_out(entity, floor, scores, now):
         _let_out[entity] = _shut_in.pop(entity)
 
 
-def _phone_with_watch_out(layout, entity, shutting, at, room_poly, scale, now, gap):
+def _phone_with_watch_out(state, layout, entity, shutting, at, room_poly, scale, now, gap):
     """The owner's watch a phone shut in by ``shutting`` (its _shut_in entry), its dot ``at`` ((x, y)
     in metres) outside that room, is beside; or None. The watch: read worn and unlocked by the last
     person stage (_worn_read, within ``gap``), placed outside that room on the same floor, not shut
@@ -8550,7 +8533,7 @@ def _phone_with_watch_out(layout, entity, shutting, at, room_poly, scale, now, g
                 and read is not None and read[0] is True and 0 <= now - read[1] <= gap   # on its owner's wrist now
                 and ws.get("floor") == shutting[0] and ws.get("zone") not in (None, "unknown", shutting[1])
                 and tuple(_shut_in.get(w) or ())[:2] != tuple(shutting[:2])
-                and not (_outside_state.get(w) or {}).get("outside")
+                and not (state.outside_state.get(w) or {}).get("outside")
                 and dot is not None and 0 <= now - dot[2] <= gap
                 and not room_poly.covers(Point(dot[0] * scale, dot[1] * scale))
                 and math.dist(at, dot[:2]) <= radius):
@@ -8596,7 +8579,7 @@ def _companion_holds_floor(state, hass, layout, entity, floor, now):
     return any(
         other != entity and owner == person and classes.get(other) in ("phone", "watch")
         and st.get("floor") == floor and now - (st.get("probs_at") or 0) <= fresh
-        and not (_outside_state.get(other) or {}).get("outside")
+        and not (state.outside_state.get(other) or {}).get("outside")
         and other not in state.floor_challenge and _carried(hass, layout, other)
         and persons_mod.locates_owner(layout, other, classes.get(other))
         for other, owner in owners.items() if (st := _zone_state.get(other)) is not None)
@@ -8815,7 +8798,7 @@ def _closed_rooms(hass, zone_polys, layout, now):
     return out
 
 
-def _companion_rooms(hass, layout, entity, floor_name, now):
+def _companion_rooms(state, hass, layout, entity, floor_name, now):
     """The rooms on this floor where another thing of this thing's person is placed now, each
     one that locates them, is carried (not charging, a watch worn) and is not Outside. A closed door does not
     keep a phone out of the room its owner's watch already made it into: a phone placed late,
@@ -8833,7 +8816,7 @@ def _companion_rooms(hass, layout, entity, floor_name, now):
         st = _zone_state.get(other)
         if (other != entity and owner == person and st is not None and st["floor"] == floor_name
                 and st["zone"] is not None and not st.get("entering")
-                and not (_outside_state.get(other) or {}).get("outside")
+                and not (state.outside_state.get(other) or {}).get("outside")
                 and now - (st.get("probs_at") or 0) <= fresh
                 and classes.get(other) not in rooms_mod.PET_CLASSES
                 and persons_mod.locates_owner(layout, other, classes.get(other))
@@ -8846,7 +8829,7 @@ def _companion_rooms(hass, layout, entity, floor_name, now):
 UNATTENDED_CLASSES = frozenset({"tag", "bag", "backpack", "purse", "luggage", "wallet", "keys", "headphones", "laptop", "tablet"})
 
 
-def _unattended(hass, layout, entity, floor_name, now):
+def _unattended(state, hass, layout, entity, floor_name, now):
     """Whether this carried thing has no person placed on its floor: no fresh, carried
     phone or watch (anything that locates its owner) of anyone's is there."""
     classes = layout.get("thing_classes") or {}
@@ -8856,7 +8839,7 @@ def _unattended(hass, layout, entity, floor_name, now):
     return not any(
         other != entity and st.get("floor") == floor_name and st.get("zone") is not None
         and now - (st.get("probs_at") or 0) <= fresh
-        and not (_outside_state.get(other) or {}).get("outside")   # Outside keeps its indoor room underneath
+        and not (state.outside_state.get(other) or {}).get("outside")   # Outside keeps its indoor room underneath
         and classes.get(other) not in rooms_mod.PET_CLASSES
         and persons_mod.locates_owner(layout, other, classes.get(other))
         and _carried(hass, layout, other)
@@ -9038,7 +9021,8 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     room_poly = next((p for zid, p, _b, _n in zone_polys if home is not None and zid == home[1]), None)
     if (home is not None and home[0] == floor_name and incumbent == home[1] and thing_class(layout, entity) == "phone"
             and room_poly is not None and instant_zone in valid and instant_zone != home[1] and instant_zone not in closed):
-        watch = _phone_with_watch_out(layout, entity, home, metres, room_poly, scale, now, gap)
+        # Temporary, until the room election moves: it takes a state of its own then.
+        watch = _phone_with_watch_out(_engine, layout, entity, home, metres, room_poly, scale, now, gap)
     if watch is not None:
         kept_on = with_watch and with_watch[0] == (home, watch) and now - with_watch[2] <= gap
         moved = bool(kept_on and with_watch[3]) or st.get("moving_since") is not None
@@ -9060,9 +9044,10 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             _shut_in[entity] = home = (floor_name, incumbent, at)
     # Just shut (door_settle_secs): an anchor on a proxy in a room outside still moves it. Willow,
     # 2026-12-02 22:53: out as the door shut, on a Catwalk proxy 5 min, published inside throughout.
+    # _engine is temporary here too, until the room election moves.
     fresh = (home is not None and home[0] == floor_name and isinstance(home[2], (int, float))
              and 0 <= now - home[2] <= _tuning(layout, "door_settle_secs")
-             and not (_anchor_state.get(entity) or {}).get("away_since"))   # an anchor being let go is no evidence
+             and not (_engine.anchor_state.get(entity) or {}).get("away_since"))   # an anchor being let go is no evidence
     # A shutting seen, and still the same one: an unseen one (False) cannot tell a reopening missed.
     shut_at = at_of(home[2]) if home is not None and len(home) > 2 else None   # home may have been set anew above
     same_shutting = shut_at is not None and shut_at == (at_of(doors_shut.get(home[1])) if isinstance(doors_shut, dict) else None)
@@ -9540,7 +9525,7 @@ def _floor_receivers(layout, floor_name):
     return []
 
 
-def _elect_anchor(entity, floor_name, receivers, layout, now=None):
+def _elect_anchor(state, entity, floor_name, receivers, layout, now=None):
     """The proxy this thing sits on, if any: {"slug", "x", "y"} or None.
 
     Trilateration is a compromise between every proxy's range, so a watch
@@ -9556,7 +9541,7 @@ def _elect_anchor(entity, floor_name, receivers, layout, now=None):
     """
     max_m = _tuning(layout, "anchor_max_m")
     if not max_m or max_m <= 0:
-        _anchor_state.pop(entity, None)
+        state.anchor_state.pop(entity, None)
         return None
     now = time.time() if now is None else now
     ratio = _tuning(layout, "anchor_ratio")
@@ -9575,10 +9560,10 @@ def _elect_anchor(entity, floor_name, receivers, layout, now=None):
     candidate = None
     if ranked and ranked[0][0] <= max_m and (len(ranked) < 2 or ranked[0][0] * ratio <= ranked[1][0]):
         candidate = ranked[0][1]
-    st = _anchor_state.get(entity)
+    st = state.anchor_state.get(entity)
     if st is not None and st.get("floor") != floor_name:
         st = None
-        _anchor_state.pop(entity, None)
+        state.anchor_state.pop(entity, None)
 
     def _place(rx):
         return {"slug": rx.get("entity_id"), "x": float(rx["cords"]["x"]), "y": float(rx["cords"]["y"])}
@@ -9586,21 +9571,21 @@ def _elect_anchor(entity, floor_name, receivers, layout, now=None):
     if st is None:
         # Not anchored: a candidate must persist for the dwell.
         if candidate is None:
-            _anchor_state.pop(entity, None)
+            state.anchor_state.pop(entity, None)
             return None
         slug = candidate.get("entity_id")
-        pending = _anchor_state.get(entity, {}).get("pending")
+        pending = state.anchor_state.get(entity, {}).get("pending")
         if pending is None or pending[0] != slug:
-            _anchor_state[entity] = {"floor": floor_name, "slug": None, "since": None, "pending": (slug, now)}
-            return None if dwell > 0 else _adopt_anchor(entity, floor_name, candidate, now)
+            state.anchor_state[entity] = {"floor": floor_name, "slug": None, "since": None, "pending": (slug, now)}
+            return None if dwell > 0 else _adopt_anchor(state, entity, floor_name, candidate, now)
         if now - pending[1] >= dwell:
-            return _adopt_anchor(entity, floor_name, candidate, now)
+            return _adopt_anchor(state, entity, floor_name, candidate, now)
         return None
 
     if st.get("slug") is None:
         # pending state stored under st (floor matched)
         if candidate is None:
-            _anchor_state.pop(entity, None)
+            state.anchor_state.pop(entity, None)
             return None
         slug = candidate.get("entity_id")
         pending = st.get("pending")
@@ -9608,17 +9593,17 @@ def _elect_anchor(entity, floor_name, receivers, layout, now=None):
             st["pending"] = (slug, now)
             return None
         if now - pending[1] >= dwell:
-            return _adopt_anchor(entity, floor_name, candidate, now)
+            return _adopt_anchor(state, entity, floor_name, candidate, now)
         return None
 
     # Anchored. Another proxy earning the anchor takes it over at once.
     if candidate is not None and candidate.get("entity_id") != st["slug"]:
-        return _adopt_anchor(entity, floor_name, candidate, now)
+        return _adopt_anchor(state, entity, floor_name, candidate, now)
     current = by_slug.get(st["slug"])
     # A near-only proxy (near_only_m) with no reading has no say: let go now
     # rather than hold the thing on it through the release dwell.
     if current is None and any(rx.get("entity_id") == st["slug"] and rx.get("near_only_m") for rx in receivers):
-        _anchor_state.pop(entity, None)
+        state.anchor_state.pop(entity, None)
         return None
     # Another proxy reading it clearly closer (10%) means it is not on this
     # one, however near this one reads. A near-tie neither starts the release
@@ -9635,7 +9620,7 @@ def _elect_anchor(entity, floor_name, receivers, layout, now=None):
     if not st.get("away_since"):
         st["away_since"], st["away_beaten"] = now, beaten
     if now - st["away_since"] >= dwell:
-        _anchor_state.pop(entity, None)
+        state.anchor_state.pop(entity, None)
         return None
     if current is not None:
         return _place(current[1])
@@ -9643,24 +9628,24 @@ def _elect_anchor(entity, floor_name, receivers, layout, now=None):
     return {"slug": st["slug"], "x": st["x"], "y": st["y"]}
 
 
-def _adopt_anchor(entity, floor_name, rx, now):
-    _anchor_state[entity] = {
+def _adopt_anchor(state, entity, floor_name, rx, now):
+    state.anchor_state[entity] = {
         "floor": floor_name, "slug": rx.get("entity_id"), "since": now, "pending": None, "away_since": None,
         "x": float(rx["cords"]["x"]), "y": float(rx["cords"]["y"]), "m": rx.get("distance"),
     }
     return {"slug": rx.get("entity_id"), "x": float(rx["cords"]["x"]), "y": float(rx["cords"]["y"])}
 
 
-def _subzone_probs(entity):
+def _subzone_probs(state, entity):
     """The thing's smoothed sub-zone shares for the telemetry payload, or None."""
-    st = _subzone_state.get(entity)
+    st = state.subzone_state.get(entity)
     probs = st.get("probs") if isinstance(st, dict) else None
     if not probs:
         return None
     return {name: round(p, 3) for name, p in probs.items()}
 
 
-def _elect_subzone(entity, floor_name, zone, zone_locked, point, kf_state, sub_polys, scale, layout, now=None, fp=None):
+def _elect_subzone(state, entity, floor_name, zone, zone_locked, point, kf_state, sub_polys, scale, layout, now=None, fp=None):
     """The (sub_zone, parent_zone) pair to publish. parent_zone is always the
     elected main zone; sub_zone is one of its sub-zones or "unknown".
 
@@ -9687,9 +9672,9 @@ def _elect_subzone(entity, floor_name, zone, zone_locked, point, kf_state, sub_p
     for_person = speaks_for_person(layout, entity, cls)
     polys = [(sid, parent, poly) for sid, parent, poly, allowed in sub_polys
              if parent == zone and spot_accepts(allowed, cls, for_person)]
-    st = _subzone_state.get(entity)
+    st = state.subzone_state.get(entity)
     if st is None or st.get("floor") != floor_name or st.get("zone") != zone:
-        st = _subzone_state[entity] = _new_subzone_state(floor_name, zone, now)
+        st = state.subzone_state[entity] = _new_subzone_state(floor_name, zone, now)
     if not polys:
         if st["value"] != ("unknown", zone):
             st["since"] = now
@@ -10735,7 +10720,7 @@ def _register_calibration_services(hass) -> None:
             _frame_epoch[name] = _frame_epoch.get(name, 0) + 1
             _frame_moved_at[name] = moved_at
             _truth_buffer.forget_floor(name)
-            for store in (_anchor_state, _engine.kf_position_state, _still_spot):
+            for store in (_engine.anchor_state, _engine.kf_position_state, _still_spot):
                 for entity in [e for e, v in store.items() if isinstance(v, dict) and v.get("floor") == name]:
                     store.pop(entity, None)
             for st in _zone_state.values():

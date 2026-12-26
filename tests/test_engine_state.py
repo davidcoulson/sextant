@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from shapely.geometry import Point, box
 
 import sextant
 from sextant import bermuda_source, engine_state, replay, ws
@@ -475,7 +476,8 @@ def test_each_collar_heard_has_counts_of_its_own(clock):
 # --- the engine's own object -------------------------------------------------- #
 
 FIELDS = ("last_floor", "floor_since", "floor_probability", "floor_probability_at", "floor_challenge", "floor_dark_cycles", "floor_arrived",
-          "last_r_values", "kf_position_state")
+          "last_r_values", "kf_position_state", "subzone_state", "anchor_state", "outside_state", "nearest_proxy", "nearest_proxy_challenge",
+          "arrivals", "released")
 # Who may name the live engine; every other function is handed one.
 ENTRY_POINTS = {"_cycle_once", "_radar_once", "_robot_once", "_start_engine", "async_unload_entry", "_save_runtime", "_restore_runtime",
                 "_forget_thing_state", "release_thing", "forget_thing_settings", "carry_renamed_thing_settings", "_switch_frames",
@@ -597,3 +599,32 @@ def test_a_replayed_pet_is_let_out_on_the_floor_odds_of_its_own_rows(monkeypatch
     assert rooms({"F": 0.9, "G": 0.1}) == ["Hall"] * 81   # ten cycles in the Office are under door_leave_secs
     got = rooms({"F": 0.3, "G": 0.6})
     assert got[:71] == ["Hall"] * 71 and got[-1] == "Office"   # let out before them: no door holds it
+
+
+def test_a_live_anchor_being_let_go_says_nothing_to_a_replay(clock):
+    """On the replay's own elector: replay.run gives it no door times, without which _elect_zone never asks of the anchor."""
+    zones = [(name, box(a, 0, b, 100), 0.0, False) for name, (a, b) in {"Hall": (100, 400), "Office": (400, 500)}.items()]
+    layout = {"tuning": {"zone_hysteresis": True, "zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0}}
+
+    def rooms():   # in the Hall as its door shuts, then on a proxy in the Office
+        elect = replay._elector(sextant, {})
+        return [elect("x", "F", None, Point(250, 50), None, sextant._FloorZones(zones), 100.0, layout, now=t, closed=set(), doors_shut={"Hall": 5.0},
+                      anchor_point=anchor)[0] for t, anchor in ((0.0, None), (10.0, None), (60.0, Point(450, 50)))]
+
+    assert rooms() == ["Hall", "Hall", "Office"]
+    _table("anchor_state")["x"] = {"away_since": 55.0}
+    assert rooms() == ["Hall", "Hall", "Office"]
+
+
+def test_a_first_floor_starts_the_spot_and_the_anchor_afresh(hass):
+    """Kept from a store that had no floor for the thing: both are of the floor and room it is then elected in."""
+    _put(0, "subzone_state", "anchor_state")   # on "F", in the Kitchen, on r0
+    corners = ((0, 0), (600, 0), (0, 800), (600, 800))
+    proxies = [{"entity_id": f"r{i}", "distance": 5.0, "cords": {"x": x, "y": y, "r": 500.0}} for i, (x, y) in enumerate(corners)]
+    data = {"floor": [{"name": "F", "scale": 100.0, "receivers": proxies, "subzones": [],
+                       "zones": [{"entity_id": "Kitchen", "cords": [{"x": x, "y": y} for x, y in ((0, 0), (600, 0), (600, 800), (0, 800))]}]}]}
+    asyncio.run(st.save_layout(hass, data))
+    asyncio.run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "x", "data": data}], "x"))
+    assert _table("zone_state")["x"]["zone"] == "Kitchen"
+    assert _table("subzone_state")["x"] == sextant._new_subzone_state("F", "Kitchen", NOW)
+    assert _table("anchor_state") == {}

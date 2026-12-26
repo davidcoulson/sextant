@@ -251,7 +251,7 @@ def test_a_quiet_house_still_tells_people_they_left(monkeypatch):
     sextant._last_seen[ent] = {"updated": time.time() - 2000}
     monkeypatch.setattr(sextant, "get_layout", lambda h: LAYOUT)
     called = []
-    monkeypatch.setattr(sextant, "_update_person_sensors", lambda h: called.append("people"))
+    monkeypatch.setattr(sextant, "_update_person_sensors", lambda state, h: called.append("people"))
     monkeypatch.setattr(sextant, "_maintain_rooms", lambda h: called.append("rooms"))
     sextant._update_people(hass)
     assert hass.data["sextant_sensors"][f"sensor.{ent}_sextant_location"]._attrs["presence"] == "away"
