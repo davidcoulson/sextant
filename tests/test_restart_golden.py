@@ -24,10 +24,10 @@ def _committed(name):
 
 
 def _strict(value):
-    """With booleans as words: == takes true for 1."""
+    """With booleans marked as such: == takes true for 1."""
     if isinstance(value, dict):
         return {key: _strict(inner) for key, inner in value.items()}
-    return [_strict(inner) for inner in value] if isinstance(value, list) else str(value) if isinstance(value, bool) else value
+    return [_strict(inner) for inner in value] if isinstance(value, list) else ("bool", value) if isinstance(value, bool) else value
 
 
 def _live(folder, *saved):
@@ -48,15 +48,16 @@ def test_the_saved_form_of_a_scripted_evening_is_the_committed_one(tmp_path):
 
 
 def test_rooms_after_a_restart_follow_the_committed_store(tmp_path):
-    _saved, states = _live(tmp_path, FIXTURES / "runtime.json")
+    saved, states = _live(tmp_path, FIXTURES / "runtime.json")
     phone = [line["extra_state_attributes"] for line in states if line["e"] == "sensor.phone_sextant_location"]
     assert phone[-1]["shut_in"] is True and phone[-1]["since"] == 1800000105, "in the room since before the restart"
     assert [line["state"] for line in states if line["e"] == "sensor.cat_sextant_floor"][-2:] == ["F", "Up"], "the challenge went on"
     assert _strict(states) == _strict(_committed("published.json"))
+    assert saved["people"] and saved["wifi"]["matches"] and _strict(saved) == _strict(_committed("saved_again.json")), "and it can be restarted from again"
 
 
 def test_no_thing_s_identity_is_in_the_files():
-    text = "".join(path.read_text() for path in (FIXTURES / "runtime.json", FIXTURES / "published.json")).lower()
+    text = "".join(path.read_text() for path in FIXTURES.glob("*.json")).lower()
     ids = [*_evening_layout()["thing_ids"].values(), *(address for _slug, address in _evening_places(0)), "02:00:00:00:03:01"]
     assert text and not [value for value in ids if value in text]
 

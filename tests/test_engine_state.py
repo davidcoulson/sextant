@@ -117,14 +117,14 @@ def _holding(thing):
 
 
 def _typed(value):
-    """With each container's type beside it and booleans as words: == takes true for 1 and a Counter for a dictionary, and has no answer for arrays."""
+    """With the type beside each container and boolean: == takes true for 1 and a Counter for a dictionary, and has no answer for arrays."""
     if isinstance(value, np.ndarray):
         return "array", value.tolist()
     if isinstance(value, dict):
         return type(value).__name__, {key: _typed(inner) for key, inner in value.items()}
     if isinstance(value, (list, tuple, deque)):
         return type(value).__name__, [_typed(inner) for inner in value]
-    return str(value) if isinstance(value, bool) else value
+    return ("bool", value) if isinstance(value, bool) else value
 
 
 def _entries(thing, names):
@@ -152,7 +152,9 @@ def _refill(table, content):
 @pytest.fixture
 def clock(monkeypatch):
     """The time, to move; every table empty; and after, all the module holds as it was: what each of its names is bound to,
-    what is in its collections, and the attributes of its functions, but for the two empty tables _table makes."""
+    what is in its collections, and the attributes of its functions."""
+    cycle = vars(sextant.update_trilateration_and_zone)
+    absent = {"last_floor", "last_r_values"} - cycle.keys()   # looked at before _table makes them
     tables = {name: copy.copy(_table(name)) for name in TABLES}
     parts = [vars(sextant), vars(sextant._fingerprint_db), vars(sextant._truth_buffer)]
     parts += [vars(function) for function in vars(sextant).values() if isinstance(function, types.FunctionType)]
@@ -174,6 +176,8 @@ def clock(monkeypatch):
             _refill(part[name], content)
     for name, content in tables.items():   # wherever _table finds them
         _refill(_table(name), content)
+    for name in absent:
+        del cycle[name]
 
 
 @pytest.fixture
@@ -186,7 +190,9 @@ def hass(tmp_path, clock, monkeypatch):
     hass.data["sextant"] = {}
     asyncio.run(st.save_layout(hass, {"floor": [{"name": "F", "scale": 100.0, "receivers": [], "zones": [], "subzones": []}], "tuning": {},
                                       "thing_names": {"x": "Tom"}, "thing_ids": {"x": "device 1"}}))
-    return hass
+    yield hass
+    for task in hass.tasks:   # what nothing ran would warn, in some later test, that it was never awaited
+        task.cancel()
 
 
 # --- a plain reload ---------------------------------------------------------- #
@@ -224,8 +230,6 @@ def test_a_plain_reload_merges_the_store_over_what_is_in_memory(hass, clock):
     _put(4), _put(3)
     clock[0] += GAP
     assert asyncio.run(sextant.async_setup_entry(hass, entry)) is True
-    for task in hass.tasks:
-        task.cancel()
 
     assert _holding("x") == set(TABLES) - {"auto_pin_declined"}, "the declined pins start anew with the marks"
     assert _entries("x", SAVED) == _expected(0, SAVED, **_restored(0, GAP)), "the store wins"
