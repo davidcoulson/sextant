@@ -17,6 +17,7 @@ globalThis.Path2D = class {
   constructor() { this.ops = []; for (const n of ["moveTo", "lineTo", "arc", "closePath", "rect"]) this[n] = (...a) => this.ops.push([n, ...a.map(round)]); }
 };
 const { SextantMap } = await import("../../custom_components/sextant/frontend/sextant-map.js");
+const { slot } = await import("../../custom_components/sextant/frontend/sextant-addons.js");
 
 const FIXTURE = new URL("./fixtures/layer-calls.json", import.meta.url);
 const plain = (v) => (v instanceof globalThis.Path2D ? v.ops : Array.isArray(v) ? v.map(plain) : typeof v === "object" && v ? "object" : round(v));
@@ -231,7 +232,7 @@ test("a layer not for this mode is neither drawn nor hit", () => {
 });
 
 test("a layer with a Live switch is drawn and hit in Live only while it is on", () => {
-  withLayers([dots({ toggle: { option: "dots" } })], () => {
+  withLayers([dots({ toggle: { option: "dots", label: "Dots" } })], () => {
     const map = mapOf("view", { ...floorOf(), dots: [{ id: "d0", cords: { x: 200, y: 200 } }] });
     assert.equal(map.hitTest({ x: 200, y: 200 }).kind, "zone");
     map.setOptions({ dots: true });
@@ -284,6 +285,76 @@ test("a selection, a hover or a drag whose layer is gone does not throw, and wri
   map.hitTest({ x: 250, y: 250 });
   assert.deepEqual(map.floor.subzones, before.subzones);
   map._down(ev("pointerdown", 700, 700));
+});
+
+test("a layer whose kind is taken, by the map or by another layer, is left out and warned about once", () => {
+  const floor = { ...floorOf(), mine: [{ id: "m0", cords: { x: 200, y: 200 } }] };
+  withLayers([
+    dots({ id: "mine", order: 15, kind: "ap", list: "mine" }), dots({ id: "core", kind: "pin", list: "mine" }),
+    dots({ id: "late", order: 2, kind: "dot", list: "late" }), dots({ id: "early", order: 1, kind: "dot", list: "early" }),
+  ], (warnings) => {
+    const map = mapOf("edit", structuredClone(floor));
+    map.draw();
+    map.draw();
+    assert.deepEqual(slot("layers").filter((l) => ["mine", "core", "late", "early"].includes(l.id)).map((l) => l.id), ["early"]);
+    assert.equal(warnings.length, 3);
+    const at = floor.access_points[0].cords;
+    map._down(ev("pointerdown", at.x, at.y));
+    map._move(ev("pointermove", at.x + 20, at.y));
+    map._up(ev("pointerup", 0, 0));
+    assert.equal(map.floor.access_points[0].cords.x, at.x + 20);
+    assert.deepEqual(map.floor.mine, floor.mine);
+  });
+  withLayers([dots({ id: "access_points", kind: "ap", list: "mine" })], (warnings) => {
+    assert.equal(mapOf("edit", structuredClone(floor))._pointList("ap"), "mine", "the same id replaces it");
+    assert.equal(warnings.length, 0);
+  });
+});
+
+test("a drag whose list the floor no longer has does not throw", () => {
+  withLayers([dots()], () => {
+    const map = mapOf("edit", { ...floorOf(), dots: [{ id: "d0", cords: { x: 200, y: 200 } }] });
+    map._down(ev("pointerdown", 200, 200));
+    map._move(ev("pointermove", 250, 250));
+    delete map.floor.dots;
+    map._move(ev("pointermove", 300, 300));
+    map._up(ev("pointerup", 300, 300));
+    map._drag = { kind: "item", hit: { kind: "dot", index: 0 }, moved: true, origin: [{ x: 1, y: 1 }] };
+    map.cancelDrag();
+    assert.deepEqual(map._itemPoints({ kind: "dot", index: 0 }), []);
+  });
+});
+
+test("a layer with a field of the wrong type is left out and warned about once", () => {
+  const throwing = () => { throw new Error("no"); };
+  const wrong = [
+    { modes: "edit" }, { list: 3 }, { kind: {} }, { hit: true }, { place: 1 }, { radius: 10 }, { itemId: "id" },
+    { toggle: "dots" }, { toggle: { option: "dots" } }, { toggle: { label: "Dots" } }, { toggle: { get option() { return throwing(); }, label: "Dots" } },
+  ];
+  withLayers(wrong.map((w, i) => dots({ id: `w${i}`, kind: `w${i}`, ...w })), (warnings) => {
+    const map = mapOf("view");
+    map.draw();
+    map.draw();
+    assert.deepEqual(slot("layers").filter((l) => l.id.startsWith("w")), []);
+    assert.equal(warnings.length, wrong.length);
+  });
+  const getters = ["modes", "list", "kind", "hit", "toggle", "place"].map((key, i) =>
+    Object.defineProperty(dots({ id: `g${i}`, kind: `g${i}` }), key, { get: throwing, enumerable: true }));
+  withLayers(getters, () => {
+    const map = mapOf("view");
+    map.draw();
+    map.hitTest({ x: 1, y: 1 });
+  });
+});
+
+test("a floor without an image is sized to every layer's points", () => {
+  withLayers([dots()], () => {
+    const map = mapOf("view", {
+      name: "F", dots: [{ cords: { x: 2000, y: 1000 } }, { cords: { x: Infinity, y: 5 } }, { cords: { x: 9999 } }, null],
+      radars: [{ cords: { x: 100, y: 100 } }],
+    });
+    assert.deepEqual(map._mapSize(), { w: 2100, h: 1050 });
+  });
 });
 
 test("the map redraws when an add-on arrives, until it is destroyed", () => {
