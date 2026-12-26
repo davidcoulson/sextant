@@ -1747,7 +1747,7 @@ class SextantEdit extends LitElement {
     /* Pulled in by a family: the same ink as a picked one, but no fill, so it
        reads as "counts, though you did not pick it yourself". */
     .classpick .cls.implied { color: var(--primary-text-color); background: transparent; }
-    .classpick .cls:hover { border-color: var(--primary-color); }
+    .classpick .cls:hover:not(.on) { border-color: var(--primary-color); }
     :host { display: grid; grid-template-columns: 1fr 320px; min-height: 0; }
     .stage { position: relative; min-width: 0; }
     canvas { width: 100%; height: 100%; display: block; --sextant-map-bg: var(--card-background-color, #fff); }

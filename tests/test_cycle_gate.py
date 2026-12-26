@@ -466,7 +466,7 @@ def test_a_failed_copy_removes_only_the_file_it_made(tmp_path, monkeypatch, swap
     (tmp_path / "out").write_text("output")
     monkeypatch.setattr(cycle_gate.shutil, "copyfileobj", swapped)
     cycle_gate._export([str(tmp_path / "out")], str(kept.parent))
-    assert os.path.lexists(kept) and other.read_text() == "unrelated"
+    assert other.read_text() == "unrelated" and (os.readlink(kept) == str(other) if kept.is_symlink() else kept.read_text() == "theirs")
 
 
 @pytest.mark.parametrize("args", [(), ("--restart-at", 30)], ids=["whole", "restart"])
@@ -477,6 +477,19 @@ def test_a_recording_that_changes_while_it_is_compared_gives_no_verdict(versions
     done = versions(head=f"\nopen({str(last)!r}, 'ab').write(open({str(last)!r}, 'rb').read(30))\n")(recording, *args)
     assert done.returncode == 4 and "NO VERDICT: the recording changed while it was compared" in done.stderr, done.stdout + done.stderr
     assert "Nothing published differs" not in done.stdout
+
+
+def test_a_run_that_fails_is_named_also_when_the_recording_changed(versions, recorded, tmp_path):  # noqa: F811
+    recording = shutil.copytree(recorded[0], tmp_path / "growing")
+    done = versions(head=f"\nopen({str(recording / 'new.jsonl.zst')!r}, 'w').close()\nraise SystemExit(7)\n")(recording)
+    assert done.returncode == 4 and "the head run failed (exit 7)" in done.stderr and "the recording changed" in done.stderr, done.stderr
+
+
+def test_a_file_no_run_reads_is_no_change_of_the_recording(versions, recorded, tmp_path):  # noqa: F811
+    recording = shutil.copytree(recorded[0], tmp_path / "noted")
+    (recording / "gone").symlink_to(tmp_path / "nowhere")
+    done = versions(head=f"\nopen({str(recording / 'notes.txt')!r}, 'a').write('mine')\n")(recording)
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def test_two_recordings_in_one_command(versions, recorded, tmp_path):  # noqa: F811
