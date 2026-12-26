@@ -308,9 +308,9 @@ def test_kept_pins_refresh_only_when_due_and_still_a_whole_window(monkeypatch):
         c.close()
 
 
-def test_refresh_kept_pins_saves_fresh_samples(monkeypatch):
-    store = {"marks": [{"id": 7, "entity": "w", "floor": "F", "keep": True, "samples": [_raw(0)]},
-                       {"id": 8, "entity": "w", "floor": "F", "samples": [_raw(0)]}]}
+def test_refresh_kept_pins_saves_fresh_samples(monkeypatch, hass):
+    store = {"marks": [{"id": 7, "entity": "w", "floor": "F", "x": 0, "y": 0, "keep": True, "samples": [_raw(0)]},
+                       {"id": 8, "entity": "w", "floor": "F", "x": 0, "y": 0, "samples": [_raw(0)]}]}
     saved = []
 
     async def load(_h):
@@ -324,7 +324,7 @@ def test_refresh_kept_pins_saves_fresh_samples(monkeypatch):
     monkeypatch.setattr(sextant, "_truth_buffer", buf)
     for t in (100.0, 110.0, 120.0):
         buf._by_entity.setdefault("w", __import__("collections").deque()).append(_raw(t, scale=1.1))
-    __import__("asyncio").run(sextant._refresh_kept_pins(None, "w", [7, 8], 130.0))
+    __import__("asyncio").run(sextant._refresh_kept_pins(hass, "w", [7, 8], 130.0))
     assert saved and store["marks"][0]["refreshed"] == 130.0 and len(store["marks"][0]["samples"]) == 3
     assert "refreshed" not in store["marks"][1]   # not kept
     assert sextant._truth_marks == store["marks"]
