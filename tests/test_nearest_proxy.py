@@ -153,6 +153,6 @@ def test_a_thing_gone_quiet_reads_unknown(monkeypatch):
     monkeypatch.setattr(core, "apitricords", [{"ent": "cat", "updated": time.time() - 10_000}])
     monkeypatch.setattr(core, "_nearest_proxy", {"cat": ("aa", 0.0)})
     monkeypatch.setattr(core, "_nearest_proxy_challenge", {"cat": ("bb", 0.0, 0.0)})
-    asyncio.run(core.prune_stale_positions(make_hass()))
+    asyncio.run(core.prune_stale_positions(core._engine, make_hass()))
     assert said["sensor.cat_sextant_nearest_proxy"] == "unknown" and "cat" not in core._nearest_proxy
     assert "cat" not in core._nearest_proxy_challenge

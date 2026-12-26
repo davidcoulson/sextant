@@ -526,9 +526,9 @@ def test_wifi_cells_and_mark_samples_on_the_service_path(tmp_path, monkeypatch):
     sextant._still_spot.clear()
     assert sextant._frame_epoch["Ground"] >= 1
     # The position filter on that floor starts again from the next fix.
-    sextant._kf_position_state["cat"] = {"x": None, "P": None, "ts": __import__("time").time(), "floor": "Ground", "scale": 100.0, "frame": 0}
-    assert sextant._kalman_position_update("cat", "Ground", (5.0, 6.0), 100.0, None) == (5.0, 6.0)
-    sextant._kf_position_state.pop("cat", None)
+    sextant._engine.kf_position_state["cat"] = {"x": None, "P": None, "ts": __import__("time").time(), "floor": "Ground", "scale": 100.0, "frame": 0}
+    assert sextant._kalman_position_update(sextant._engine, "cat", "Ground", (5.0, 6.0), 100.0, None) == (5.0, 6.0)
+    sextant._engine.kf_position_state.pop("cat", None)
     mark = run(st.load_truth(hass))["marks"][0]
     assert (mark["x"], mark["y"]) == (1000.0, 30.0) and mark["samples"][0]["floors"]["Ground"]["weighted"][0][:3] == [1000.0, 30.0, 10.0]
     assert list(heat["cells"]) == ["Ground|Annex|0|0"] and _ground(hass)["scale"] == 100.0

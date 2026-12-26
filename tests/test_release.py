@@ -39,18 +39,18 @@ def held(tmp_path):
     sextant._last_seen["willow"] = {"zone": "Master Bedroom", "updated": 1.0}
     sextant._zone_state["willow"] = {"zone": "Master Bedroom", "locked": True}
     sextant._shut_in["willow"] = ("Second Floor", "Master Bedroom")
-    sextant._floor_since["willow"] = 1.0
-    sextant.update_trilateration_and_zone.last_floor = {"willow": "Second Floor"}
+    sextant._engine.floor_since["willow"] = 1.0
+    sextant._engine.last_floor = {"willow": "Second Floor"}
     yield hass
     sextant._released.discard("willow")
-    for table in (sextant._last_seen, sextant._zone_state, sextant._shut_in, sextant._floor_since):
+    for table in (sextant._last_seen, sextant._zone_state, sextant._shut_in, sextant._engine.floor_since):
         table.pop("willow", None)
 
 
 def _let_go(hass):
     assert sextant._floor_held_by_door("willow", "Second Floor") is False
     assert "willow" not in sextant._shut_in and "willow" not in sextant._zone_state
-    assert "willow" not in sextant.update_trilateration_and_zone.last_floor
+    assert "willow" not in sextant._engine.last_floor
     assert sextant._last_seen["willow"]["zone"] == "Master Bedroom"   # the sighting stays
 
 
@@ -96,13 +96,13 @@ def test_a_cycle_already_solving_her_cannot_hold_her(held):
     """A release while her cycle solves: that cycle writes the old floor and room back, so her next
     cycle forgets them again and lets her in as one arriving, who cannot be placed in a shut room first."""
     assert sextant.release_thing(held, "willow")
-    sextant.update_trilateration_and_zone.last_floor["willow"] = "Second Floor"     # the running cycle's write
+    sextant._engine.last_floor["willow"] = "Second Floor"     # the running cycle's write
     sextant._shut_in["willow"] = ("Second Floor", "Master Bedroom")
-    sextant._start_released("willow", 100.0)
-    assert "willow" not in sextant.update_trilateration_and_zone.last_floor and "willow" not in sextant._shut_in
+    sextant._start_released(sextant._engine, "willow", 100.0)
+    assert "willow" not in sextant._engine.last_floor and "willow" not in sextant._shut_in
     assert sextant._zone_state["willow"]["zone"] is None and sextant._zone_state["willow"]["floor"] is None
     sextant._zone_state["willow"]["zone"] = "Great Room"
-    sextant._start_released("willow", 110.0)        # once only
+    sextant._start_released(sextant._engine, "willow", 110.0)        # once only
     assert sextant._zone_state["willow"]["zone"] == "Great Room"
 
 

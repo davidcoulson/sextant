@@ -196,11 +196,11 @@ def test_score_rewards_agreement_and_coverage():
 
 
 def test_probabilities_converge_and_drop_renamed():
-    sextant._floor_probability.clear()
+    sextant._engine.floor_probability.clear()
     for _ in range(30):
-        probs = sextant._update_floor_probabilities("e", {"a": 0.8, "b": 0.2})
+        probs = sextant._update_floor_probabilities(sextant._engine, "e", {"a": 0.8, "b": 0.2})
     assert abs(probs["a"] - 0.8) < 0.02
-    probs = sextant._update_floor_probabilities("e", {"c": 1.0}, valid_floors={"c"})
+    probs = sextant._update_floor_probabilities(sextant._engine, "e", {"c": 1.0}, valid_floors={"c"})
     assert "a" not in probs and "b" not in probs
 
 
@@ -1307,18 +1307,15 @@ def _cycle(hass, layout, x_m, y_m):
         rx["distance"] = d
         rx["cords"]["r"] = d * 100.0
     ngd = [{"entity": "e", "data": data}]
-    run(sextant.update_trilateration_and_zone(hass, ngd, "e"))
+    run(sextant.update_trilateration_and_zone(sextant._engine, hass, ngd, "e"))
     return next(item for item in sextant.apitricords if item["ent"] == "e")
 
 
 def _reset_thing_state():
-    for d in (sextant._floor_probability, sextant._floor_probability_at, sextant._floor_challenge, sextant._floor_dark_cycles, sextant._floor_since,
-              sextant._kf_position_state, sextant._zone_state, sextant._subzone_state, sextant._last_seen):
+    sextant._engine.clear()
+    for d in (sextant._zone_state, sextant._subzone_state, sextant._last_seen):
         d.clear()
     sextant.apitricords = []
-    for attr in ("last_r_values", "last_floor"):
-        if hasattr(sextant.update_trilateration_and_zone, attr):
-            getattr(sextant.update_trilateration_and_zone, attr).clear()
 
 
 def test_full_cycle_publishes_a_stable_zone_and_the_raw_one(monkeypatch):
@@ -1462,7 +1459,7 @@ def test_full_cycle_floor_switches_on_proximity_when_fits_tie(monkeypatch):
                     d = math.hypot(d, 3.0)   # through-slab: 3 m of extra slant
                 rx["distance"] = d
                 rx["cords"]["r"] = d * 100.0
-        run(sextant.update_trilateration_and_zone(hass, [{"entity": "e", "data": data}], "e"))
+        run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "e", "data": data}], "e"))
         return next(i for i in sextant.apitricords if i["ent"] == "e")
 
     # Start upstairs, settle there.
@@ -1507,7 +1504,7 @@ def test_class_floor_settings_switch_a_phone_sooner(monkeypatch):
                         d = math.hypot(d, 3.0)
                     rx["distance"] = d
                     rx["cords"]["r"] = d * 100.0
-            run(sextant.update_trilateration_and_zone(hass, [{"entity": "e", "data": data}], "e"))
+            run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "e", "data": data}], "e"))
             return next(i for i in sextant.apitricords if i["ent"] == "e")["floor"]
 
         for _ in range(3):
@@ -1537,17 +1534,17 @@ def test_floor_odds_keep_a_scored_floor_under_one_percent():
     solved incumbent would lose its standing (and skip the dwell), at 0.95 a
     challenger's first small steps would be wiped every cycle."""
     _reset_thing_state()
-    sextant._update_floor_probabilities("a", {"U": 1.0}, now=0.0, smoothing=0.0)
-    probs = sextant._update_floor_probabilities("a", {"U": 0.001, "F": 1.0}, now=4.0, smoothing=0.0)
+    sextant._update_floor_probabilities(sextant._engine, "a", {"U": 1.0}, now=0.0, smoothing=0.0)
+    probs = sextant._update_floor_probabilities(sextant._engine, "a", {"U": 0.001, "F": 1.0}, now=4.0, smoothing=0.0)
     assert "U" in probs
     _reset_thing_state()
-    sextant._update_floor_probabilities("b", {"U": 1.0}, now=0.0, smoothing=0.95)
-    probs = sextant._update_floor_probabilities("b", {"U": 0.1, "F": 0.9}, now=1.0, smoothing=0.95)
+    sextant._update_floor_probabilities(sextant._engine, "b", {"U": 1.0}, now=0.0, smoothing=0.95)
+    probs = sextant._update_floor_probabilities(sextant._engine, "b", {"U": 0.1, "F": 0.9}, now=1.0, smoothing=0.95)
     assert 0 < probs["F"] < 0.01
-    probs = sextant._update_floor_probabilities("b", {"U": 0.1, "F": 0.9}, now=2.0, smoothing=0.95)
+    probs = sextant._update_floor_probabilities(sextant._engine, "b", {"U": 0.1, "F": 0.9}, now=2.0, smoothing=0.95)
     assert probs["F"] > 0.005
     # A floor with no score still decays out.
-    probs = sextant._update_floor_probabilities("b", {"U": 1.0}, now=3.0, smoothing=0.95)
+    probs = sextant._update_floor_probabilities(sextant._engine, "b", {"U": 1.0}, now=3.0, smoothing=0.95)
     assert "F" not in probs
 
 
@@ -1589,7 +1586,7 @@ def _void_election(monkeypatch, shape):
                 d = math.hypot(rx["cords"]["x"] / 100.0 - 2.0, rx["cords"]["y"] / 100.0 - 5.0)
                 rx["distance"] = d
                 rx["cords"]["r"] = d * 100.0
-        run(sextant.update_trilateration_and_zone(hass, [{"entity": "e", "data": data}], "e"))
+        run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "e", "data": data}], "e"))
         entry = next(i for i in sextant.apitricords if i["ent"] == "e")
         out.append({k: copy.deepcopy(entry[k]) for k in ("floor", "floors", "floor_cands", "cords")})
     return out
@@ -2385,7 +2382,7 @@ def test_the_cycle_gives_the_event_loop_a_turn_between_things(monkeypatch):
     waiting on the loop must get to run between one thing and the next."""
     order = []
 
-    async def fake_single(hass, data, eids):
+    async def fake_single(state, hass, data, eids):
         order.append(eids["entity"])        # no await inside: the worst case, a thing with nothing to solve
 
     monkeypatch.setattr(sextant, "process_single_entity", fake_single)
@@ -2397,7 +2394,7 @@ def test_the_cycle_gives_the_event_loop_a_turn_between_things(monkeypatch):
 
     async def main():
         other = asyncio.ensure_future(bystander())
-        await sextant.process_entities(None, [{"entity": e} for e in ("a", "b", "c", "d")])
+        await sextant.process_entities(sextant._engine, None, [{"entity": e} for e in ("a", "b", "c", "d")])
         await other
 
     run(main())
@@ -2411,7 +2408,7 @@ def test_a_failing_thing_is_named_not_dumped_and_rate_limited(monkeypatch, caplo
     monkeypatch.setattr(sextant, "_thing_error_counts", {}, raising=False)
     done = []
 
-    async def fake_single(hass, data, eids):
+    async def fake_single(state, hass, data, eids):
         if eids["entity"] == "bad":
             raise ValueError("broken reading")
         done.append(eids["entity"])
@@ -2422,7 +2419,7 @@ def test_a_failing_thing_is_named_not_dumped_and_rate_limited(monkeypatch, caplo
     caplog.set_level("ERROR")
     cycles = sextant.CYCLE_ERROR_REPEAT_EVERY + 1
     for _ in range(cycles):
-        run(sextant.process_entities(None, batch))
+        run(sextant.process_entities(sextant._engine, None, batch))
 
     assert done == ["good"] * cycles, "the good thing still ran every cycle"
     lines = [r for r in caplog.records if "Positioning failed" in r.getMessage()]
@@ -2431,7 +2428,7 @@ def test_a_failing_thing_is_named_not_dumped_and_rate_limited(monkeypatch, caplo
 
     # Recovering resets the count, so a fresh failure is reported straight away.
     monkeypatch.setattr(sextant, "process_single_entity", lambda *a: asyncio.sleep(0))
-    run(sextant.process_entities(None, batch))
+    run(sextant.process_entities(sextant._engine, None, batch))
     assert "bad" not in sextant._thing_error_counts
 
 
@@ -3312,7 +3309,7 @@ def test_a_cat_shut_in_that_walks_about_outside_its_room_is_let_out(monkeypatch)
     assert all(z == "Hall" for _t, z in _cat_shut_in_walking(monkeypatch, "shake", {"door_pet_out_secs": 0.0}))   # 0 is off
     # Or read inside the room while another floor outvotes the room's floor by the floor margin.
     sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear(), sextant._door_out.clear()
-    monkeypatch.setitem(sextant._floor_probability, "socks", {"F": 0.35, "G": 0.5})
+    monkeypatch.setitem(sextant._engine.floor_probability, "socks", {"F": 0.35, "G": 0.5})
     monkeypatch.setitem(sextant._tag_activity, "socks", "shake")
     monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: {"Hall": 1.0})
     layout = {"thing_classes": {"socks": "cat"}, "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0}}
@@ -3351,7 +3348,7 @@ def test_a_pet_in_no_room_or_tied_floors_is_not_outside(monkeypatch):
     under a zero margin are no evidence the pet left; nor is a window kept from a shutting that ended."""
     for here, probs, tuning in (("unknown", {}, {}), ("Hall", {"F": 0.5, "G": 0.5}, {"floor_switch_margin": 0.0})):
         sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear(), sextant._door_out.clear()
-        monkeypatch.setitem(sextant._floor_probability, "socks", probs)
+        monkeypatch.setitem(sextant._engine.floor_probability, "socks", probs)
         monkeypatch.setitem(sextant._tag_activity, "socks", "shake")
         monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: {"Hall": 1.0})
         layout = {"thing_classes": {"socks": "cat"}, "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, **tuning}}
@@ -3630,13 +3627,13 @@ def test_the_stale_prune_keeps_a_thing_shut_in(monkeypatch):
     monkeypatch.setattr(sextant, "update_apitricords", nothing)
     monkeypatch.setattr(sextant, "update_sextant_sensor_state", lambda *args, **kwargs: None)
     monkeypatch.setattr(sextant, "get_position_history", lambda hass: None)
-    monkeypatch.setattr(sextant.update_trilateration_and_zone, "last_floor", {}, raising=False)
+    monkeypatch.setattr(sextant._engine, "last_floor", {})
     for zone, kept in (("Hall", True), ("Office", False)):   # quiet inside: kept; already placed outside: not
         monkeypatch.setattr(sextant, "apitricords", [{"ent": "meg", "updated": 0.0}])
         sextant._shut_in["meg"] = ("F", "Hall", 5.0)
         sextant._zone_state["meg"] = {**sextant._new_zone_state("F", 0.0), "zone": zone}
-        sextant.update_trilateration_and_zone.last_floor["meg"] = "F"
-        asyncio.run(sextant.prune_stale_positions(object()))
+        sextant._engine.last_floor["meg"] = "F"
+        asyncio.run(sextant.prune_stale_positions(sextant._engine, object()))
         assert "meg" not in sextant._zone_state and (sextant._shut_in.pop("meg", None) is not None) == kept
 
 
@@ -4271,11 +4268,11 @@ def test_a_still_watch_keeps_the_floor_its_owners_phone_is_on(monkeypatch):
               "tuning": {"floor_companion_secs": 60.0}}
     monkeypatch.setattr(sextant, "_zone_state", {"watch": {"floor": "Ground", "still_since": 0.0, "probs_at": 100.0},
                                                  "phone": {"floor": "Ground", "still_since": 0.0, "probs_at": 100.0}})
-    monkeypatch.setattr(sextant, "_floor_challenge", {})
+    monkeypatch.setattr(sextant._engine, "floor_challenge", {})
     monkeypatch.setattr(sextant, "_outside_state", {})
     carried = {"phone": True}
     monkeypatch.setattr(sextant, "_carried", lambda hass, layout, ent: carried[ent])
-    holds = lambda: sextant._companion_holds_floor(None, layout, "watch", "Ground", 100.0)  # noqa: E731
+    holds = lambda: sextant._companion_holds_floor(sextant._engine, None, layout, "watch", "Ground", 100.0)  # noqa: E731
     assert holds()
     carried["phone"] = False   # on its charger: it says nothing of where she is
     assert not holds()
@@ -4288,9 +4285,9 @@ def test_a_still_watch_keeps_the_floor_its_owners_phone_is_on(monkeypatch):
     assert sextant._elect_floor({"B": 0.7, "Ground": 0.3}, "Ground", {"B", "Ground"}, {"floor": "B", "led": 0.0, "since": 0.0}, now=900.0, switch_secs=60.0, margin=0.1, shut_in=True)[0] == "B"
     # Not while the phone's own floor is challenged (two things on the wrong floor must not hold each other),
     # nor still too briefly, with the phone on another floor, for someone else's phone, or switched off.
-    sextant._floor_challenge["phone"] = {"floor": "B", "led": 90.0}
+    sextant._engine.floor_challenge["phone"] = {"floor": "B", "led": 90.0}
     assert not holds()
-    sextant._floor_challenge.clear()
+    sextant._engine.floor_challenge.clear()
     sextant._zone_state["watch"]["still_since"] = 80.0
     assert not holds()
     sextant._zone_state["watch"]["still_since"] = 0.0
@@ -4342,27 +4339,27 @@ def test_a_pet_whose_collar_says_still_keeps_its_floor(monkeypatch):
 
 
 def test_a_door_shut_just_before_a_floor_arrival_does_not_keep_the_thing_out(monkeypatch):
-    monkeypatch.setitem(sextant._floor_arrived, "e", 1000.0)
+    monkeypatch.setitem(sextant._engine.floor_arrived, "e", 1000.0)
     shut = {"Bed": 1000.0 - 242, "Long ago": 1000.0 - 400, "After": 1010.0, "Unseen": False}
-    assert sextant._arrived_through("e", "Up", shut, {"tuning": {}}, 1100.0) == {"Bed"}
-    assert sextant._arrived_through("e", "Up", shut, {"tuning": {}}, 1301.0) == set()
-    assert sextant._arrived_through("e", "Up", shut, {"tuning": {"door_arrival_secs": 0}}, 1100.0) == set()
+    assert sextant._arrived_through(sextant._engine, "e", "Up", shut, {"tuning": {}}, 1100.0) == {"Bed"}
+    assert sextant._arrived_through(sextant._engine, "e", "Up", shut, {"tuning": {}}, 1301.0) == set()
+    assert sextant._arrived_through(sextant._engine, "e", "Up", shut, {"tuning": {"door_arrival_secs": 0}}, 1100.0) == set()
     # Never a pet: Willow on the stairs was put in a bedroom shut 3.6 minutes before her floor flipped.
     for cls in ("cat", "dog", "paw"):
-        assert sextant._arrived_through("e", "Up", shut, {"tuning": {}, "thing_classes": {"e": cls}}, 1100.0) == set()
-    assert sextant._arrived_through("e", "Up", shut, {"tuning": {}, "thing_classes": {"e": "phone"}}, 1100.0) == {"Bed"}
+        assert sextant._arrived_through(sextant._engine, "e", "Up", shut, {"tuning": {}, "thing_classes": {"e": cls}}, 1100.0) == set()
+    assert sextant._arrived_through(sextant._engine, "e", "Up", shut, {"tuning": {}, "thing_classes": {"e": "phone"}}, 1100.0) == {"Bed"}
     # Let out of it as that door shut: not back in through the same shutting.
     monkeypatch.setitem(sextant._let_out, "e", ("Up", "Bed", 1000.0 - 242))
-    assert sextant._arrived_through("e", "Up", shut, {"tuning": {}}, 1100.0) == set()
+    assert sextant._arrived_through(sextant._engine, "e", "Up", shut, {"tuning": {}}, 1100.0) == set()
     monkeypatch.setitem(sextant._let_out, "e", ("Up", "Bed", 1000.0 - 900))   # an older shutting
-    assert sextant._arrived_through("e", "Up", shut, {"tuning": {}}, 1100.0) == {"Bed"}
+    assert sextant._arrived_through(sextant._engine, "e", "Up", shut, {"tuning": {}}, 1100.0) == {"Bed"}
     # Held at that door until just before it shut: not through it.
     monkeypatch.setitem(sextant._held_out, "e", ["Up", "Bed", 1000.0 - 400, 1000.0 - 300])
-    assert sextant._arrived_through("e", "Up", shut, {"tuning": {}}, 1100.0) == set()
-    assert sextant._arrived_through("e", "Down", {"Bed": 1000.0 - 242}, {"tuning": {}}, 1100.0) == {"Bed"}
+    assert sextant._arrived_through(sextant._engine, "e", "Up", shut, {"tuning": {}}, 1100.0) == set()
+    assert sextant._arrived_through(sextant._engine, "e", "Down", {"Bed": 1000.0 - 242}, {"tuning": {}}, 1100.0) == {"Bed"}
     # A first sighting (or a restart) sets no arrival.
-    monkeypatch.delitem(sextant._floor_arrived, "e")
-    assert sextant._arrived_through("e", "Up", shut, {"tuning": {}}, 1100.0) == set()
+    monkeypatch.delitem(sextant._engine.floor_arrived, "e")
+    assert sextant._arrived_through(sextant._engine, "e", "Up", shut, {"tuning": {}}, 1100.0) == set()
 
 
 def _columns(history, **kw):

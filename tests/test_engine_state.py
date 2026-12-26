@@ -1,17 +1,21 @@
 """What a plain reload and each way of forgetting a thing do to every table of the engine, written down as it is.
 
 Only _table knows where a table lives. The expected sets are literals: they are what the engine is held to."""
+import ast
 import asyncio
 import copy
+import sys
 import types
 from collections import Counter, deque
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 import sextant
-from sextant import bermuda_source, ws
+from sextant import bermuda_source, engine_state, replay, ws
 from sextant import storage as st
+import test_replay_resolve
 from test_setup import _Entry, _full_hass
 
 NOW, GAP = 1_800_000_000.0, 30.0
@@ -95,8 +99,8 @@ SETS = {"released", "charging_asked"}
 
 
 def _table(name):
-    if name in ("last_floor", "last_r_values"):   # made by the first cycle
-        return vars(sextant.update_trilateration_and_zone).setdefault(name, {})
+    if name in engine_state.EngineState.__slots__:
+        return getattr(sextant._engine, name)
     nested = {"thing_gain": lambda: sextant._fingerprint_db.thing_gain, "truth_buffer": lambda: sextant._truth_buffer._by_entity,
               "radar_claims": lambda: sextant._radar_frame["claims"]}
     return nested[name]() if name in nested else getattr(sextant, f"_{name}")
@@ -153,8 +157,6 @@ def _refill(table, content):
 def clock(monkeypatch):
     """The time, to move; every table empty; and after, all the module holds as it was: what each of its names is bound to,
     what is in its collections, and the attributes of its functions."""
-    cycle = vars(sextant.update_trilateration_and_zone)
-    absent = {"last_floor", "last_r_values"} - cycle.keys()   # looked at before _table makes them
     tables = {name: copy.copy(_table(name)) for name in TABLES}
     parts = [vars(sextant), vars(sextant._fingerprint_db), vars(sextant._truth_buffer)]
     parts += [vars(function) for function in vars(sextant).values() if isinstance(function, types.FunctionType)]
@@ -176,8 +178,6 @@ def clock(monkeypatch):
             _refill(part[name], content)
     for name, content in tables.items():   # wherever _table finds them
         _refill(_table(name), content)
-    for name in absent:
-        del cycle[name]
 
 
 @pytest.fixture
@@ -337,7 +337,7 @@ async def _release(hass, _monkeypatch):
 async def _stale(hass, monkeypatch):
     monkeypatch.setattr(sextant, "apitricords", [{"ent": "x", "updated": NOW - 3600}])   # "other" has no row, and was seen lately
     _table("last_seen")["x"]["updated"] = NOW - 3600
-    await sextant.prune_stale_positions(hass)
+    await sextant.prune_stale_positions(sextant._engine, hass)
     assert sextant.apitricords == []
 
 
@@ -432,7 +432,7 @@ def test_each_sign_of_a_thing_gone_quiet_is_enough_alone(hass, sign):
         left = ("x",) if sign == "known to have left" else ()
         rows = [{"ent": "x", "updated": NOW if left else NOW - 3600}, {"ent": "other", "updated": NOW}]
     sextant.apitricords = rows
-    asyncio.run(sextant.prune_stale_positions(hass, left))
+    asyncio.run(sextant.prune_stale_positions(sextant._engine, hass, left))
     assert set(_table("presence_published")) == {"x"}
     assert [row["ent"] for row in sextant.apitricords] == (["other"] if rows else [])
     if sign in TABLES:
@@ -444,7 +444,7 @@ def test_a_released_thing_is_forgotten_again_when_its_next_cycle_starts(hass, mo
     asyncio.run(_release(hass, monkeypatch))
     assert _holding("x") == {"released"}
     _put(0, *set(TABLES) - {"released"})   # the cycle that was already solving it writes the old state back
-    asyncio.run(sextant.update_trilateration_and_zone(hass, [{"entity": "x", "data": {"floor": []}}], "x"))   # nothing hears it: no solve
+    asyncio.run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "x", "data": {"floor": []}}], "x"))   # nothing hears it: no solve
     kept = (NEVER | COLLAR | SIGHTING | GAINS) - {"released"}
     assert _holding("x") == kept | {"zone_state"} and _entries("x", kept) == _expected(0, kept)
     assert _typed(_table("zone_state")["x"]) == _typed({
@@ -460,7 +460,7 @@ def test_a_thing_whose_floor_is_gone_is_elected_afresh(hass, monkeypatch):
     monkeypatch.setattr(sextant, "_update_floor_probabilities", lambda *args, **kw: held.append(_holding("other")) or elect(*args, **kw))
     proxies = [{"entity_id": f"r{i}", "distance": 5.0, "cords": {"x": x, "y": y, "r": 500.0}} for i, (x, y) in enumerate(((0, 0), (600, 0), (0, 800), (600, 800)))]
     data = {"floor": [{"name": "F", "scale": 100.0, "receivers": proxies, "zones": [], "subzones": []}]}
-    asyncio.run(sextant.update_trilateration_and_zone(hass, [{"entity": "other", "data": data}], "other"))
+    asyncio.run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "other", "data": data}], "other"))
     gone = {"last_floor", "floor_since", "floor_probability", "floor_probability_at", "floor_challenge", "floor_dark_cycles", "floor_arrived"}
     assert held == [before - gone]
     fresh = {"last_floor": "F", "floor_since": NOW, "floor_probability": {"F": 1.0}, "floor_probability_at": NOW}
@@ -470,3 +470,130 @@ def test_a_thing_whose_floor_is_gone_is_elected_afresh(hass, monkeypatch):
 def test_each_collar_heard_has_counts_of_its_own(clock):
     sextant._activity("x", {"seen": [1]}), sextant._activity("other", {"seen": [2]})
     assert _typed(_table("minor_counts")) == _typed({"x": Counter({1: 1}), "other": Counter({2: 1})})
+
+
+# --- the engine's own object -------------------------------------------------- #
+
+FIELDS = ("last_floor", "floor_since", "floor_probability", "floor_probability_at", "floor_challenge", "floor_dark_cycles", "floor_arrived",
+          "last_r_values", "kf_position_state")
+# Who may name the live engine; every other function is handed one.
+ENTRY_POINTS = {"_cycle_once", "_radar_once", "_robot_once", "_start_engine", "async_unload_entry", "_save_runtime", "_restore_runtime",
+                "_forget_thing_state", "release_thing", "forget_thing_settings", "carry_renamed_thing_settings", "_switch_frames",
+                "_update_people",
+                "_elect_zone"}   # until the room election moves and it takes a state of its own
+
+
+def _source(module):
+    return ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+
+
+def test_the_engine_has_exactly_these_fields():
+    assert engine_state.EngineState.__slots__ == FIELDS
+    assert set(engine_state.RELEASE) <= set(FIELDS)
+
+
+def test_the_state_file_imports_only_the_standard_library():
+    for node in ast.walk(_source(engine_state)):
+        if isinstance(node, ast.Import):
+            assert all(alias.name.split(".")[0] in sys.stdlib_module_names for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module.split(".")[0] in sys.stdlib_module_names
+
+
+def test_no_moved_table_is_left_as_a_module_name():
+    assert [name for name in (*(f"_{field}" for field in FIELDS), "_thing_floors") if hasattr(sextant, name)] == []
+    assert not {"last_floor", "last_r_values"} & vars(sextant.update_trilateration_and_zone).keys()
+
+
+def test_only_entry_points_name_the_live_engine():
+    named = set()
+
+    def walk(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defaults = [*node.args.defaults, *node.args.kw_defaults]
+            assert not any(isinstance(n, ast.Name) and n.id == "_engine" for d in defaults if d for n in ast.walk(d))
+            function = node.name
+        if isinstance(node, ast.Name) and node.id == "_engine" and isinstance(node.ctx, ast.Load):
+            named.add(function)
+        for child in ast.iter_child_nodes(node):
+            walk(child, function)
+
+    walk(_source(sextant), None)
+    assert named and named <= ENTRY_POINTS
+
+
+def test_two_engines_share_no_table():
+    a, b = engine_state.EngineState(), engine_state.EngineState()
+    sextant._update_floor_probabilities(a, "e", {"F": 1.0}, now=0.0)
+    assert a.floor_probability == {"e": {"F": 1.0}}
+    assert [name for name in FIELDS if getattr(b, name)] == []
+    assert [name for name in FIELDS if getattr(a, name) is getattr(b, name)] == []
+
+
+class _Poisoned:
+    def __getattribute__(self, name):
+        raise AssertionError(f"a replay reached the live engine: {name}")
+
+
+def test_resolving_a_logged_cycle_never_touches_the_live_engine(tmp_path, monkeypatch):
+    layout, rows = test_replay_resolve._logged(tmp_path, monkeypatch)
+    rows = [row for row in rows if row.get("rp")]
+    resolved = [replay.resolve(sextant, layout, row) for row in rows]
+    assert any(got["probs"] for got in resolved)
+    replayed = replay.run(sextant, layout, rows)
+    monkeypatch.setattr(sextant, "_engine", _Poisoned())
+    assert [replay.resolve(sextant, layout, row) for row in rows] == resolved
+    assert replay.run(sextant, layout, rows) == replayed
+
+
+@pytest.mark.parametrize("why", ["nan", "frame", "ok"])
+def test_a_floor_change_keeps_no_filter_from_the_old_floor(hass, monkeypatch, why):
+    """Also on a cycle whose fix is dropped ("nan", "frame"), when the filter does not run and restart itself."""
+    _put(0, "last_floor", "kf_position_state", "floor_dark_cycles")   # on "F"
+    corners = ((0, 0), (600, 0), (0, 800), (600, 800))
+    proxies = [{"entity_id": f"r{i}", "distance": 5.0, "cords": {"x": x, "y": y, "r": 500.0}} for i, (x, y) in enumerate(corners)]
+    data = {"floor": [{"name": "F", "scale": 100.0, "receivers": [], "zones": [], "subzones": []},
+                      {"name": "Up", "scale": 100.0, "receivers": proxies, "zones": [], "subzones": []}]}
+    solve = sextant._solve_floor_jobs
+
+    def solved(jobs):
+        out = solve(jobs)
+        if why == "frame":   # an import moved the plan during the solve
+            monkeypatch.setitem(sextant._frame_epoch, "Up", sextant._frame_epoch.get("Up", 0) + 1)
+        if why == "nan":
+            return [((float("nan"), float("nan")), *o[1:]) for o in out]
+        return out
+
+    monkeypatch.setattr(sextant, "_solve_floor_jobs", solved)
+    asyncio.run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "x", "data": data}], "x"))
+    assert _table("last_floor") == {"x": "Up"}
+    assert _table("floor_arrived") == {"x": NOW} and _table("floor_dark_cycles") == {}
+    assert {thing: kf["floor"] for thing, kf in _table("kf_position_state").items()} == ({"x": "Up"} if why == "ok" else {})
+
+
+def test_the_live_engine_is_bound_once():
+    tree = _source(sextant)
+    stores = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "_engine" and not isinstance(n.ctx, ast.Load)]
+    assert len(stores) == 1
+    assert any(stores[0] in node.targets for node in tree.body if isinstance(node, ast.Assign))
+    assert not any("_engine" in node.names for node in ast.walk(tree) if isinstance(node, ast.Global))
+
+
+def test_a_replayed_pet_is_let_out_on_the_floor_odds_of_its_own_rows(monkeypatch):
+    """Zone hysteresis on, so replay.run reaches _elect_zone's read of floor_probability."""
+    boxes = {"Kitchen": (0, 100), "Hall": (100, 400), "Office": (400, 500)}
+    zones = [{"entity_id": name, "cords": [{"x": x, "y": y} for x, y in ((a, 0), (b, 0), (b, 100), (a, 100))]} for name, (a, b) in boxes.items()]
+    layout = {"floor": [{"name": "F", "scale": 100.0, "receivers": [], "zones": zones}], "thing_classes": {"socks": "cat"},
+              "tuning": {"zone_hysteresis": True, "zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0,
+                         "zone_switch_secs": 0.0, "door_pet_out_secs": 600.0}}
+
+    def rooms(floors):
+        rows = [{"t": 10.0 * i, "ent": "socks", "floor": "F", "cords": [250.0 if i <= 70 else 450.0, 50.0],
+                 "zone_raw": "Hall" if i <= 70 else "Office", "activity": "shake", "closed": ["Hall"] if i else [], "floors": floors}
+                for i in range(81)]
+        return [zone for _t, _floor, zone in replay.run(sextant, layout, rows, habits={})["socks"]]
+
+    monkeypatch.setattr(sextant, "_engine", _Poisoned())
+    assert rooms({"F": 0.9, "G": 0.1}) == ["Hall"] * 81   # ten cycles in the Office are under door_leave_secs
+    got = rooms({"F": 0.3, "G": 0.6})
+    assert got[:71] == ["Hall"] * 71 and got[-1] == "Office"   # let out before them: no door holds it

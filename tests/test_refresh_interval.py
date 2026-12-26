@@ -17,8 +17,8 @@ def run(coro):
 
 
 def _reset():
-    sextant._floor_probability.clear()
-    sextant._floor_probability_at.clear()
+    sextant._engine.floor_probability.clear()
+    sextant._engine.floor_probability_at.clear()
     sextant._interval_override.update(secs=None, until=0.0)
 
 
@@ -34,19 +34,19 @@ def test_the_smoothing_weight_is_as_tuned_at_15_s_and_compounds_below_it():
 
 def test_three_5_s_cycles_move_the_floor_odds_as_far_as_one_15_s_cycle():
     _reset()
-    sextant._update_floor_probabilities("slow", {"A": 1.0}, now=0.0)
-    sextant._update_floor_probabilities("fast", {"A": 1.0}, now=0.0)
-    slow = sextant._update_floor_probabilities("slow", {"A": 0.2, "B": 0.8}, now=15.0)
+    sextant._update_floor_probabilities(sextant._engine, "slow", {"A": 1.0}, now=0.0)
+    sextant._update_floor_probabilities(sextant._engine, "fast", {"A": 1.0}, now=0.0)
+    slow = sextant._update_floor_probabilities(sextant._engine, "slow", {"A": 0.2, "B": 0.8}, now=15.0)
     for t in (5.0, 10.0, 15.0):
-        fast = sextant._update_floor_probabilities("fast", {"A": 0.2, "B": 0.8}, now=t)
+        fast = sextant._update_floor_probabilities(sextant._engine, "fast", {"A": 0.2, "B": 0.8}, now=t)
     assert abs(slow["B"] - fast["B"]) < 1e-9, (slow, fast)
 
 
 def test_the_first_step_after_a_reset_is_a_whole_one():
     _reset()
-    sextant._update_floor_probabilities("e", {"A": 1.0}, now=100.0)
-    sextant._floor_probability.pop("e")                 # reset, the time left behind
-    probs = sextant._update_floor_probabilities("e", {"B": 1.0}, now=100.001)
+    sextant._update_floor_probabilities(sextant._engine, "e", {"A": 1.0}, now=100.0)
+    sextant._engine.floor_probability.pop("e")                 # reset, the time left behind
+    probs = sextant._update_floor_probabilities(sextant._engine, "e", {"B": 1.0}, now=100.001)
     assert probs == {"B": 1.0}, "an empty history must not swallow the new evidence"
 
 
