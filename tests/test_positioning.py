@@ -3279,7 +3279,7 @@ def _cat_shut_in_walking(monkeypatch, activity, tuning=None):
     every 25 (so door_leave_secs never runs out); its collar says ``activity`` throughout."""
     sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._away_since.clear(), sextant._let_out.clear()
     sextant._door_out.clear()
-    monkeypatch.setitem(sextant._tag_activity, "socks", activity)
+    monkeypatch.setitem(sextant._engine.tag_activity, "socks", activity)
     layout = {"thing_classes": {"socks": "cat"},
               "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0, **(tuning or {})}}
     out = []
@@ -3289,7 +3289,7 @@ def _cat_shut_in_walking(monkeypatch, activity, tuning=None):
         monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples, z=here: {z: 1.0})
         out.append((t, sextant._elect_zone("socks", "F", here, Point(250, 50), None, _three_rooms(), 100.0, layout,
                                            now=t, closed={"Hall"} if i else set())[0]))
-    sextant._tag_activity.pop("socks", None)
+    sextant._engine.tag_activity.pop("socks", None)
     return out
 
 
@@ -3310,7 +3310,7 @@ def test_a_cat_shut_in_that_walks_about_outside_its_room_is_let_out(monkeypatch)
     # Or read inside the room while another floor outvotes the room's floor by the floor margin.
     sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear(), sextant._door_out.clear()
     monkeypatch.setitem(sextant._engine.floor_probability, "socks", {"F": 0.35, "G": 0.5})
-    monkeypatch.setitem(sextant._tag_activity, "socks", "shake")
+    monkeypatch.setitem(sextant._engine.tag_activity, "socks", "shake")
     monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: {"Hall": 1.0})
     layout = {"thing_classes": {"socks": "cat"}, "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0}}
     for i in range(70):
@@ -3349,7 +3349,7 @@ def test_a_pet_in_no_room_or_tied_floors_is_not_outside(monkeypatch):
     for here, probs, tuning in (("unknown", {}, {}), ("Hall", {"F": 0.5, "G": 0.5}, {"floor_switch_margin": 0.0})):
         sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear(), sextant._door_out.clear()
         monkeypatch.setitem(sextant._engine.floor_probability, "socks", probs)
-        monkeypatch.setitem(sextant._tag_activity, "socks", "shake")
+        monkeypatch.setitem(sextant._engine.tag_activity, "socks", "shake")
         monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: {"Hall": 1.0})
         layout = {"thing_classes": {"socks": "cat"}, "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, **tuning}}
         for i in range(80):
@@ -3831,91 +3831,91 @@ def test_a_still_collar_keeps_its_room_until_another_leads_for_motion_hold_secs(
 
 
 def test_activity_needs_a_second_minor_and_reads_the_resting_one():
-    sextant._minor_counts.clear()
-    assert sextant._activity("c", None) is None
-    assert sextant._activity("c", {"minors": {}, "seen": []}) is None
+    sextant._engine.minor_counts.clear()
+    assert sextant._activity(sextant._engine, "c", None) is None
+    assert sextant._activity(sextant._engine, "c", {"minors": {}, "seen": []}) is None
     for _ in range(5):                     # one minor only: an ordinary beacon says nothing
-        assert sextant._activity("c", {"seen": [1]}) is None
-    assert sextant._activity("c", {"seen": [1, 2]}) == "moving"
-    assert sextant._activity("c", {"seen": [1]}) == "still"
-    assert sextant._activity("c", {"seen": [3]}) == "moving"
+        assert sextant._activity(sextant._engine, "c", {"seen": [1]}) is None
+    assert sextant._activity(sextant._engine, "c", {"seen": [1, 2]}) == "moving"
+    assert sextant._activity(sextant._engine, "c", {"seen": [1]}) == "still"
+    assert sextant._activity(sextant._engine, "c", {"seen": [3]}) == "moving"
 
 
 def test_a_holy_iot_collar_says_which_slot_fired():
     """Leela's collar sends major 10770: minor 1 at rest, 2 for Shake, 3 for Fall. Another major
     (Holy-IoT's default beacon, 10011/19641, that one collar also sends) means nothing here."""
-    sextant._minor_counts.clear()
+    sextant._engine.minor_counts.clear()
     holy = lambda *slots: {"seen": sorted({m for _, m in slots}), "slots": [list(f) for f in slots], "holy": True}
-    assert sextant._activity("c", holy((10770, 1))) == "still"          # no learning needed
-    assert sextant._activity("c", holy((10770, 1), (10770, 2))) == "shake"
-    assert sextant._activity("c", holy((10770, 2), (10770, 3))) == "fall"   # Fall wins
-    assert sextant._activity("c", holy((10011, 19641), (10770, 1))) == "still"
+    assert sextant._activity(sextant._engine, "c", holy((10770, 1))) == "still"          # no learning needed
+    assert sextant._activity(sextant._engine, "c", holy((10770, 1), (10770, 2))) == "shake"
+    assert sextant._activity(sextant._engine, "c", holy((10770, 2), (10770, 3))) == "fall"   # Fall wins
+    assert sextant._activity(sextant._engine, "c", holy((10011, 19641), (10770, 1))) == "still"
     # Not shown to be Holy-IoT, or a major not in the table: learned still / moving.
-    assert sextant._activity("d", {"seen": [2], "slots": [[10770, 2]]}) is None
-    assert sextant._activity("e", holy((44133, 1), (44133, 2))) == "moving"
+    assert sextant._activity(sextant._engine, "d", {"seen": [2], "slots": [[10770, 2]]}) is None
+    assert sextant._activity(sextant._engine, "e", holy((44133, 1), (44133, 2))) == "moving"
     # After a code reload, before the scan response is heard again: counts learned under the
     # collar's old slots must not read its still frame as moving (Willow, 2026-12-01 17:35).
-    sextant._minor_counts["w"] = __import__("collections").Counter({5: 900, 1: 300})
-    assert sextant._activity("w", {"seen": [1], "slots": [[10770, 1]]}) is None
-    sextant._last_moving.clear()
+    sextant._engine.minor_counts["w"] = __import__("collections").Counter({5: 900, 1: 300})
+    assert sextant._activity(sextant._engine, "w", {"seen": [1], "slots": [[10770, 1]]}) is None
+    sextant._engine.last_moving.clear()
     layout = {"tuning": {}}
-    assert not sextant._still_hold("c", "fall", 0.0, layout)
-    assert not sextant._still_hold("c", "still", 30.0, layout)   # a Fall counts as moving: still settling
-    assert sextant._still_hold("c", "still", 60.0, layout)
+    assert not sextant._still_hold(sextant._engine, "c", "fall", 0.0, layout)
+    assert not sextant._still_hold(sextant._engine, "c", "still", 30.0, layout)   # a Fall counts as moving: still settling
+    assert sextant._still_hold(sextant._engine, "c", "still", 60.0, layout)
 
 
 def test_the_shown_activity_outlasts_a_quiet_cycle_but_not_a_quiet_collar():
-    sextant._shown_activity.clear()
-    sextant._activity_at.clear()
-    assert sextant._shown("c", None, 0.0) is None
-    assert sextant._shown("c", "shake", 10.0) == "shake"
-    assert sextant._shown("c", None, 10.0 + sextant.ACTIVITY_KEEP_S) == "shake"   # a cycle with no frame
-    assert sextant._shown("c", None, 11.0 + sextant.ACTIVITY_KEEP_S) is None      # gone quiet: not shown
-    assert sextant._shown("c", "moving", 500.0) == "moving"
+    sextant._engine.shown_activity.clear()
+    sextant._engine.activity_at.clear()
+    assert sextant._shown(sextant._engine, "c", None, 0.0) is None
+    assert sextant._shown(sextant._engine, "c", "shake", 10.0) == "shake"
+    assert sextant._shown(sextant._engine, "c", None, 10.0 + sextant.ACTIVITY_KEEP_S) == "shake"   # a cycle with no frame
+    assert sextant._shown(sextant._engine, "c", None, 11.0 + sextant.ACTIVITY_KEEP_S) is None      # gone quiet: not shown
+    assert sextant._shown(sextant._engine, "c", "moving", 500.0) == "moving"
 
 
 def test_still_shows_only_after_five_minutes_of_it():
     """Leela and Lilibet, 2026-11-29: a run of still restarts at each shake, and at a collar gone quiet."""
-    for t in (sextant._shown_activity, sextant._activity_at, sextant._still_since):
+    for t in (sextant._engine.shown_activity, sextant._engine.activity_at, sextant._engine.still_since):
         t.clear()
     wait = sextant.STILL_SHOW_S
-    assert sextant._shown("c", "still", 0.0) is None                # just still: nothing yet
-    assert sextant._shown("c", None, 60.0) is None                  # a quiet cycle keeps the wait going
+    assert sextant._shown(sextant._engine, "c", "still", 0.0) is None                # just still: nothing yet
+    assert sextant._shown(sextant._engine, "c", None, 60.0) is None                  # a quiet cycle keeps the wait going
     for t in (100.0, 200.0):
-        assert sextant._shown("c", "still", t) is None
-    assert sextant._shown("c", "still", wait) == "still"
-    assert sextant._shown("c", None, wait + 60.0) == "still"
-    assert sextant._shown("c", "shake", wait + 70.0) == "shake"     # a twitch shows at once...
-    assert sextant._shown("c", "still", wait + 80.0) is None        # ...and starts the wait again
+        assert sextant._shown(sextant._engine, "c", "still", t) is None
+    assert sextant._shown(sextant._engine, "c", "still", wait) == "still"
+    assert sextant._shown(sextant._engine, "c", None, wait + 60.0) == "still"
+    assert sextant._shown(sextant._engine, "c", "shake", wait + 70.0) == "shake"     # a twitch shows at once...
+    assert sextant._shown(sextant._engine, "c", "still", wait + 80.0) is None        # ...and starts the wait again
     for t in (wait + 180.0, wait + 280.0, 2 * wait + 79.0):
-        assert sextant._shown("c", "still", t) is None
-    assert sextant._shown("c", "still", 2 * wait + 80.0) == "still"
+        assert sextant._shown(sextant._engine, "c", "still", t) is None
+    assert sextant._shown(sextant._engine, "c", "still", 2 * wait + 80.0) == "still"
     # Unheard past ACTIVITY_KEEP_S, with no cycle in between to notice: the next frame starts over.
-    assert sextant._shown("c", "still", 2 * wait + 81.0 + sextant.ACTIVITY_KEEP_S) is None
-    assert sextant._shown("c", None, 3 * wait + sextant.ACTIVITY_KEEP_S) is None   # gone quiet: not shown
+    assert sextant._shown(sextant._engine, "c", "still", 2 * wait + 81.0 + sextant.ACTIVITY_KEEP_S) is None
+    assert sextant._shown(sextant._engine, "c", None, 3 * wait + sextant.ACTIVITY_KEEP_S) is None   # gone quiet: not shown
 
 
 def test_a_collar_given_new_slots_learns_its_new_resting_minor():
     """The counts are kept through restarts, so they halve past a cap: old minors fade out."""
     import collections
-    sextant._minor_counts.clear()
-    sextant._minor_counts["c"] = collections.Counter({1: sextant.MINOR_COUNTS_CAP, 2: 1})
-    assert sextant._activity("c", {"seen": [1]}) is None   # halved: the lone 2 is gone, so one minor says nothing
-    assert sextant._minor_counts["c"] == {1: (sextant.MINOR_COUNTS_CAP + 1) // 2}
+    sextant._engine.minor_counts.clear()
+    sextant._engine.minor_counts["c"] = collections.Counter({1: sextant.MINOR_COUNTS_CAP, 2: 1})
+    assert sextant._activity(sextant._engine, "c", {"seen": [1]}) is None   # halved: the lone 2 is gone, so one minor says nothing
+    assert sextant._engine.minor_counts["c"] == {1: (sextant.MINOR_COUNTS_CAP + 1) // 2}
     for _ in range(sextant.MINOR_COUNTS_CAP * 2):   # the collar now rests on minor 7
-        sextant._activity("c", {"seen": [7]})
-    assert sextant._activity("c", {"seen": [1, 7]}) == "moving"
-    assert sextant._activity("c", {"seen": [7]}) == "still"
+        sextant._activity(sextant._engine, "c", {"seen": [7]})
+    assert sextant._activity(sextant._engine, "c", {"seen": [1, 7]}) == "moving"
+    assert sextant._activity(sextant._engine, "c", {"seen": [7]}) == "still"
 
 
 def test_a_still_collar_that_walks_off_is_let_go():
     """Willow walked 11 m to the litter boxes with her collar on "still"
     (2026-12-10) and was held in the Home Theater for 2 min."""
     from shapely.geometry import Point
-    sextant._last_moving.clear()
-    sextant._still_spot.clear()
+    sextant._engine.last_moving.clear()
+    sextant._engine.still_spot.clear()
     layout = {"tuning": {}}
-    hold = lambda t, x, act="still": sextant._still_hold("w", act, t, layout, Point(x, 0), 100.0)
+    hold = lambda t, x, act="still": sextant._still_hold(sextant._engine, "w", act, t, layout, Point(x, 0), 100.0)
     assert not hold(0.0, 0, "shake")               # stopped moving at x=0
     assert hold(60.0, 0)                           # settled: the hold is on
     assert hold(70.0, 300)                         # 3 m: within the sit's wander
@@ -3926,21 +3926,21 @@ def test_a_still_collar_that_walks_off_is_let_go():
     assert not hold(150.0, 900)                    # settling again from there
     assert hold(180.0, 950)                        # still at the new spot: held again
     # A floor change is another plan's pixels: a new spot, not a walk.
-    sextant._last_moving.clear(); sextant._still_spot.clear()
-    fl = lambda t, x, f: sextant._still_hold("w", "still" if t else "shake", t, layout, Point(x, 0), 100.0, floor=f)
+    sextant._engine.last_moving.clear(); sextant._engine.still_spot.clear()
+    fl = lambda t, x, f: sextant._still_hold(sextant._engine, "w", "still" if t else "shake", t, layout, Point(x, 0), 100.0, floor=f)
     assert not fl(0.0, 0, "Basement")
     assert fl(60.0, 0, "Basement")
     assert fl(70.0, 900, "Ground Floor") and fl(100.0, 900, "Ground Floor")
     # A gap in the fixes restarts the far spell; a cycle with no frame breaks it.
     assert fl(110.0, 400, "Ground Floor") and fl(200.0, 400, "Ground Floor")   # 90 s gap: not 20 s watched
-    assert not sextant._still_hold("w", None, 205.0, layout, Point(400, 0), 100.0, floor="Ground Floor")
+    assert not sextant._still_hold(sextant._engine, "w", None, 205.0, layout, Point(400, 0), 100.0, floor="Ground Floor")
     assert fl(210.0, 400, "Ground Floor") and fl(250.0, 400, "Ground Floor")   # 40 s with no fix (15 s cycle)
     assert fl(260.0, 400, "Ground Floor")
     assert not fl(270.0, 400, "Ground Floor")   # 20 s watched far away: let go
     # motion_settle_secs 0: a walk-off still lets go, for motion_hold_release_secs.
     zero = {"tuning": {"motion_settle_secs": 0}}
-    sextant._last_moving.clear(); sextant._still_spot.clear()
-    z = lambda t, x: sextant._still_hold("w", "still", t, zero, Point(x, 0), 100.0)
+    sextant._engine.last_moving.clear(); sextant._engine.still_spot.clear()
+    z = lambda t, x: sextant._still_hold(sextant._engine, "w", "still", t, zero, Point(x, 0), 100.0)
     assert z(0.0, 0) and z(10.0, 500) and z(20.0, 500)
     assert not z(30.0, 500) and not z(45.0, 520)
     assert not z(55.0, 520)                       # off until the lock can let go: zone_unlock_secs + a cycle
@@ -3949,38 +3949,38 @@ def test_a_still_collar_that_walks_off_is_let_go():
     was = sextant.secToUpdate
     sextant.secToUpdate = 15
     try:
-        sextant._last_moving.clear(); sextant._still_spot.clear()
-        c = lambda t, x: sextant._still_hold("w", "still" if t else "shake", t, layout, Point(x, 0), 100.0)
+        sextant._engine.last_moving.clear(); sextant._engine.still_spot.clear()
+        c = lambda t, x: sextant._still_hold(sextant._engine, "w", "still" if t else "shake", t, layout, Point(x, 0), 100.0)
         assert not c(0.0, 0) and not c(17.0, 0) and not c(34.0, 0) and c(68.0, 0)
         assert c(85.0, 600) and c(102.0, 600)            # far from 85: 17 s, not 20 yet
         assert not c(119.0, 600)                         # 34 s far on the normal cadence: let go
     finally:
         sextant.secToUpdate = was
     # A cycle with no fix breaks a far spell (the live cycle clears it; here, no position).
-    sextant._last_moving.clear(); sextant._still_spot.clear()
-    assert not sextant._still_hold("w", "shake", 0.0, layout, Point(0, 0), 100.0)
-    assert sextant._still_hold("w", "still", 60.0, layout, Point(0, 0), 100.0)
-    assert sextant._still_hold("w", "still", 70.0, layout, Point(600, 0), 100.0)
-    assert sextant._still_hold("w", "still", 80.0, layout)                 # no fix this cycle: held, spell broken
-    assert sextant._still_hold("w", "still", 90.0, layout, Point(600, 0), 100.0)   # 20 s, but not watched throughout
-    assert not sextant._still_hold("w", "still", 110.0, layout, Point(600, 0), 100.0)   # 20 s watched from 90
+    sextant._engine.last_moving.clear(); sextant._engine.still_spot.clear()
+    assert not sextant._still_hold(sextant._engine, "w", "shake", 0.0, layout, Point(0, 0), 100.0)
+    assert sextant._still_hold(sextant._engine, "w", "still", 60.0, layout, Point(0, 0), 100.0)
+    assert sextant._still_hold(sextant._engine, "w", "still", 70.0, layout, Point(600, 0), 100.0)
+    assert sextant._still_hold(sextant._engine, "w", "still", 80.0, layout)                 # no fix this cycle: held, spell broken
+    assert sextant._still_hold(sextant._engine, "w", "still", 90.0, layout, Point(600, 0), 100.0)   # 20 s, but not watched throughout
+    assert not sextant._still_hold(sextant._engine, "w", "still", 110.0, layout, Point(600, 0), 100.0)   # 20 s watched from 90
     off = {"tuning": {"motion_hold_release_m": 0}}
-    sextant._last_moving.clear(); sextant._still_spot.clear()
-    assert not sextant._still_hold("w", "shake", 0.0, off, Point(0, 0), 100.0)
-    assert sextant._still_hold("w", "still", 60.0, off, Point(0, 0), 100.0)
-    assert sextant._still_hold("w", "still", 200.0, off, Point(2000, 0), 100.0)   # 0 = off: never let go
+    sextant._engine.last_moving.clear(); sextant._engine.still_spot.clear()
+    assert not sextant._still_hold(sextant._engine, "w", "shake", 0.0, off, Point(0, 0), 100.0)
+    assert sextant._still_hold(sextant._engine, "w", "still", 60.0, off, Point(0, 0), 100.0)
+    assert sextant._still_hold(sextant._engine, "w", "still", 200.0, off, Point(2000, 0), 100.0)   # 0 = off: never let go
 
 
 def test_the_still_hold_waits_for_the_walk_to_settle():
     """Leela walked from the pantry to the Morning Room and was still 26 s
     before the election had followed her: holding then kept her in the pantry."""
-    sextant._last_moving.clear()
+    sextant._engine.last_moving.clear()
     layout = {"tuning": {}}
-    assert not sextant._still_hold("c", "moving", 0.0, layout)
-    assert not sextant._still_hold("c", "still", 30.0, layout)     # settling
-    assert sextant._still_hold("c", "still", 60.0, layout)
-    assert not sextant._still_hold("c", None, 90.0, layout)        # no frame this cycle: no evidence
-    assert not sextant._still_hold("c", "still", 90.0, {"tuning": {"motion_hold": False}})
+    assert not sextant._still_hold(sextant._engine, "c", "moving", 0.0, layout)
+    assert not sextant._still_hold(sextant._engine, "c", "still", 30.0, layout)     # settling
+    assert sextant._still_hold(sextant._engine, "c", "still", 60.0, layout)
+    assert not sextant._still_hold(sextant._engine, "c", None, 90.0, layout)        # no frame this cycle: no evidence
+    assert not sextant._still_hold(sextant._engine, "c", "still", 90.0, {"tuning": {"motion_hold": False}})
 
 
 def test_the_still_hold_drops_the_locks_unlock_clocks():
@@ -4148,12 +4148,12 @@ def _park_replay(beacon, far_px=650, moves=(), **tuning):
     box = lambda a, b: [{"x": x, "y": y} for x, y in ((a, 0), (b, 0), (b, 400), (a, 400))]
     lay = {"tuning": {"zone_lock_warmup_secs": 0.0, **tuning}, "thing_classes": {"bag": "bag"},
            "floor": [{"name": "F", "scale": 100.0, "zones": [{"entity_id": "Kitchen", "cords": box(0, 400)}, {"entity_id": "Foyer", "cords": box(400, 1200)}]}]}
-    sextant._minor_counts.clear()
+    sextant._engine.minor_counts.clear()
     rows = []
     for t in range(0, 500, 5):
         px, b = (300 if t < 200 else far_px), beacon(t < 10 or t in moves)
         rows.append({"t": float(t), "ent": "bag", "floor": "F", "cords": [px, 200], "zone_raw": "Kitchen" if px < 400 else "Foyer",
-                     "anchor": None, "rms_m": 0.1 if t < 200 else 8.0, "speed": 0.0, "beacon": b, "activity": sextant._activity("bag", b)})
+                     "anchor": None, "rms_m": 0.1 if t < 200 else 8.0, "speed": 0.0, "beacon": b, "activity": sextant._activity(sextant._engine, "bag", b)})
     return [(t, room) for t, _f, room in replay.run(sextant, lay, rows, habits={})["bag"]]
 
 
@@ -4172,7 +4172,7 @@ def test_only_a_motion_slots_still_keeps_a_parked_thing_from_the_distance_releas
     thing with no motion slots was no longer let go by park_move_m / park_move_secs."""
     left = lambda beacon: next((t - 200 for t, room in _park_replay(beacon) if room == "Foyer"), None)
     learned = left(_learned_beacon)
-    assert sextant._activity("bag", _learned_beacon(False)) == "still"   # it does read as still
+    assert sextant._activity(sextant._engine, "bag", _learned_beacon(False)) == "still"   # it does read as still
     assert learned is not None and learned >= 60
     assert left(_slot_beacon) is None
     assert sextant._slot_says("shake", _slot_beacon(True)) == "shake" and sextant._slot_says("moving", _learned_beacon(True)) is None
@@ -4243,14 +4243,14 @@ def test_elect_zone_takes_no_claim():
 
 
 def test_slot_share_is_the_last_two_minutes_of_framed_cycles():
-    sextant._slot_runs.clear()
+    sextant._engine.slot_runs.clear()
     holy = lambda *minors: {"slots": [[10770, m] for m in minors], "holy": True}
-    assert sextant._slot_share("w", {"slots": [[10770, 2]]}, 0.0) is None   # not shown Holy-IoT
-    assert sextant._slot_share("w", holy(), 0.0) is None                    # no frame this cycle
-    sextant._slot_share("w", holy(1, 2), 0.0)
-    sextant._slot_share("w", holy(1, 3), 60.0)
-    assert sextant._slot_share("w", holy(1), 100.0) == {"n": 3, "shake": 0.33, "fall": 0.33}
-    assert sextant._slot_share("w", holy(1), 150.0) == {"n": 3, "shake": 0.0, "fall": 0.33}   # 0 s run aged out
+    assert sextant._slot_share(sextant._engine, "w", {"slots": [[10770, 2]]}, 0.0) is None   # not shown Holy-IoT
+    assert sextant._slot_share(sextant._engine, "w", holy(), 0.0) is None                    # no frame this cycle
+    sextant._slot_share(sextant._engine, "w", holy(1, 2), 0.0)
+    sextant._slot_share(sextant._engine, "w", holy(1, 3), 60.0)
+    assert sextant._slot_share(sextant._engine, "w", holy(1), 100.0) == {"n": 3, "shake": 0.33, "fall": 0.33}
+    assert sextant._slot_share(sextant._engine, "w", holy(1), 150.0) == {"n": 3, "shake": 0.0, "fall": 0.33}   # 0 s run aged out
 
 
 def test_shown_activity_comes_from_the_share():
@@ -4304,30 +4304,30 @@ def test_a_still_watch_keeps_the_floor_its_owners_phone_is_on(monkeypatch):
 def test_a_pet_whose_collar_says_still_keeps_its_floor(monkeypatch):
     # Meg on the Gingerbread House bed (Catwalk, Second Floor), 2026-12-19 03:14: his collar said still
     # throughout, and a Ground Floor lead of 0.03 held five minutes put him in the Foyer for 14 minutes.
-    monkeypatch.setattr(sextant, "_collar_run", {})
+    monkeypatch.setattr(sextant._engine, "collar_run", {})
     layout = {"tuning": {}}
-    holds = lambda now: sextant._collar_holds_floor(layout, "meg", now)  # noqa: E731
+    holds = lambda now: sextant._collar_holds_floor(sextant._engine, layout, "meg", now)  # noqa: E731
     assert not holds(0.0)   # a collar never heard says nothing
     for t in range(0, 124, 4):
-        sextant._collar_seen("meg", "still", float(t))
+        sextant._collar_seen(sextant._engine, "meg", "still", float(t))
     assert not holds(116.0)   # still, but not yet long enough: a walk down the stairs is followed first
     assert holds(120.0)
-    sextant._collar_seen("meg", None, 124.0)   # a cycle with no frame changes nothing
+    sextant._collar_seen(sextant._engine, "meg", None, 124.0)   # a cycle with no frame changes nothing
     assert holds(124.0)
-    sextant._collar_seen("meg", "shake", 128.0)   # it moved: the floor is elected as before
+    sextant._collar_seen(sextant._engine, "meg", "shake", 128.0)   # it moved: the floor is elected as before
     assert not holds(132.0)
     for t in range(132, 256, 4):
-        sextant._collar_seen("meg", "still", float(t))
+        sextant._collar_seen(sextant._engine, "meg", "still", float(t))
     assert not holds(250.0)
     assert holds(252.0)
-    sextant._collar_seen("meg", "still", 300.0, age=48.0)   # the cached frame of a packet 48 s old is not a new hearing
+    sextant._collar_seen(sextant._engine, "meg", "still", 300.0, age=48.0)   # the cached frame of a packet 48 s old is not a new hearing
     assert holds(312.0)
     assert not holds(252.0 + 61.0)   # a collar not heard for a minute says nothing
-    sextant._collar_seen("meg", "still", 400.0)   # heard again: the still run starts over
+    sextant._collar_seen(sextant._engine, "meg", "still", 400.0)   # heard again: the still run starts over
     assert not holds(400.0)
-    sextant._collar_seen("meg", "still", 440.0)
-    sextant._collar_seen("meg", "still", 480.0)
-    sextant._collar_seen("meg", "still", 520.0)
+    sextant._collar_seen(sextant._engine, "meg", "still", 440.0)
+    sextant._collar_seen(sextant._engine, "meg", "still", 480.0)
+    sextant._collar_seen(sextant._engine, "meg", "still", 520.0)
     assert holds(520.0)
     layout["tuning"]["floor_collar_still_secs"] = 0.0
     assert not holds(520.0)

@@ -215,7 +215,7 @@ def test_a_two_byte_minor_gives_the_battery_and_the_slot(monkeypatch):
     assert tb.levels_now(None, devices) == {"nrf": 79}
     shake = tb.beacons_now(None, devices, now_mono=100.0)["nrf"]
     assert shake == {"minors": {"76": 0x4F02}, "age": 1.0, "seen": [2], "slots": [[10770, 2]], "holy": True}
-    assert sextant._activity("nrf", shake) == "shake"
+    assert sextant._activity(sextant._engine, "nrf", shake) == "shake"
     # The same bytes from a tag with another UUID say nothing.
     infos[tag].manufacturer_data = {76: frame(0x4F02, uuid="decafbadfeedfacef00dda36ee887bda")}
     assert tb.levels_now(None, devices) == {}
