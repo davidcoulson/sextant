@@ -39,7 +39,17 @@
 // write; roomOptions, liveBadges and cardBadges render; liveDetails rows. A registration without them, or with a wrong
 // field, is skipped with a warning. Every field is read once, into a frozen copy: register a new object to change one.
 //
-// thingsSections, thingOptions and roomOptions (sextant-settings.js calls them; lit and ui are the panel's own):
+// What a function throws, or a promise it answers that rejects, is warned about once for the registration and the
+// function; the page and the other registrations carry on. Lit draws a template after the function that made it has
+// returned, so each template (or other object) an add-on hands a page is drawn in an element of its own
+// (sextant-addon-box.js): one that throws then leaves that place empty until a later answer draws. The element and the
+// one inside it are display: contents and have no shadow root, so layout and the page's styles are as without them,
+// except that child, sibling and :nth selectors see the two elements.
+//
+// thingsSections, thingOptions and roomOptions (sextant-settings.js calls them; lit and ui are the panel's own). All of
+// them are drawn, in order: sections after the Things page's own, option rows in a thing's dialog, room rows under the
+// room's. render is asked at every render; read when the dialog opens, write at Save (of two that write one key, the
+// later wins).
 //   thingsSections  create({ lit, ui, host }) answers { load(), render(), stop() }, a section of the Things page. host
 //             has hass, data, callWS(message), refresh() (draw again), busy(value) (holds the page's other buttons),
 //             layoutChanged(), and renderRoot for ui.toast(host, ...). load() may be async, and is called when the page
@@ -52,7 +62,7 @@
 //   roomOptions     rows under a room's More options: render({ lit, ui, room, edit, data, hass }), edit(field, value)
 //             being one undo step. applies(room), optional.
 //
-// A layer draws on the map: { id, order, place, modes, draw(ctx, m) }.
+// A layer draws on the map at every redraw: { id, order, place, modes, draw(ctx, m) }. All are drawn, in order.
 //   place   "plan" (the default): after the notes; "live": after every plan layer. Both under the advice scrim,
 //           the things and the labels. Built-in orders: mmWave 10, access points 20, mmWave targets 30 to 32.
 //   modes   ["live", "edit"]; both when absent
@@ -123,6 +133,7 @@ export function pictureFrom(entry, ctx) {
   for (const r of list("pictures")) {
     try {
       const url = r?.picture?.(entry, ctx);
+      url?.then?.(null, (err) => warnOnce(r, "picture", err));
       if (url && typeof url === "string") return url;
     } catch (err) { warnOnce(r, "picture", err); }
   }
@@ -134,6 +145,7 @@ export function pictureEntities(entry) {
   return list("pictures").flatMap((r) => {
     try {
       const ids = r?.entities?.(entry);
+      ids?.then?.(null, (err) => warnOnce(r, "entities", err));
       return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];
     } catch (err) { warnOnce(r, "entities", err); return []; }
   });
@@ -229,6 +241,14 @@ function copy(kind, r) {
   }
 }
 
+const core = new WeakSet();   // the built-ins' copies
+let box = null;               // set by sextant-addon-box.js, which needs Lit: this file loads without it
+export const boxWith = (fn) => { box = fn; };
+
+/** What an add-on made for a page, ready to put in the page's template. An object (a template, a directive's result,
+ * a node) is drawn in an element of its own; text and what a built-in made go in as they are. */
+export const drawn = (registration, what, value) => (box && Object(value) === value && !core.has(registration) ? box({ registration, what, value }) : value);
+
 /** A core file's own registration, ahead of the add-ons', so an add-on with its id replaces it. */
 export function builtin(kind, registration) {
   builtins[known(kind)].push(registration);
@@ -236,7 +256,9 @@ export function builtin(kind, registration) {
 
 /** What is registered of one kind, checked, in the order to use it. Admin-only ones too: the page leaves them out. */
 export function slot(kind) {
-  const all = [...builtins[known(kind)], ...list(kind)].map((r) => copy(kind, r)).filter(Boolean);
+  const mine = builtins[known(kind)].map((r) => copy(kind, r)).filter(Boolean);
+  mine.forEach((r) => core.add(r));
+  const all = [...mine, ...list(kind).map((r) => copy(kind, r)).filter(Boolean)];
   const out = [...new Map(all.map((r) => [r.id, r])).values()].sort((a, b) => a.order - b.order);
   return kind === "layers" ? ownKinds(out) : out;
 }

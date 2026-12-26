@@ -1,23 +1,15 @@
 // Pure: no Lit, so it loads in node tests. What the pages do with the thingsSections, thingOptions and roomOptions
 // lists (sextant-addons.js). Nothing here throws for an add-on's mistake.
-import { slot, guarded } from "./sextant-addons.js";
+import { slot, guarded, answered, drawn } from "./sextant-addons.js";
 
 const forMe = (kind, isAdmin) => slot(kind).filter((r) => isAdmin || !r.admin);
-
-/** What fn answers at once, or fallback when it throws or answers with a promise. */
-const answer = (r, what, fn, fallback) => guarded(r, what, () => {
-  const v = fn();
-  if (typeof v?.then !== "function") return v;
-  v.then(undefined, () => {});
-  throw new Error("answered with a promise");
-}, fallback);
 
 /** Call what may be async: a rejection is reported too. */
 const run = (r, what, fn) => guarded(r, what, () => {
   fn()?.then?.(undefined, (err) => guarded(r, what, () => { throw err; }));
 });
 
-const applies = (r, on) => !!answer(r, "applies", () => !r.applies || r.applies(on), false);
+const applies = (r, on) => !!answered(r, "applies", () => !r.applies || r.applies(on), false);
 
 /** The Things page's sections: one instance for each registration drawn. Detaching the page only pauses them, so
  * that what was picked in one is still there when it is attached again. */
@@ -36,7 +28,7 @@ export class Sections {
     for (const r of [...this.made.keys()]) if (!wanted.includes(r)) this.drop(r);
     for (const r of wanted) {
       if (this.made.has(r)) continue;
-      this.made.set(r, answer(r, "create", () => r.create(this.context()), null));
+      this.made.set(r, answered(r, "create", () => r.create(this.context()), null));
       if (this.ready) this.loadOne(r);
     }
     return wanted;
@@ -57,7 +49,7 @@ export class Sections {
   }
 
   render(isAdmin) {
-    return this.sync(isAdmin).map((r) => (this.made.get(r) ? answer(r, "render", () => this.made.get(r).render(), "") : ""));
+    return this.sync(isAdmin).map((r) => (this.made.get(r) ? drawn(r, "render", answered(r, "render", () => this.made.get(r).render(), "")) : ""));
   }
 
   pause(r) {
@@ -89,7 +81,7 @@ const UNREAD = Symbol("unread");
 function valueOf(option, draft) {
   if (draft.values.has(option.id)) return draft.values.get(option.id);
   if (draft.unread.has(option)) return UNREAD;
-  const value = answer(option, "read", () => option.read(draft.stored), UNREAD);
+  const value = answered(option, "read", () => option.read(draft.stored), UNREAD);
   if (value === UNREAD) draft.unread.add(option);
   else draft.values.set(option.id, value);
   return value;
@@ -120,16 +112,16 @@ export function thingDraft(layout, slug, isAdmin, thingClass = layout?.thing_cla
 const usable = (draft, thing, isAdmin) => forMe("thingOptions", isAdmin).filter((o) => applies(o, thing) && valueOf(o, draft) !== UNREAD);
 
 export function optionRows(draft, thing, isAdmin, args, changed) {
-  return usable(draft, thing, isAdmin).map((o) => answer(o, "render", () => o.render({
+  return usable(draft, thing, isAdmin).map((o) => drawn(o, "render", answered(o, "render", () => o.render({
     ...args, thing, value: draft.values.get(o.id), set: (v) => { draft.values.set(o.id, v); changed(); },
-  }), ""));
+  }), "")));
 }
 
 /** Save's settings with the options' in them; the core's keys win, and type and entity are the command's own. */
 export function saveSettings(core, draft, thing, isAdmin) {
   const added = {};
   for (const o of usable(draft, thing, isAdmin)) {
-    const out = answer(o, "write", () => o.write(draft.values.get(o.id)), null);
+    const out = answered(o, "write", () => o.write(draft.values.get(o.id)), null);
     if (out && typeof out === "object") guarded(o, "write", () => Object.assign(added, { ...out }));
   }
   delete added.type; delete added.entity; delete added.id;
@@ -137,5 +129,5 @@ export function saveSettings(core, draft, thing, isAdmin) {
 }
 
 export function roomRows(isAdmin, args) {
-  return forMe("roomOptions", isAdmin).filter((o) => applies(o, args.room)).map((o) => answer(o, "render", () => o.render(args), ""));
+  return forMe("roomOptions", isAdmin).filter((o) => applies(o, args.room)).map((o) => drawn(o, "render", answered(o, "render", () => o.render(args), "")));
 }

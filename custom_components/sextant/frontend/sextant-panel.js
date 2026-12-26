@@ -21,7 +21,8 @@ import { personGroups, petBattery, PET_CLASSES } from "./sextant-groups.js";
 import { batteryLevel, BATTERY_LOW, BATTERY_CRITICAL } from "./sextant-live-battery.js";
 import "./sextant-live-robot.js";
 import { spotInRoom, askStrimmer } from "./sextant-occupancy-data.js";
-import { panelTabs, allowed, shown, tabTag, said, slot, answered } from "./sextant-addons.js";
+import { panelTabs, allowed, shown, tabTag, said, slot, answered, drawn } from "./sextant-addons.js";
+import "./sextant-addon-box.js";
 
 // What this page is running: the version of the files it was loaded from
 // (sextant-version.js), not the one in its URL - see that file.
@@ -2034,18 +2035,23 @@ class SextantLive extends LitElement {
   /** The add-on slot's registrations this user gets (sextant-addons.js). */
   _slot(kind) { return slot(kind).filter((r) => !r.admin || this._isAdmin()); }
 
-  /** What a slot is handed: the row as a copy it cannot change. */
-  _slotArgs(thing) { return { lit, ui, thing: Object.freeze(structuredClone(thing)), hass: this.hass, data: this.data }; }
+  /** A row as a copy a slot cannot change. */
+  _frozen(row) { return Object.freeze(structuredClone(row)); }
+
+  /** What a slot is handed. */
+  _slotArgs(thing) { return { lit, ui, thing, hass: this.hass, data: this.data }; }
 
   _liveBadges(p) {
-    return this._slot("liveBadges").map((r) => answered(r, "render", () => r.render(this._slotArgs(p)), nothing) || nothing);
+    const thing = this._frozen(p);
+    return this._slot("liveBadges").map((r) => drawn(r, "render", answered(r, "render", () => r.render(this._slotArgs(thing)), nothing) || nothing));
   }
 
   _liveDetails(sel) {
+    const thing = this._frozen(sel);
     return this._slot("liveDetails").map((r) => answered(r, "rows", () => {
-      const args = this._slotArgs(sel);
-      if (r.applies && !answered(r, "applies", () => r.applies(args.thing), false)) return nothing;
-      return answered(r, "rows", () => r.rows(args), []).map(({ label, value }) => html`<dt>${label}</dt><dd>${value}</dd>`);
+      if (r.applies && !answered(r, "applies", () => r.applies(thing), false)) return nothing;
+      return answered(r, "rows", () => r.rows(this._slotArgs(thing)), [])
+        .map(({ label, value }) => html`<dt>${drawn(r, "rows", label)}</dt><dd>${drawn(r, "rows", value)}</dd>`);
     }, nothing));
   }
 

@@ -53,7 +53,8 @@ import { whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPe
 import { forwardHaContext, loadHaEditors, entityOptions } from "./sextant-ha-editors.js";
 import { spotInRoom, trackedPeople, firstName, modeIcon, askStrimmer } from "./sextant-occupancy-data.js";
 import * as lit from "./lit.js";
-import { pictureEntities, slot, answered } from "./sextant-addons.js";
+import { pictureEntities, slot, answered, drawn } from "./sextant-addons.js";
+import "./sextant-addon-box.js";
 import "./sextant-history.js";
 
 const SOURCE_ICONS = { ble: "mdi:bluetooth", wifi: "mdi:wifi", gps: "mdi:map-marker-radius" };
@@ -213,10 +214,12 @@ class SextantWhereCard extends LitElement {
 
   // Over the picture's corner; nothing at all when no add-on draws one.
   _badges(r) {
-    const drawn = this._cardBadges()
-      .map((b) => answered(b, "render", () => b.render({ lit, row: Object.freeze(structuredClone(r)), hass: this.hass }), nothing))
-      .filter((t) => t != null && t !== nothing && t !== "");
-    return drawn.length ? html`<span class="cb">${drawn}</span>` : nothing;
+    const row = Object.freeze(structuredClone(r));
+    const badges = this._cardBadges().map((b) => {
+      const t = answered(b, "render", () => b.render({ lit, row, hass: this.hass }), nothing);
+      return t == null || t === nothing || t === "" ? null : drawn(b, "render", t);
+    }).filter((t) => t !== null);
+    return badges.length ? html`<span class="cb">${badges}</span>` : nothing;
   }
 
   _avatar(r, size = "", badge = false, mode = null, who = []) {

@@ -15,7 +15,8 @@ import "./sextant-room-mmwave.js";
 import { optionMatcher } from "./sextant-find.js";
 import { sharedStyles, widgetStyles, toast, callWS, confirmAsync, fmtNum, fmtLen, uiField, uiSelect, uiSwitch, uiButton, uiIconButton, uiMenu, uiSegmented, proxyName, lenUnit, toDisplayLen, fromDisplayLen, fmtScale, isImperial, THING_CLASSES, CLASS_FAMILIES, mapOverlayStyles, renderScaleBar, uiColour, mapUrlFor } from "./sextant-ui.js";
 import * as ui from "./sextant-ui.js";
-import { slot, guarded, answered, said, toolRows, mapTool } from "./sextant-addons.js";
+import { slot, guarded, answered, drawn, said, toolRows, mapTool } from "./sextant-addons.js";
+import "./sextant-addon-box.js";
 import "./sextant-tool-wifi.js";
 import "./sextant-tool-radar.js";
 import { lostShapes, planKey, freeName, sameName, slugTwin } from "./sextant-shapes.js";
@@ -353,7 +354,7 @@ class SextantEdit extends LitElement {
     return !this.unsaved && this._tool === "select" && !this._wizard && !this._measure && !this._placing
       && !this._proposal && !this._busy && !this._redo?.length
       && !document.querySelector('[role="alertdialog"]')
-      && ![...this._made.values()].some(({ reg, tool }) => this._call(reg, "placing", () => !!tool?.placing?.(), false))
+      && ![...this._made.values()].some(({ reg, tool }) => answered(reg, "placing", () => tool?.placing?.(), false))
       && ![...(this.renderRoot?.querySelectorAll("form input") || [])].some((i) => i.value);
   }
 
@@ -576,12 +577,12 @@ class SextantEdit extends LitElement {
     return out;
   }
 
-  /** A tool's piece of the page; a promise counts as nothing. */
+  /** A tool's piece of the page, ready for the template; a promise counts as nothing. */
   _view(reg, what, fn) {
     // Lit still renders a page that has gone, and drawing a tool can start its poll.
     if (this.isConnected === false) return null;
     const out = this._call(reg, what, fn, null);
-    return typeof out?.then === "function" ? null : out;
+    return typeof out?.then === "function" ? null : drawn(reg, what, out);
   }
 
   /** What the tool's create() answered, asked once per registration. */
@@ -611,7 +612,6 @@ class SextantEdit extends LitElement {
     }
   }
 
-  /** What a tool gets of the editor: not the element. */
   /** The tap a tool asked for, while that registration is still the one in use. */
   _waiting() {
     const tap = this._tap;
@@ -623,6 +623,7 @@ class SextantEdit extends LitElement {
     if (tap) this._call(tap.reg, "tap", () => tap.fn(pt));
   }
 
+  /** What a tool gets of the editor: not the element. */
   _editor(reg) {
     const el = this;
     return {
@@ -1461,9 +1462,9 @@ class SextantEdit extends LitElement {
     const card = tool?.renderSelection ? this._view(reg, "renderSelection", () => tool.renderSelection(item, f)) : null;
     if (card) return card;
     const layer = this._layerFor(sel.kind);
-    const name = item.entity_id ?? item.name ?? item.text ?? guarded(layer, "itemId", () => layer.itemId?.(item)) ?? sel.kind;
+    const name = item.entity_id ?? item.name ?? item.text ?? answered(layer, "itemId", () => layer.itemId?.(item)) ?? sel.kind;
     return html`<div class="card">
-      <h4>${name}</h4>
+      <h4>${drawn(layer, "itemId", name)}</h4>
       <div class="row"><span class="grow"></span>${uiButton({ label: "Delete", kind: "danger", onClick: () => this._deleteSelection() })}</div>
     </div>`;
   }

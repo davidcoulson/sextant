@@ -19,7 +19,7 @@ const said_ = [], asked = [];
 const source = readFileSync(new URL(root + "sextant-edit.js", import.meta.url), "utf8");
 const { SextantEdit, TOOLS, BASIC_TOOLS } = runInNewContext(source.replace(/^import .*;$/gm, "") + "\n({ SextantEdit, TOOLS, BASIC_TOOLS });", {
   LitElement: class { connectedCallback() {} disconnectedCallback() {} }, window: { addEventListener() {}, removeEventListener() {} }, clearTimeout, answered, css: () => "", sharedStyles: "", widgetStyles: "", mapOverlayStyles: "",
-  customElements: { get: () => true }, performance, setTimeout, setInterval, clearInterval, slot, guarded, said, toolRows, mapTool, nothing: "",
+  customElements: { get: () => true }, performance, setTimeout, setInterval, clearInterval, slot, guarded, drawn: addonsJs.drawn, said, toolRows, mapTool, nothing: "",
   lit: { html: (s, ...v) => ({ s, v }), nothing: "" },
   ui: { uiButton: (o) => o }, html: (s, ...v) => ({ s, v }), uiButton: (o) => o, uiSelect: (o) => o, fmtLen: String,
   toast: (_el, text) => said_.push(text), confirmAsync: async (text) => { asked.push(text); return true; },

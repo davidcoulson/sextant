@@ -38,6 +38,7 @@ const register = (kind, ...r) => { (globalThis.sextantAddons ||= { interface: 1,
 function text(t) {
   if (t === nothing || t == null || typeof t === "function" || typeof t === "boolean") return "";
   if (Array.isArray(t)) return t.map(text).join("");
+  if (t.strings?.[0].startsWith("<sextant-addon-box")) return text(t.values[0].value);   // an add-on's, in its box
   if (t.strings) return t.strings.reduce((out, s, i) => out + s + (i < t.values.length ? text(t.values[i]) : ""), "");
   return typeof t === "object" ? "" : String(t);
 }
@@ -193,4 +194,15 @@ test("the card redraws when an add-on arrives late", () => {
   assert.match(flat(el.render()), /\[Fry\]/);
   assert.equal(asks.length, 1);
   el.disconnectedCallback();
+});
+
+test("the row is copied once, however many badges a thing or a card picture has", () => {
+  const things = [], cards = [];
+  const take = (to, key) => ({ render: (ctx) => (to.push(ctx[key]), "x") });
+  register("liveBadges", { id: "a", ...take(things, "thing") }, { id: "b", ...take(things, "thing") });
+  globalThis.sextantAddons.cardBadges = [{ id: "a", ...take(cards, "row") }, { id: "b", ...take(cards, "row") }];
+  rowOf(live());
+  new (elements.get("sextant-where-card"))()._badges({ id: "sensor.meg" });
+  assert.equal(things[0], things[1]);
+  assert.equal(cards[0], cards[1]);
 });

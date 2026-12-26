@@ -12,7 +12,7 @@
  * "screen" = CSS pixels on the canvas. view = {k, tx, ty}: screen = map*k + t.
  */
 
-import { slot, guarded } from "./sextant-addons.js";
+import { slot, answered } from "./sextant-addons.js";
 import "./sextant-layer-wifi.js";
 import { PX_PER_M_FALLBACK } from "./sextant-layer-radars.js";
 
@@ -1390,8 +1390,8 @@ export class SextantMap {
         const items = f[l.list];
         for (let i = items.length - 1; i >= 0; i--) {
           const q = items[i]?.cords;
-          if (q && Math.hypot(q.x - m.x, q.y - m.y) <= guarded(l, "radius", () => l.radius(items[i])) / this.view.k) {
-            return { kind: l.kind, index: i, id: guarded(l, "itemId", () => l.itemId(items[i])) };
+          if (q && Math.hypot(q.x - m.x, q.y - m.y) <= answered(l, "radius", () => l.radius(items[i])) / this.view.k) {
+            return { kind: l.kind, index: i, id: answered(l, "itemId", () => l.itemId(items[i])) };
           }
         }
       }
@@ -1582,7 +1582,7 @@ export class SextantMap {
     save.call(ctx);
     ctx.save = () => { depth++; save.call(ctx); };
     ctx.restore = () => { if (depth) { depth--; restore.call(ctx); } };
-    guarded(layer, "draw", () => layer.draw(ctx, m));   // never throws
+    answered(layer, "draw", () => layer.draw(ctx, m));   // never throws
     Object.assign(ctx, { save, restore });
     while (depth-- >= 0) restore.call(ctx);
   }
