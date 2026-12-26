@@ -342,6 +342,13 @@ async def save_layout(hass, data, source: str = "sextant", also=()) -> list:
     from .snapshots import degraded, take  # noqa: PLC0415 - keeps storage importable on its own
 
     before = get_layout(hass)
+    tuning = data.get("tuning") if isinstance(data, dict) else None
+    if isinstance(tuning, dict):
+        from . import REMOVED_TUNING  # noqa: PLC0415 - beside TUNING_SPEC; loaded long before any save
+        if REMOVED_TUNING & set(tuning):   # a setting that no longer exists is not saved again, whoever saves
+            data["tuning"] = {k: v for k, v in tuning.items() if k not in REMOVED_TUNING}
+            if not data["tuning"]:
+                del data["tuning"]
 
     def stamp():
         _stamp_map_shas(maps_dir(hass), data)

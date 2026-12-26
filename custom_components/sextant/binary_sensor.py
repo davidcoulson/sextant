@@ -311,7 +311,7 @@ def _follow_ids(ent_reg, sensor, ids):
         return
     changes = {}
     if sensor.entity_id != ids["entity_id"]:
-        if ent_reg.async_get(ids["entity_id"]) is not None:
+        if world.in_registry(ent_reg, ids["entity_id"]):
             ids = {**ids, "entity_id": sensor.entity_id}     # taken: keep ours, or we would write another entity's state
         else:
             changes["new_entity_id"] = ids["entity_id"]

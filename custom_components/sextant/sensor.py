@@ -398,6 +398,13 @@ class SextantBatterySensor(CustomDistanceSensor):
         return self.native_value
 
 
+@world.reads("registry.battery")
+def _registered_battery(hass, thing):
+    """The entity id of a thing's battery sensor made on an earlier run, or None. Asked per thing, so that a recording
+    names none that is tracked no more."""
+    return er.async_get(hass).async_get_entity_id("sensor", "sextant", f"{BATTERY_KIND[0]}_{thing}")
+
+
 def _battery_sensor(hass, thing):
     return SextantBatterySensor(f"{thing} {BATTERY_KIND[1]}", f"{BATTERY_KIND[0]}_{thing}",
                                 f"sensor.{thing}_{BATTERY_KIND[0]}", thing, find_bermuda_via_device(hass, thing))
@@ -774,7 +781,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     migrate_renamed_sensor_kinds(hass)
 
     from . import robot_vacuums  # noqa: PLC0415 - sensor.py imports this package
-    entities = sorted(set(get_filtered_entities(hass)) | {t for t, vac in robot_vacuums(get_layout(hass)) if er.async_get(hass).async_get(vac)})
+    entities = sorted(set(get_filtered_entities(hass)) | {t for t, vac in robot_vacuums(get_layout(hass)) if world.in_registry(er.async_get(hass), vac)})
     _LOGGER.info(f"Creating sensors for entities: {entities}")
     normalize_sextant_registry_entity_ids(hass, entities)
 
@@ -846,13 +853,11 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         ensure_sensors_for_entity(hass, entity, hass.data["sextant_sensors"], new_sensors)
     # A battery sensor already made comes back now, with its last level, not at the tag's next advert:
     # a dead tag never sends one.
-    prefix = BATTERY_KIND[0] + "_"
-    for entry in list(entity_registry.entities.values()):
-        if entry.platform != "sextant" or not str(entry.unique_id).startswith(prefix):
-            continue
-        thing = entry.unique_id[len(prefix):]
-        if thing in entities and entry.entity_id not in hass.data["sextant_sensors"]:
-            sensor = _battery_sensor(hass, thing)
+    batteries = {entity_id: thing for thing in entities if (entity_id := _registered_battery(hass, thing))}
+    # In the registry's order; a replay has no registry, only the answers.
+    for entity_id in [e for e in entity_registry.entities if e in batteries] or batteries:
+        if entity_id not in hass.data["sextant_sensors"]:
+            sensor = _battery_sensor(hass, batteries[entity_id])
             hass.data["sextant_sensors"][sensor.entity_id] = sensor
             new_sensors.append(sensor)
 

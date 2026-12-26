@@ -224,3 +224,42 @@ def test_update_layout_sets_removes_and_refuses(tmp_path):
         patch_layout({"floor": [{"name": "F", "zones": [{"name": "A"}]}]}, "F", "zones", "None", {"x": 1})
     with pytest.raises(ValueError, match="2 zones"):
         patch_layout({"floor": [{"name": "F", "zones": [{"name": "A"}, {"name": "A"}]}]}, "F", "zones", "A", {"x": 1})
+
+
+def test_a_removed_setting_sent_to_set_tuning_is_skipped_not_refused(tmp_path, caplog):
+    hass, h = _hass(tmp_path)
+    with caplog.at_level("INFO"):
+        got = run(sextant.async_apply_tuning(hass, {"zone_cross_secs": 4, "zone_circle_exit_secs": 45, "zone_switch_secs": 12}))
+    assert got == {"zone_switch_secs": 12} and st.get_layout(hass)["tuning"] == {"zone_switch_secs": 12}
+    for key in ("zone_cross_secs", "zone_circle_exit_secs"):
+        assert sum(key in r.getMessage() and "no longer a setting" in r.getMessage() for r in caplog.records) == 1
+    run(h["set_tuning"](_Call(settings={"zone_cross_stay_secs": 120})))   # an automation's call: not an error
+    assert st.get_layout(hass)["tuning"] == {"zone_switch_secs": 12}
+
+
+def test_a_stored_removed_setting_is_dropped_on_the_next_save(tmp_path):
+    hass, _h = _hass(tmp_path)
+    # As a store written before the update holds it (a save now would drop it: test_storage.py).
+    hass.data["sextant"]["layout"]["tuning"] = {"zone_cross_secs": 4, "zone_cross_floor": False, "zone_circle_exit_m": 1, "zone_circle_exit_secs": 45}
+    assert st.get_layout(hass)["tuning"]["zone_cross_secs"] == 4
+    assert sextant._tuning(st.get_layout(hass), "zone_switch_secs") == sextant.TUNING_SPEC["zone_switch_secs"][0]   # it loads and runs
+    assert run(sextant.async_apply_tuning(hass, {"zone_switch_secs": 12})) == {"zone_switch_secs": 12}
+    assert st.get_layout(hass)["tuning"] == {"zone_switch_secs": 12}
+
+
+def test_a_setting_that_never_existed_is_still_refused(tmp_path):
+    hass, _h = _hass(tmp_path)
+    with pytest.raises(Exception, match="unknown tuning key 'zone_cross_nope'"):
+        run(sextant.async_apply_tuning(hass, {"zone_cross_nope": 1, "zone_cross_secs": 4}))
+    assert not st.get_layout(hass).get("tuning")
+
+
+def test_every_removed_setting_is_gone_from_the_spec_and_the_replay_keys():
+    from sextant import replay
+    assert sextant.REMOVED_TUNING >= {"zone_cross_secs", "zone_cross_floor", "zone_cross_stay_secs", "zone_cross_still_secs",
+                                      "zone_circle_exit_m", "zone_circle_exit_secs"}
+    assert not sextant.REMOVED_TUNING & set(sextant.TUNING_SPEC) and not sextant.REMOVED_TUNING & set(replay.ROOM_KEYS)
+    health = (Path(sextant.__file__).parent / "frontend" / "sextant-health.js").read_text()
+    assert not [k for k in sextant.REMOVED_TUNING if k in health]   # no label, group entry or replay key left on the Tuning page
+    docs = (Path(sextant.__file__).parents[2] / "docs" / "tuning.md").read_text()
+    assert "`zone_switch_secs`" in docs and not [k for k in sextant.REMOVED_TUNING if f"`{k}`" in docs]   # nor a row in the docs

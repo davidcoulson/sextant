@@ -10,6 +10,7 @@ import pytest
 import sextant  # noqa: F401
 from sextant import sensor as sn
 from sextant import storage as st
+from sextant import world
 from sextant.const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, GLOBAL_ENTITY_IDS, TOYBOX_ENTITY_IDS, UNTRACKED_ENTITY_ID
 
 from conftest import make_hass
@@ -316,6 +317,23 @@ def test_setup_brings_back_a_battery_sensor_made_before_and_drops_an_untracked_o
     assert "sensor.dog_sextant_battery" not in hass.data["sextant_sensors"]
 
 
+@pytest.mark.parametrize("live, replayed", [(True, False), (False, True)])
+def test_a_robot_has_sensors_while_home_assistant_has_the_vacuum_and_a_replay_does_as_recorded(tmp_path, monkeypatch, live, replayed):
+    def setup():
+        hass = _hass(tmp_path, tracked={"cat"})
+        _patch_bermuda(monkeypatch, hass)
+        run(st.save_layout(hass, {"robots": {"vacuum.robo": {"floor": "G", "fit": {"transform": {"scale": 1}}}}}))
+        if live:
+            er.async_get(hass).add("vacuum.robo", platform="roborock")
+        run(sn.async_setup_entry(hass, None, _added()[1]))
+        return "sensor.vacuum_robo_sextant_room" in hass.data["sextant_sensors"]
+    assert setup() is live
+    monkeypatch.setattr(world, "mode", "replay")
+    monkeypatch.setattr(world, "_source", types.SimpleNamespace(
+        answer=lambda i, name, args, default: replayed if (name, args) == ("registry.has", ("vacuum.robo",)) else default))
+    assert setup() is replayed
+
+
 def test_a_list_layout_and_a_deleted_vacuum_do_not_break_robot_sensors(tmp_path, monkeypatch):
     hass = _hass(tmp_path, tracked={"cat"})
     _patch_bermuda(monkeypatch, hass)
@@ -325,6 +343,30 @@ def test_a_list_layout_and_a_deleted_vacuum_do_not_break_robot_sensors(tmp_path,
     assert "sensor.vacuum_gone_sextant_room" not in hass.data["sextant_sensors"], "no sensors for a vacuum HA no longer has"
     st._bucket(hass)["layout"] = [{"floor": []}]            # a legacy list layout
     sn.ensure_sensors_for_entity(hass, "dog", {}, [])        # must not raise
+
+
+def test_the_battery_sensors_made_before_come_back_in_the_registrys_order_and_in_a_replay_as_recorded(tmp_path, monkeypatch):
+    def setup(*things):
+        hass = _hass(tmp_path, tracked={"ann", "cat", "dog"})
+        _patch_bermuda(monkeypatch, hass)
+        for thing in things:
+            er.async_get(hass).add(f"sensor.{thing}_sextant_battery", unique_id=f"sextant_battery_{thing}")
+        added, add = _added()
+        run(sn.async_setup_entry(hass, None, add))
+        return [e.entity_id for e in added if e.entity_id.endswith("_sextant_battery")]
+    made = ["sensor.dog_sextant_battery", "sensor.ann_sextant_battery"]
+    assert setup("dog", "ann") == made
+    asked = []
+    world.record(types.SimpleNamespace(tick=lambda *a: None, read=lambda i, name, args, answer: asked.append((name, args, answer))))
+    try:
+        assert setup("dog", "ann") == made
+        assert [a for a in asked if a[0] == "registry.battery"] == [
+            ("registry.battery", (thing,), entity_id) for thing, entity_id in (("ann", made[1]), ("cat", None), ("dog", made[0]))]
+        world.replay(types.SimpleNamespace(
+            answer=lambda i, name, args, default: "sensor.cat_sextant_battery" if (name, args) == ("registry.battery", ("cat",)) else default))
+        assert setup() == ["sensor.cat_sextant_battery"]
+    finally:
+        world.off()
 
 
 @pytest.mark.parametrize("entries", [[], [types.SimpleNamespace(entry_id="toybox", disabled_by=None)]])

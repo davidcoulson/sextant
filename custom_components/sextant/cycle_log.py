@@ -15,6 +15,7 @@ import functools
 import gzip
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -129,12 +130,27 @@ def _entries(name: str, ready: Ready) -> list:
 # --- the scrubber ------------------------------------------------------------ #
 
 _MIN_ID = 8   # shorter than this is a word, not an id
-_BETWEEN = r'[^0-9a-zA-Z"\\]{0,3}'   # what may stand between two characters of an id; never what ends or escapes a JSON string
+# What may stand between two characters of an id, as JSON writes it; never what ends a string, nor an escape of another kind.
+_BETWEEN = r'(?:[^0-9a-zA-Z"\\]|\\u[0-9a-fA-F]{4}){0,3}'
+# An escaped backslash first: the u after one is a letter like any other. What all begin with stands before the choice:
+# Python then looks for that alone, some 30 times faster.
+_ESCAPED = re.compile(r"\\(?:(\\)|u[0-9a-f]{4})")
 _NO_SEPARATORS = {n: None for n in range(0x20, 0x7F) if not chr(n).isalnum() and chr(n) not in '"\\'}
 # Bermuda's own prefix on an address. The id is what follows: an accessory without a name is called by it alone.
 _PREFIX = re.compile(r"^(?:findmy|tile)_")
 # The slug Bermuda gives a device without a name, which is its id.
 _PLACEHOLDER = re.compile(r"bermuda_((?:_?[0-9a-f]){12,})")
+# An iBeacon's UUID or a Private BLE key inside a name, with or without separators, and after a UUID its major and minor.
+_NAMED_AFTER = re.compile(r"(?<![0-9a-f])((?:[0-9a-f][-_: ]?){31}[0-9a-f])(?![0-9a-f])(?:[-_: ]\d{1,5}[-_: ]\d{1,5}(?!\d))?", re.IGNORECASE)
+# The major and minor of a complete iBeacon id, and the UUID that ends where they start. Looked for from the few separators
+# with hex digits before them, and one separator at a time, which Python finds twice as fast.
+_MAJOR_MINOR = [re.compile(rf"{sep}(?<=[0-9a-fA-F]{{12}}.)\d{{1,5}}[-_: ]\d{{1,5}}(?!\d)") for sep in "-_: "]
+_UUID_BEFORE = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{8}([-_])(?:[0-9a-f]{4}\1){3}[0-9a-f]{12})\Z", re.IGNORECASE)
+# Every line goes through here, and nearly none has a separator after twelve hex digits: a plain search tells.
+_HEX_OR_SEPARATOR = bytes(ord("h") if chr(n) in "0123456789abcdefABCDEF" else ord("-") if chr(n) in "-_: " else 0 for n in range(256))
+_END_OF_UUID = b"h" * 12 + b"-"
+# const.PROBE_BEACON_UUID: every calibration probe sends it, it follows nobody, and the engine knows a probe by it.
+_PROBE_BEACON = "fde3b1502f6443baaee9867f75ee4a6f"
 
 
 def _bare(text: str) -> str:
@@ -181,12 +197,46 @@ def _placeholder_ids(text: str) -> set:
     return out
 
 
+def _beacon_ids(text: str) -> set:
+    """The complete beacon ids in a line, and their UUIDs: a thing's old id may stand in an attribute long after every
+    answer that would teach it is gone. As many hex digits without major and minor may be Home Assistant's own id."""
+    out = set()
+    if _END_OF_UUID not in text.encode("ascii", "replace").translate(_HEX_OR_SEPARATOR):
+        return out
+    for found in itertools.chain.from_iterable(after.finditer(text) for after in _MAJOR_MINOR):
+        uuid = _UUID_BEFORE.search(text, max(0, found.start() - 36), found.start())
+        if uuid and _bare(uuid[0].lower()) != _PROBE_BEACON:
+            out |= {uuid[0], uuid[0] + found[0]}
+    return out
+
+
+def _texts(value):
+    """Every text in an answer long enough to hold such an id, the keys too."""
+    if isinstance(value, str):
+        if len(value) >= 32:
+            yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _texts(k)
+            if k != "device_id":   # Home Assistant's own id of a radar: as many hex digits, and it follows nobody
+                yield from _texts(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _texts(v)
+
+
+def _ids_in_names(answer) -> set:
+    """The ids things are named after. A thing keeps the slug and the name made from an old id when Bermuda gives it another."""
+    return {found[n] for text in _texts(answer) for found in _NAMED_AFTER.finditer(text) for n in (0, 1)}
+
+
 class Scrubber:
     """Puts one stand-in name in the place of each secret id, however the id is written.
 
     The names are keyed with random bytes that are never written down, so a recording
     cannot be searched for a known id, and two recordings cannot be matched by them.
-    It knows only the ids it is given: a FindMy accessory someone named after its serial number keeps that name.
+    It knows only the ids it is given, those of a UUID's shape in the names of things (_ids_in_names) and complete
+    beacon ids anywhere (_beacon_ids): a FindMy accessory someone named after its serial number keeps that name.
     """
 
     def __init__(self, secrets=()):
@@ -218,7 +268,10 @@ class Scrubber:
     def scrub(self, line: str) -> str:
         """The line of JSON with every known id replaced, in keys and values alike."""
         # A plain search per id, some 100 times faster than its pattern; most lines hold no id.
-        squeezed = line.lower().translate(_NO_SEPARATORS)
+        low = line.lower()
+        if "\\" in low:   # one character is found at once, "\\u" is not
+            low = _ESCAPED.sub(lambda found: "\\\\" if found[1] else "", low)
+        squeezed = low.translate(_NO_SEPARATORS)
         found = [(pattern, name) for probe, pattern, name in self._longest_first if probe in squeezed]
 
         def sub(text: str) -> str:
@@ -265,15 +318,15 @@ def _not_macs(addresses) -> list:
 
 
 def _layout_ids(layout) -> list:
-    return list((layout.get("thing_ids") or {}).values()) if isinstance(layout, dict) else []
+    return [*(layout.get("thing_ids") or {}).values(), *_ids_in_names(layout)] if isinstance(layout, dict) else []
 
 
 def _tracked_ids(devices) -> list:
-    return _not_macs(devices or ()) + [dev.get("unique_id") for dev in (devices or {}).values()]
+    return [*_not_macs(devices or ()), *(dev.get("unique_id") for dev in (devices or {}).values()), *_ids_in_names(devices)]
 
 
 def _findmy_ids(accessories) -> list:
-    return _not_macs(acc.get(field) for acc in accessories or () for field in ("address", "current_source"))
+    return [*_not_macs(acc.get(field) for acc in accessories or () for field in ("address", "current_source")), *_ids_in_names(accessories)]
 
 
 # The answers that carry device ids, and where in them.
@@ -281,6 +334,7 @@ _IDS_IN = {
     "store.layout": _layout_ids,
     "bermuda.async_get_tracked_devices": _tracked_ids,
     "bermuda.async_get_findmy_accessories": _findmy_ids,
+    "registry.device_name": _ids_in_names,
 }
 
 
@@ -541,7 +595,7 @@ class Recording:
             if isinstance(line[-1], Ready):
                 line[-1] = _entries(json.loads(line[-3]), line[-1])
             for text in (*line[:-1], *line[-1]) if isinstance(line[-1], list) else line:
-                if isinstance(text, str) and (ids := _placeholder_ids(text)):
+                if isinstance(text, str) and (ids := _placeholder_ids(text) | _beacon_ids(text)):
                     self._scrubber.add(ids)
             batch.append(line)
         last: dict = {}
@@ -634,26 +688,100 @@ def _lost_nothing(path: str) -> bool:
 
 
 _CUT_SHORT = (EOFError, zlib.error, gzip.BadGzipFile, ValueError) + ((zstd.ZstdError,) if zstd else ())
+# The start of a read's line as _written makes it, up to its arguments.
+_READ = re.compile(r'\{"k":"read","i":(?:(\d+)|null(?:,"late":(\d+))?),"n":("(?:[^"\\]|\\.)*"),"a":')
+_scan = json.JSONDecoder().raw_decode
+
+
+def _line(text: str) -> dict:
+    """One line of a file. The answer of a read stays the text of its JSON, parsed only when it is asked for:
+    an hour of them is gigabytes."""
+    head = _READ.match(text)
+    args, at = _scan(text, head.end()) if head else (None, 0)
+    if head and text.startswith(',"v":', at) and text.endswith("}\n"):
+        line = {"k": "read", "i": head[1] and int(head[1]), "n": json.loads(head[3]), "a": args, "v": text[at + 5:-2]}
+        if head[2]:
+            line["late"] = int(head[2])
+    else:   # written by hand, or cut
+        line = json.loads(text)
+        if line["k"] == "read":
+            line["v"] = _dumps(line["v"])
+    if line["k"] == "read":
+        line["key"] = _dumps([line["n"], line["a"]])
+    return line
+
+
+# The readers of release 2026.12.24.7, for the recordings made before their header held the list. Never add to it.
+_READERS_BEFORE = frozenset("""
+    adverts.in_use_now adverts.worn_now bermuda.async_api_available bermuda.async_get_findmy_accessories
+    bermuda.async_get_readings bermuda.async_get_readings_by_address bermuda.async_get_scanner_ages
+    bermuda.async_get_scanner_directory bermuda.async_get_scanner_ranging bermuda.async_get_snapshot_distance_pairs
+    bermuda.async_get_tracked_device_prefixes bermuda.async_get_tracked_devices bermuda.dump bermuda.hold
+    config.has_recorder device_trackers entity_ids entries.addon entries.mobile_app entries.options entries.roborock
+    entries.unifi history.last_charge last_state registry.access_points registry.entities registry.phones
+    registry.radars registry.robot_map registry.wifi service.ecovacs.raw_get_positions
+    service.roborock.get_vacuum_current_position state states store.fp_gains store.fp_refs store.habits store.layout
+    store.runtime store.truth store.wifi_heat tags.beacons_now tags.levels_now zones""".split())
 
 
 class Reader:
-    """The source of world.py in a replay: walk `ticks()`, and ask for the answers of the line it last gave."""
+    """The source of world.py in a replay: walk `ticks()`, and ask for the answers of the line it last gave.
+    It holds a few lines at a time, whatever the length of the recording. `misses` counts the reads it could not
+    answer, `borrowed` those it answered with what another tick read (see answer), and `unknown`, by name, the reads
+    through a reader that is newer than the recording: no answer of it can be there, so that is no miss."""
 
     def __init__(self, folder: str):
         self._folder = folder
         with open(os.path.join(folder, "header.json"), encoding="utf-8") as f:
             self.header = decode(json.load(f))
+        self._readers = frozenset(self.header.get("readers", _READERS_BEFORE))
+        self.unknown: Counter = Counter()
         self.misses: Counter = Counter()
-        self._inside: dict = {}   # (i, name and arguments) -> the first answer in this segment
-        self._late: dict = {}     # the same -> the answers a tick had after the recorder had forgotten what it had read
+        self.borrowed: Counter = Counter()   # the answers taken from a tick that was still at work: see answer()
+        # An answer is held as the text of its JSON.
+        self._inside: dict = {}   # tick -> name and arguments -> the first answer under its number, of the lines read so far
         self._before: dict = {}   # name and arguments -> the latest answer on a line before the current tick's
+        # From the first pass:
+        self._reach: dict = {}    # tick -> the count of the last line that holds an answer under its number
+        self._late: dict = {}     # (tick, name and arguments) -> the hashes of the answers it had after the recorder had forgotten what it had read
         self._layouts: list | None = None
+        # What is known to be lost, once the lines have been walked: file -> the lines read of it before the damage. A
+        # file that was never ended, as after a crash, is whole.
+        self.damaged: dict[str, int] = {}
+        self.missing: list = []        # what is not there at all, in words: see _gone
+        self._hour = -1                # the number of the file being walked
+        self.unreadable: set = set()   # the readers with an answer whose text is damaged
+        self._ahead: deque = deque()   # the lines read for the answers of a tick, and not yet come to
 
     def _segments(self) -> list:
         return sorted(n for n in os.listdir(self._folder) if n.endswith((".jsonl.gz", ".jsonl.zst")))
 
-    def _lines(self, name: str) -> list:
-        lines = []
+    def _gone(self, jumps: list, started: bool) -> list:
+        """What is not there, from the places where the numbers of the ticks and pushes jump: (the number before, the one
+        after, the files they are in). They are written in order, each one, so a jump is a loss. An hour without a file
+        is none by itself: nothing is written while Bermuda does not answer, and what waited goes in a later file.
+        A last file that is gone cannot be seen: nothing in a recording says how many there were."""
+        files, cut = ({int(name.partition(".")[0]) for name in names} for names in (self._segments(), self.damaged))
+        out = []
+        for before, after, first, last in jumps:
+            if not before and started:   # the numbers go on from an earlier recording, and nothing comes before a start
+                continue
+            if lost := [f"no file {n:04d}" for n in range(first + 1, last) if n not in files]:
+                out += lost
+            elif before and not cut.intersection(range(first, last)):
+                out.append(f"no tick {before + 1} to {after - 1}")
+        return out
+
+    def damage(self) -> list:
+        """What is known to be lost, from one pass over the recording: `what`, the `lines` read of a file that was cut
+        short, and whether it is the `last` file, which is what a crash leaves: all before that is as it was. Damage
+        further up may have changed any answer after it, for one that did not change was not written again."""
+        self._first_pass()
+        return [*({"what": what, "lines": None, "last": False} for what in self.missing),
+                *({"what": name, "lines": count, "last": name == self._segments()[-1]} for name, count in sorted(self.damaged.items()))]
+
+    def _file(self, name: str):
+        """The lines of one file, as far as it goes."""
         packed = gzip
         if name.endswith(".zst"):
             if not zstd:
@@ -662,78 +790,136 @@ class Reader:
             # shortcut: damage inside a file (not a cut) also loses up to 128 KB before it; feed smaller pieces if that ever happens
             packed = zstd
         path = os.path.join(self._folder, name)
+        count = 0
         try:
             with packed.open(path, "rt", encoding="utf-8") as f:
-                for line in f:
-                    lines.append(json.loads(line))
+                for text in f:
+                    line = _line(text)
+                    count += 1
+                    yield line
+            if not count:   # emptied: the recorder never leaves a file like that behind
+                raise EOFError
         except _CUT_SHORT as err:
-            if packed is gzip or not isinstance(err, EOFError) or not _lost_nothing(path):
-                _LOGGER.warning("%s was cut short: read up to the cut (%d lines)", name, len(lines))
-        return lines
+            if name not in self.damaged and (packed is gzip or not isinstance(err, EOFError) or name != self._segments()[-1] or not _lost_nothing(path)):
+                # Only the last file may be one that was never ended: the recorder ends each before it begins the next.
+                self.damaged[name] = count   # every pass comes by here
+                _LOGGER.warning("%s was cut short: read up to the cut (%d lines)", name, count)
+
+    def _lines(self):
+        """Every line of the recording in the order written, one at a time. A read that says "same" comes with the
+        answer it points at."""
+        written: dict = {}
+        for name in self._segments():
+            self._hour = int(name.partition(".")[0])
+            for line in self._file(name):
+                if line["k"] == "read":
+                    if line["v"] != _SAME:
+                        written[line["key"]] = line["v"]
+                    elif line["key"] in written:
+                        line["v"] = written[line["key"]]
+                    else:
+                        line["k"] = "lost"   # its answer is not in the recording: a miss, and the rest is still good
+                yield line
+
+    def _first_pass(self) -> None:
+        """What the lines up to a tick's own cannot tell: how far on its answers stand, what it read late, the
+        layouts, and what is lost. One pass over the whole recording, which parses no answer."""
+        if self._layouts is not None:
+            return
+        layouts, self._reach, self._late = [], {}, {}
+        number, hour, jumps, started = 0, -1, [], False
+        for at, line in enumerate(self._lines()):
+            if line["k"] in ("tick", "push"):
+                started = started or line["n"].startswith("start")
+                if line["i"] > number + 1:
+                    jumps.append((number, line["i"], hour, self._hour))
+                number, hour = line["i"], self._hour
+            elif line["k"] == "layout":
+                # shortcut: every layout of the recording in memory, look them up per file if it is edited all day long
+                layouts.append((line["i"], line["v"]))
+            elif line["k"] == "read" and "late" in line:
+                # Its hash, not the text: a late line of a big answer would keep it all.
+                self._late.setdefault((line["late"], line["key"]), set()).add(hash(line["v"]))
+            elif line["k"] in ("read", "lost") and line["i"] is not None:   # a lost one too: its miss is the tick's
+                self._reach[line["i"]] = at
+        self._layouts, self.missing = layouts, self._gone(jumps, started)
 
     def ticks(self):
         """The tick and push lines, in the order they were written."""
-        self._before = {}
-        written: dict = {}   # what a "same" line points at
-        for name in self._segments():
-            self._inside, self._late = {}, {}
-            yield from self._ticks_of(name, written)
+        self._first_pass()
+        self._before, self._inside = {}, {}
+        lines = self._lines()
+        ahead = self._ahead = deque()
+        at = -1
 
-    # An hour of lines is large. Each segment is walked in a frame of its own, so it is let go before the next is loaded.
-    def _ticks_of(self, name: str, written: dict):
-        lines = self._lines(name)
-        for line in lines:
-            if line["k"] == "read":
-                key = line["key"] = _dumps([line["n"], line["a"]])
-                if line["v"] == {"same": True}:
-                    if key not in written:
-                        line["k"] = "lost"   # its answer is not in the recording: a miss, and the rest is still good
-                        self._miss(line["n"], decode(line["a"]))
-                        continue
-                    line["v"] = written[key]
-                written[key] = line["v"]
-                if "late" in line:
-                    self._late.setdefault((line["late"], key), []).append(line["v"])
-                else:
-                    self._inside.setdefault((line["i"], key), line["v"])
-        for line in lines:
+        def read_on() -> bool:
+            nonlocal at
+            line = next(lines, None)
+            if line is None:
+                return False
+            at += 1
+            ahead.append(line)
+            if line["k"] == "lost":
+                self._miss(line["n"], decode(line["a"]))
+            elif line["k"] == "read" and line["i"] is not None:   # not a late one, nor one outside every tick
+                self._inside.setdefault(line["i"], {}).setdefault(line["key"], line["v"])
+            return True
+
+        while ahead or read_on():
+            line = ahead.popleft()
             if line["k"] == "read":
                 self._before[line["key"]] = line["v"]
-            elif line["k"] == "tick":
-                yield line
-            elif line["k"] == "push":
-                yield {**line, "a": decode(line["a"])}
+            elif line["k"] in ("tick", "push"):
+                while at < self._reach.get(line["i"], 0) and read_on():   # its answers, in a later write or the next file
+                    pass
+                yield line if line["k"] == "tick" else {**line, "a": decode(line["a"])}
+                self._inside.pop(line["i"], None)
 
-    def _miss(self, name, args) -> None:
+    def _miss(self, name, args, counted=None) -> None:
+        counted = self.misses if counted is None else counted
         try:
-            self.misses[name, args] += 1
+            counted[name, args] += 1
         except TypeError:   # a list among the arguments cannot be a key
-            self.misses[name, repr(args)] += 1
+            counted[name, repr(args)] += 1
 
     def answer(self, i, name, args, default):
+        if name not in self._readers:
+            self.unknown[name] += 1
+            return default
         key = _dumps([name, encode(args)])
-        if (i, key) in self._inside:
-            return decode(self._inside[i, key])   # decoded each time: the engine may change what it is given
-        if key in self._before:
-            # shortcut: a late line in the next segment is not seen, look there too when the reader is rebuilt
-            if any(_dumps(v) != _dumps(self._before[key]) for v in self._late.get((i, key), ())):
+        text = self._inside.get(i, {}).get(key)
+        if text is None and key not in self._before:
+            # Nothing under its own number and nothing before it: in the house this tick did not ask, or its read raised,
+            # or it asked after the recorder had forgotten it (a late line). A replay runs the ticks one after another, so
+            # it may ask what the house asked only later, in a tick that began earlier and was still at work when this one
+            # began: its lines stand after this tick's. Its answer is the nearest the recording has. Counted apart from
+            # the misses: it is not what this tick read. A late line that says this tick read something else makes it a miss.
+            text = next((line["v"] for line in self._ahead
+                         if line["k"] == "read" and line["key"] == key and None not in (i, line["i"]) and line["i"] < i), None)
+            if text is None or self._late.get((i, key), {hash(text)}) != {hash(text)}:
+                self._miss(name, args)
+                return default
+            self._miss(name, args, self.borrowed)
+        elif text is None:
+            text = self._before[key]
+            late = self._late.get((i, key))
+            if late and late != {hash(text)}:
                 self._miss(name, args)   # it had this answer or the late one, and the recording cannot tell
-            return decode(self._before[key])
-        self._miss(name, args)
-        return default
+        # Parsed each time: the engine may change what it is given.
+        # shortcut: damage inside an answer (not a cut) is an error here, where it is first parsed; parse on the way in if that ever happens
+        try:
+            return decode(json.loads(text))
+        except ValueError:
+            self.unreadable.add(name)   # the engine may catch the error, and go on without a word
+            raise
 
     def layout_at(self, i) -> dict | None:
         """The layout as it stood at the start of tick `i`."""
-        if self._layouts is None:
-            # shortcut: every layout of the recording in memory, look them up per segment if it is edited all day long
-            self._layouts = []
-            for name in self._segments():
-                self._layouts += [(line["i"], line["v"]) for line in self._lines(name) if line["k"] == "layout"]
+        self._first_pass()
         return next((decode(v) for at, v in reversed(self._layouts) if at <= i), None)
 
     def published(self):
-        for name in self._segments():
-            yield from ({k: decode(v) for k, v in line.items()} for line in self._lines(name) if line["k"] == "pub")
+        return ({k: decode(v) for k, v in line.items()} for line in self._lines() if line["k"] == "pub")
 
 
 def folder_mb(root: str) -> float:

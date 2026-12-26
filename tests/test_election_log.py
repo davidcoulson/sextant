@@ -58,6 +58,14 @@ def test_a_row_keeps_the_election_and_drops_the_panel_only_bulk():
 
 # --- writing -----------------------------------------------------------------
 
+def test_the_election_log_row_has_no_cross_field(tmp_path):
+    assert "cross" not in el.KEEP and "cross" not in el.slim({**_row(), "cross": ["F", "Den"]}, 1.0)
+    # An hour logged before: its rows still carry the field, and are read as they are.
+    old = {"t": 1795000000.0, "ent": "thing", "floor": "F", "cross": ["F", "Den"], "rp": {"el": {"xo": "U"}}}
+    (tmp_path / el.file_for(old["t"])).write_text(json.dumps(old) + "\n")
+    assert list(el.iter_rows(str(tmp_path))) == [old]
+
+
 def test_off_writes_nothing_and_on_writes_one_line_per_row(tmp_path):
     log = el.ElectionLog(str(tmp_path / "log"))
     log.add(_row("a"), NOW)
