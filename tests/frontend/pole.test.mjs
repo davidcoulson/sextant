@@ -42,8 +42,12 @@ test("degenerate outlines fall back without throwing", () => {
 });
 
 test("a sliver of a polygon is placed quickly, inside its box", () => {
-  const t0 = Date.now();
-  const p = polygonPole(P([[0, 0], [2000, 0], [2000, 0.001], [0, 0.001]]));
-  assert.ok(Date.now() - t0 < 200);
+  // Counted, not timed: each cell the search tries reads every corner, and millions of cells must fail at once.
+  let reads = 0;
+  const corners = [[0, 0], [2000, 0], [2000, 0.001], [0, 0.001]].map(([x, y]) => ({
+    get x() { if (++reads > 100000) throw new Error("the search tries far too many cells"); return x; },
+    y,
+  }));
+  const p = polygonPole(corners);
   assert.ok(p.x >= 0 && p.x <= 2000 && p.y >= 0 && p.y <= 0.001);
 });
