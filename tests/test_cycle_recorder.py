@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -13,7 +14,7 @@ import pytest
 
 import sextant
 from conftest import make_hass
-from sextant import bermuda_source, cycle_log, cycle_recorder, diagnostics, storage, world
+from sextant import bermuda_source, cycle_log, cycle_recorder, diagnostics, sensor, storage, world, ws
 from test_bermuda_source import _install_bermuda_api
 from test_cycle_log import unpacked
 from test_setup import _Entry, _full_hass
@@ -216,6 +217,47 @@ def test_a_private_ble_device_registered_while_recording_is_scrubbed(tmp_path, b
     asyncio.run(scenario())
 
 
+def _ask_the_registry(hass, slug, name):
+    """The four readers of the registries, for a thing that has all they look for."""
+    ent_reg, dev_reg = sextant.er.async_get(hass), sextant.dr.async_get(hass)
+    device = dev_reg.add({("bermuda", slug)}, device_id=f"device-{slug}")
+    device.name_by_user = name
+    ent_reg.add(f"sensor.{slug}_area", platform="bermuda", device_id=device.id)
+    ent_reg.add(f"sensor.{slug}_sextant_battery", unique_id=f"sextant_battery_{slug}")
+    _cycle(lambda hass: [ws._typed_device_name(hass, slug), world.in_registry(ent_reg, f"sensor.{slug}_area"),
+                         sensor._registered_battery(hass, slug), sextant._device_count(hass)])(hass)
+
+
+_REGISTRY_READERS = {"registry.device_name", "registry.has", "registry.battery", "registry.device_count"}
+
+
+@pytest.mark.parametrize("form", [
+    _ID, _ID.upper(), ":".join(re.findall("..", _ID)), "_".join(re.findall("..", _ID)), f"findmy_{_ID}", f"{_ID}_101_20202",
+    f"{_ID[:8]}-{_ID[8:12]}-{_ID[12:16]}-{_ID[16:20]}-{_ID[20:]}", f"{_ID[:8]}_{_ID[8:12]}_{_ID[12:16]}_{_ID[16:20]}_{_ID[20:]}".upper()])
+def test_an_id_in_a_slug_reaches_the_disk_by_none_of_the_registrys_readers(tmp_path, bermuda, form):
+    async def scenario():
+        bermuda[_ID] = {"slug": "phone", "name": "Phone", "unique_id": _ID}
+        hass = await _open(tmp_path)
+        _ask_the_registry(hass, form, f"The {form} one")
+        await cycle_recorder.async_close(hass)
+        read = {line["n"]: line for line in _lines(tmp_path) if line["k"] == "read"}
+        assert _REGISTRY_READERS <= set(read) and _absent(tmp_path, _ID)
+        assert all("h_" in json.dumps(read[name]) for name in _REGISTRY_READERS - {"registry.device_count"})
+        assert "device-" not in _text(tmp_path)
+
+    asyncio.run(scenario())
+
+
+def test_an_id_only_a_typed_name_holds_is_learned_from_it(tmp_path, bermuda):
+    async def scenario():
+        hass = await _open(tmp_path)
+        _ask_the_registry(hass, "keys", f"Keys {_OTHER}")
+        await cycle_recorder.async_close(hass)
+        assert "Keys h_" in _text(tmp_path) and _absent(tmp_path, _OTHER)
+
+    asyncio.run(scenario())
+
+
 def test_the_seeds_are_the_layouts_ids_and_the_private_ble_devices(tmp_path, bermuda):
     """At a restart and after reload_code no layout is cached yet, so its ids come from the store."""
     async def scenario():
@@ -311,6 +353,32 @@ def test_a_bermuda_tracker_registered_while_recording_is_scrubbed(tmp_path, monk
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("first", [True, False])
+def test_an_hour_in_which_bermuda_does_not_answer_has_no_file_and_nothing_is_lost(tmp_path, monkeypatch, notes, first):
+    clock, now = [0], time.time
+    monkeypatch.setattr(time, "time", lambda: now() + clock[0])
+
+    async def scenario():
+        hass = await _open(tmp_path, hours=6)
+        hours = [False, False, True, True] if first else [True, False, False, True]
+        # The numbers go on from the recording before it in this process: only its start says that nothing came before.
+        world._numbered(lambda hass: None, lambda sink, i, args, t, m: sink.tick(i, "start", t, m))(hass)
+        for hour, answers in enumerate(hours):
+            clock[0] = hour * 3600 + 60
+            _bermuda_answers(monkeypatch) if answers else _bermuda_that_teaches_nothing(monkeypatch, "answers None")
+            for _ in range(3):
+                _cycle(lambda hass: None)(hass)
+                _push(lambda hass: None)(hass)
+                await _settle()
+        await hass.data[cycle_recorder.DATA].async_close()
+
+    asyncio.run(scenario())
+    (folder,) = _folders(tmp_path)
+    assert [path.name[:4] for path in sorted(folder.glob("*.jsonl.*"))] == (["0002", "0003"] if first else ["0000", "0003"])
+    reader = cycle_log.Reader(str(folder))
+    assert len(list(reader.ticks())) == 25 and reader.damage() == []
+
+
 # --- the service ------------------------------------------------------------- #
 
 
@@ -404,7 +472,7 @@ def test_stop_closes_the_recording_without_a_reload(tmp_path, monkeypatch, bermu
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("waiting_for", ["window", "header"])
+@pytest.mark.parametrize("waiting_for", ["window", "readers", "header"])
 def test_a_stop_while_the_recording_is_opening_leaves_nothing_recording(tmp_path, monkeypatch, bermuda, waiting_for):
     async def scenario():
         hass, call, _reloads = await _service(tmp_path, monkeypatch)
@@ -425,8 +493,10 @@ def test_a_stop_while_the_recording_is_opening_leaves_nothing_recording(tmp_path
             return answer
 
         monkeypatch.setattr(cycle_recorder.Store, "async_load", slow_load)
-        if waiting_for == "header":
-            hass.async_add_executor_job = lambda fn, *args: held(executor(fn, *args))
+        attached, record = [], world.record
+        monkeypatch.setattr(world, "record", lambda sink: (attached.append(sink), record(sink)))
+        job = {"readers": "_readers", "header": "_create"}.get(waiting_for)
+        hass.async_add_executor_job = lambda fn, *args: held(executor(fn, *args)) if fn.__name__ == job else executor(fn, *args)
         opening = asyncio.create_task(cycle_recorder.async_open(hass, "1.2.3"))
         await reached.wait()
         stopping = asyncio.create_task(call(stop=True))   # it waits for the opening to notice it
@@ -434,6 +504,7 @@ def test_a_stop_while_the_recording_is_opening_leaves_nothing_recording(tmp_path
         gate.set()
         await opening
         await stopping
+        assert attached == []   # not even until the queued stop got the lock
         assert world.mode == "off" and cycle_recorder.DATA not in hass.data and hass.bus.listeners == []
         assert not hass._store_backing[_WINDOW]
         # And the stop is spent: the next start records.
@@ -559,11 +630,21 @@ def test_the_header(tmp_path):
         await _open(tmp_path)
         header = json.loads((_folders(tmp_path)[0] / "header.json").read_text())
         assert set(header) == {"format", "contract", "sextant", "python", "numpy", "shapely", "homeassistant",
-                               "tz", "lat", "lon", "started", "until", "max_mb"}
+                               "tz", "lat", "lon", "started", "until", "max_mb", "readers"}
+        assert header["readers"] == sorted(world.READERS)
         assert header["format"] == (2 if cycle_log.zstd else 1) and header["contract"] == world.CONTRACT and header["sextant"] == "1.2.3"
         assert (header["tz"], header["lat"], header["lon"], header["max_mb"]) == ("UTC", 1.0, 2.0, 100)
 
     asyncio.run(scenario())
+
+
+def test_the_header_names_the_readers_of_modules_the_start_has_not_imported_yet():
+    # In a process of its own: here every module is imported by now.
+    asked = "import conftest; from sextant import cycle_recorder; print(*cycle_recorder._readers())"
+    done = subprocess.run([sys.executable, "-c", asked], cwd=Path(__file__).parent, capture_output=True, text=True, timeout=60)
+    engine = Path(__file__).parents[1] / "custom_components" / "sextant"
+    held = {name for path in engine.glob("*.py") for name in re.findall(r'^@(?:world\.)?reads\("([^"]+)"', path.read_text(), re.MULTILINE)}
+    assert len(held) >= 48 and done.stdout.split() == sorted(held), done.stderr
 
 
 def test_a_layout_line_for_each_version(tmp_path, bermuda):
@@ -1628,3 +1709,19 @@ def test_an_id_the_recorder_learns_has_an_unchanged_state_recorded_again(tmp_pat
         await recorder.async_close()
 
     asyncio.run(go())
+
+
+def test_the_readers_are_imported_off_the_loop(tmp_path, bermuda, monkeypatch):
+    """Their modules may be read from disk then: in Home Assistant's own start the platforms are not loaded yet."""
+    asked, readers = [], cycle_recorder._readers
+    monkeypatch.setattr(cycle_recorder, "_readers", lambda: asked.append(threading.current_thread()) or readers())
+
+    async def main():
+        hass = _wire(make_hass(tmp_path))
+        hass.async_add_executor_job = lambda fn, *args: hass.loop.run_in_executor(None, fn, *args)
+        hass._store_backing[_WINDOW] = {"until": time.time() + 3600, "max_mb": 100}
+        await cycle_recorder.async_open(hass, "1.2.3")
+        assert len(asked) == 1 and asked[0] is not threading.main_thread()
+        await cycle_recorder.async_close(hass)
+
+    asyncio.run(main())

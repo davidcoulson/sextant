@@ -89,6 +89,19 @@ pytest tests
   weights, and grades a thing against where it really was;
   `tools/floor_capture.py` records the same cycles from outside, over the
   websocket, when the log is not on.
+- Three tools work on a recording of the engine's cycles (a folder under
+  `config/sextant_cycle_log`). `tools/cycle_run.py <recording> --out run.jsonl`
+  plays it through this checkout's engine and writes all that it publishes.
+  `tools/cycle_gate.py --base main <recording>` plays it through two versions
+  and fails when they publish anything different: run it on a change that
+  should change nothing. `tools/cycle_report.py <recording> run.jsonl` says how
+  closely a run followed the live house, and what the recording exercised.
+  Run them as the tests are run. Recordings and outputs say where people were:
+  keep them private, and out of the repository and its issues.
+  Two things they cannot show. The request of a service call that answers is
+  not compared, for its answer is recorded, so a changed target goes unseen.
+  And two beacons of one UUID whose major and minor run together to the same
+  digits (1 and 23, 12 and 3) share a stand-in in a recording.
 - `tools/brand/` builds the logo from the same compass rose the sidebar uses.
 - The panel is plain Lit modules under `custom_components/sextant/frontend/`
   with no build step. The backend registers the panel module with the

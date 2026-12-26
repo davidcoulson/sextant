@@ -182,33 +182,6 @@ someone left it. It changes room only after another room has led for
 `unattended_move_secs` (two minutes) without a break, so a quiet night does
 not walk it into the next room.
 
-**Proxies first.** Off by default, and logged either way (`cross` in the
-election log) so it can be compared with the published room first. With
-`zone_cross_secs` set (4 s was tested), a phone or watch takes its room
-from the proxies before the position. Each room scores the sum of
-1/(metres + 0.3)² over the four nearest proxies heard, on any floor
-(a proxy with "Use for floor choice" off is left out: a row of ceiling
-lights next door otherwise outvotes the room's own proxies). A room
-whose score is 1.3 times the current room's challenges, but only while the
-distances show a walk: its nearest proxy reads under 0.6 of its own
-30-second average, or the current room's reads over 1/0.6 of its own. Held
-4 s, it wins, and takes the floor with it (`zone_cross_floor`). A lead of
-2 times held 30 s wins without the walk. While a proxy in the current room
-hears the thing, the fix does not move it out for two minutes
-(`zone_cross_stay_secs`): a proxy just through a wall hears a phone on
-the couch behind it. A thing that is still (its room locked, or the filter
-under `stationary_speed`) is claimed for a room its dot is not in only after
-20 s (`zone_cross_still_secs`): one fade of a proxy next door passed the
-4 s hold 45 times in three hours on Michelle's phone on the Kitchen counter. Replayed over 14 hours
-against Bermuda's area for two phones and two watches: median lag 8.5 s
-(17 s with the agree rule alone), 22 short bounces (28). The floor pull
-made stairs quicker and put the things on a different floor from Bermuda
-6.2% of the time instead of 5.4%. The share of time in the same room as
-Bermuda did not change (84%): it is quicker to follow a walk and no more
-often right. Where no proxy of the room is among the nearest it names the
-wrong room and the fix cannot correct it: a phone at the Kitchen peninsula
-read Morning Room. A proxy placed in the wrong room misleads it directly.
-
 **Agreed.** A phone or watch also moves at once when its fix is in another
 room and the nearest proxy it hears is in that room too, for
 `zone_agree_secs` (4 s). The fix wanders 2-3 m and the nearest proxy flips

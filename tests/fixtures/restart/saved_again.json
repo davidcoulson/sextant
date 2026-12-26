@@ -1,0 +1,480 @@
+{
+ "doors": {
+  "in": {
+   "phone": [
+    "F",
+    "Dining",
+    1800000155.0
+   ],
+   "tag": [
+    "F",
+    "Dining",
+    1800000155.0
+   ]
+  },
+  "out": {},
+  "seen": {
+   "binary_sensor.dining_door": [
+    "off",
+    1800000155.0,
+    true
+   ]
+  }
+ },
+ "people": {
+  "person.robin": {
+   "arrived": 1800000005.0,
+   "departed": null,
+   "via": "ble"
+  },
+  "person.sam": {
+   "arrived": 1800000005.0,
+   "departed": null,
+   "via": "wifi"
+  }
+ },
+ "saved_at": 1800000360.0,
+ "things": {
+  "cat": {
+   "floor": {
+    "challenge": null,
+    "name": "Up",
+    "probs": {
+     "F": 0.45716458367066254,
+     "Up": 0.5428354163293374
+    },
+    "since": 1800000360.0
+   },
+   "kf": {
+    "P": [
+     [
+      22500.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      22500.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      10000.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      10000.0
+     ]
+    ],
+    "floor": "Up",
+    "ts": 1800000360.0,
+    "x": [
+     313.00000019813865,
+     706.9999992888669,
+     0.0,
+     0.0
+    ]
+   },
+   "last": {
+    "cords": [
+     313.00000019813865,
+     706.9999992888669
+    ],
+    "floor": "Up",
+    "spot": "unknown",
+    "updated": 1800000360.0,
+    "zone": "Bedroom"
+   },
+   "spot": {
+    "floor": "Up",
+    "pending": null,
+    "probs": {},
+    "probs_at": null,
+    "since": 1800000360.0,
+    "value": [
+     "unknown",
+     "Bedroom"
+    ],
+    "zone": "Bedroom"
+   },
+   "zone": {
+    "agree": null,
+    "away_since": null,
+    "born": 1800000360.0,
+    "challenge": null,
+    "clear": null,
+    "entering": false,
+    "floor": "Up",
+    "left_at": null,
+    "let_in": null,
+    "locked": false,
+    "moving_since": null,
+    "outvoted_since": null,
+    "park": null,
+    "park_away": null,
+    "probs": {
+     "Bedroom": 1.0
+    },
+    "probs_at": 1800000360.0,
+    "since": 1800000360.0,
+    "still_since": 1800000360.0,
+    "zone": "Bedroom"
+   }
+  },
+  "keys": {
+   "anchor": {
+    "floor": "F",
+    "since": 1800000025.0,
+    "slug": "r0",
+    "x": 0.0,
+    "y": 0.0
+   },
+   "floor": {
+    "challenge": null,
+    "name": "F",
+    "probs": {
+     "F": 0.7659347509526002,
+     "Up": 0.23406524904739978
+    },
+    "since": 1800000005.0
+   },
+   "kf": {
+    "P": [
+     [
+      2726.625410619325,
+      0.0,
+      35.208818443583894,
+      0.0
+     ],
+     [
+      0.0,
+      2726.625410619325,
+      0.0,
+      35.208818443583894
+     ],
+     [
+      35.20881844358391,
+      0.0,
+      0.9399351196398895,
+      0.0
+     ],
+     [
+      0.0,
+      35.20881844358391,
+      0.0,
+      0.9399351196398895
+     ]
+    ],
+    "floor": "F",
+    "ts": 1800000360.0,
+    "x": [
+     0.5084755977526769,
+     0.27879729005018883,
+     0.020120340765917715,
+     0.011031987582524392
+    ]
+   },
+   "last": {
+    "cords": [
+     0.5084755977526769,
+     0.27879729005018883
+    ],
+    "floor": "F",
+    "spot": "unknown",
+    "updated": 1800000360.0,
+    "zone": "Kitchen"
+   },
+   "spot": {
+    "floor": "F",
+    "pending": null,
+    "probs": {},
+    "probs_at": null,
+    "since": 1800000005.0,
+    "value": [
+     "unknown",
+     "Kitchen"
+    ],
+    "zone": "Kitchen"
+   },
+   "zone": {
+    "agree": null,
+    "away_since": null,
+    "born": 1800000005.0,
+    "challenge": null,
+    "clear": null,
+    "entering": false,
+    "floor": "F",
+    "left_at": null,
+    "let_in": null,
+    "locked": false,
+    "moving_since": null,
+    "outvoted_since": null,
+    "park": null,
+    "park_away": null,
+    "probs": {
+     "Kitchen": 1.0
+    },
+    "probs_at": 1800000360.0,
+    "since": 1800000005.0,
+    "still_since": null,
+    "zone": "Kitchen"
+   }
+  },
+  "phone": {
+   "arrived": {
+    "away_since": null,
+    "first_seen": 1800000265.0,
+    "floor": "F",
+    "provisional": false,
+    "since": 1800000265.0,
+    "x": 9.166048039883004,
+    "y": 3.000000004897862
+   },
+   "floor": {
+    "challenge": null,
+    "name": "F",
+    "probs": {
+     "F": 0.614270470788432,
+     "Up": 0.38572952921156806
+    },
+    "since": 1800000005.0
+   },
+   "kf": {
+    "P": [
+     [
+      2726.625410619325,
+      0.0,
+      35.208818443583894,
+      0.0
+     ],
+     [
+      0.0,
+      2726.625410619325,
+      0.0,
+      35.208818443583894
+     ],
+     [
+      35.20881844358391,
+      0.0,
+      0.9399351196398895,
+      0.0
+     ],
+     [
+      0.0,
+      35.20881844358391,
+      0.0,
+      0.9399351196398895
+     ]
+    ],
+    "floor": "F",
+    "ts": 1800000360.0,
+    "x": [
+     777.2175835176054,
+     299.99995844547607,
+     -0.9014871522345483,
+     4.813907280724158e-07
+    ]
+   },
+   "last": {
+    "cords": [
+     777.2175835176054,
+     299.99995844547607
+    ],
+    "floor": "F",
+    "spot": "unknown",
+    "updated": 1800000360.0,
+    "zone": "Dining"
+   },
+   "spot": {
+    "floor": "F",
+    "pending": null,
+    "probs": {},
+    "probs_at": null,
+    "since": 1800000105.0,
+    "value": [
+     "unknown",
+     "Dining"
+    ],
+    "zone": "Dining"
+   },
+   "zone": {
+    "agree": null,
+    "away_since": null,
+    "born": 1800000005.0,
+    "challenge": null,
+    "clear": null,
+    "entering": false,
+    "floor": "F",
+    "left_at": null,
+    "let_in": null,
+    "locked": true,
+    "moving_since": null,
+    "outvoted_since": null,
+    "park": [
+     797.236,
+     300.0
+    ],
+    "park_away": null,
+    "probs": {
+     "Dining": 1.0
+    },
+    "probs_at": 1800000360.0,
+    "since": 1800000105.0,
+    "still_since": 1800000110.0,
+    "zone": "Dining"
+   }
+  },
+  "tag": {
+   "floor": {
+    "challenge": null,
+    "name": "F",
+    "probs": {
+     "F": 0.544643017871392,
+     "Up": 0.455356982128608
+    },
+    "since": 1800000005.0
+   },
+   "kf": {
+    "P": [
+     [
+      2726.625410619325,
+      0.0,
+      35.208818443583894,
+      0.0
+     ],
+     [
+      0.0,
+      2726.625410619325,
+      0.0,
+      35.208818443583894
+     ],
+     [
+      35.20881844358391,
+      0.0,
+      0.9399351196398895,
+      0.0
+     ],
+     [
+      0.0,
+      35.20881844358391,
+      0.0,
+      0.9399351196398895
+     ]
+    ],
+    "floor": "F",
+    "ts": 1800000360.0,
+    "x": [
+     800.0,
+     600.0,
+     0.0,
+     0.0
+    ]
+   },
+   "last": {
+    "cords": [
+     800.0,
+     600.0
+    ],
+    "floor": "F",
+    "spot": "unknown",
+    "updated": 1800000360.0,
+    "zone": "Dining"
+   },
+   "spot": {
+    "floor": "F",
+    "pending": null,
+    "probs": {},
+    "probs_at": null,
+    "since": 1800000005.0,
+    "value": [
+     "unknown",
+     "Dining"
+    ],
+    "zone": "Dining"
+   },
+   "zone": {
+    "agree": null,
+    "away_since": null,
+    "born": 1800000005.0,
+    "challenge": null,
+    "clear": null,
+    "entering": false,
+    "floor": "F",
+    "left_at": null,
+    "let_in": null,
+    "locked": true,
+    "moving_since": null,
+    "outvoted_since": null,
+    "park": [
+     800.0,
+     600.0
+    ],
+    "park_away": null,
+    "probs": {
+     "Dining": 1.0
+    },
+    "probs_at": 1800000360.0,
+    "since": 1800000005.0,
+    "still_since": 1800000005.0,
+    "zone": "Dining"
+   }
+  }
+ },
+ "wifi": {
+  "aps": {
+   "02:00:00:00:02:01": {
+    "floors": {
+     "F": 60.0
+    },
+    "rooms": {
+     "Dining": 40.0,
+     "Kitchen": 20.0
+    }
+   }
+  },
+  "clients": {
+   "device_tracker.robins_phone_wifi": {
+    "mac": "02:00:00:00:01:01"
+   },
+   "device_tracker.sams_phone_wifi": {
+    "mac": "02:00:00:00:01:02"
+   }
+  },
+  "matches": {
+   "device_tracker.robins_phone_wifi": {
+    "person.robin": {
+     "agree": 60.0,
+     "cycles": 60.0,
+     "seen": 1800000360.0
+    },
+    "person.sam": {
+     "agree": 0.0,
+     "cycles": 60.0,
+     "seen": 1800000360.0
+    }
+   },
+   "device_tracker.sams_phone_wifi": {
+    "person.robin": {
+     "agree": 60.0,
+     "cycles": 60.0,
+     "seen": 1800000360.0
+    },
+    "person.sam": {
+     "agree": 0.0,
+     "cycles": 60.0,
+     "seen": 1800000360.0
+    }
+   }
+  },
+  "names": {
+   "device_tracker.robins_phone_wifi": "Robin's phone",
+   "device_tracker.sams_phone_wifi": "device_tracker.sams_phone_wifi"
+  }
+ }
+}

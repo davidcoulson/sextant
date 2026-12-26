@@ -27,7 +27,7 @@ from importlib import import_module
 import voluptuous as vol
 from homeassistant.components import websocket_api
 
-from . import api, bermuda_source, kpi, layout_check
+from . import api, bermuda_source, kpi, layout_check, world
 from . import history as history_mod
 from .const import PROBE_BEACON_UUID
 from . import fingerprint as fingerprint_mod
@@ -129,6 +129,23 @@ def code_signature() -> str | None:
         return None
 
 
+@world.reads("registry.device_name")
+def _typed_device_name(hass, thing):
+    """The name a person gave a thing's device in Home Assistant, or None.
+
+    Only a name the user typed counts here: the registry's own name is Sextant's
+    "<slug>" device or Bermuda's, which the tracked list already gives in a nicer form."""
+    from homeassistant.helpers import device_registry as dr, entity_registry as er  # noqa: PLC0415
+
+    ent_reg, dev_reg = er.async_get(hass), dr.async_get(hass)
+    for entity_id in (f"sensor.{thing}_sextant_room", f"sensor.{thing}_area", f"device_tracker.{thing}"):
+        entry = ent_reg.async_get(entity_id)
+        device = dev_reg.async_get(entry.device_id) if entry and entry.device_id else None
+        if device is not None and device.name_by_user:
+            return device.name_by_user
+    return None
+
+
 def _thing_names(hass, entities, layout=None) -> dict:
     """{slug: display name} for the tracked entities.
 
@@ -142,21 +159,11 @@ def _thing_names(hass, entities, layout=None) -> dict:
         if slug and name:
             names[slug] = _tidy_device_name(name)
     try:
-        from homeassistant.helpers import device_registry as dr, entity_registry as er  # noqa: PLC0415
-
-        ent_reg, dev_reg = er.async_get(hass), dr.async_get(hass)
         for ent in entities:
-            # Only a name the user typed counts here: the registry's own name
-            # is Sextant's "<slug>" device or Bermuda's, which the
-            # tracked list already gave us in a nicer form.
-            for entity_id in (f"sensor.{ent}_sextant_room", f"sensor.{ent}_area", f"device_tracker.{ent}"):
-                entry = ent_reg.async_get(entity_id)
-                device = dev_reg.async_get(entry.device_id) if entry and entry.device_id else None
-                if device is not None and device.name_by_user:
-                    # A rename in HA wins, minus the integration prefix HA's
-                    # own rename dialog pre-fills ("Private BLE Device ...").
-                    names[ent] = _tidy_device_name(device.name_by_user)
-                    break
+            if typed := _typed_device_name(hass, ent):
+                # A rename in HA wins, minus the integration prefix HA's
+                # own rename dialog pre-fills ("Private BLE Device ...").
+                names[ent] = _tidy_device_name(typed)
     except Exception:  # noqa: BLE001 - no registries (tests), Bermuda's names stand
         pass
     overrides = layout.get("thing_names") if isinstance(layout, dict) else None
