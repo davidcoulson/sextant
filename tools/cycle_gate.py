@@ -46,7 +46,8 @@ A pattern is a whole key, where * stands for any text; its kind is written out. 
 A pattern that excused nothing in any of the recordings fails: take it out of the command.
 
 The outputs hold where real people were. The screen gets each differing line's tick, kind and entity domain or reader;
-the lines themselves only with --show-values. The outputs are deleted at the end unless --out names a folder for them.
+the lines themselves only with --show-values. The outputs are deleted at the end unless --out names a folder for them: one that
+holds none of their names, for the gate replaces and deletes nothing there.
 
 Exit 0: nothing differs. 1: something published differs, an engine error or an absent tick on either side, or (when nothing
 else is wrong) a pattern is unused. 2: this checkout has questions the base does not, and all else is well. 4: no
@@ -63,6 +64,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -336,21 +338,31 @@ def _groups(saved: dict) -> dict:
     return dict(groups)
 
 
+def _lost(damage) -> str:
+    """Why `damage` lines leave nothing to decide by, or nothing if they are only of the recording's end."""
+    lost = [line for line in damage if not line["last"]]
+    return "the recording is " + " ".join(map(damaged, lost)) if lost else ""
+
+
 def _saved_by(recording: str, code, restart: int, work: str) -> tuple:
-    """What the base has saved before tick `restart`: its folder, and what to say of it with the verdict. The folder is in
-    `work`, wherever the outputs go: nobody asked to keep it."""
+    """What the base has saved before tick `restart`: its folder, what to say of it with the verdict, and its `damage` lines,
+    for an answer that is damaged shows only to a run that asks for it. The folder is in `work`, wherever the outputs go:
+    nobody asked to keep it."""
     folder = tempfile.mkdtemp(prefix="restart_", dir=work)
     stores = os.path.join(folder, "stores")
     ((played, ended),) = _run([("base up to the restart", code, os.path.join(folder, "before.jsonl"),
                                 [recording, "--ticks", str(restart - 1), "--dump-stores", stores])], work)
     if int(played) < restart - 1:
         raise Refused(f"--restart-at {restart}: the recording ends before that")
+    with open(os.path.join(folder, "before.jsonl"), encoding="utf-8") as f:
+        damage = [line for line in map(json.loads, f) if line["k"] == "damage"]
     state = Path(stores, f"{STORES['store.runtime']}.json")
+    lost = _lost(damage)   # it may be why nothing was saved
     if not state.exists():
-        raise Refused(f"--restart-at {restart}: the base had saved no state by then, so there is nothing to restore")
+        raise Refused(lost or f"--restart-at {restart}: the base had saved no state by then, so there is nothing to restore")
     saved = json.loads(state.read_text(encoding="utf-8"))
     if not saved["things"]:
-        raise Refused(f"--restart-at {restart}: what the base had saved by then holds no things, so there is nothing to restore")
+        raise Refused(lost or f"--restart-at {restart}: what the base had saved by then holds no things, so there is nothing to restore")
     groups = sorted(_groups(saved).items())
     said = [f"SAVED by the base before tick {restart}, entries by group: " + ", ".join(f"{name} {n}" for name, n in groups if n)
             + ". Any other group is not tested."]
@@ -359,13 +371,37 @@ def _saved_by(recording: str, code, restart: int, work: str) -> tuple:
     if ended == 3:
         said.append(f"ENGINE ERRORS in the base's run up to tick {restart}, or ticks its code does not have: "
                     "it may have saved less than it should, and both sides restored that.")
-    return stores, said
+    return stores, said, damage
 
 
-def _run_both(recording: str, codes, options, folder: str, work: str) -> list:
-    """Play the recording on both sides, and give back the two outputs."""
+def _export(paths, folder: str) -> None:
+    """Copy each of `paths` that is there into `folder`, never onto a file: another gate may be writing to it too, and
+    what it put there is its own. A file that fails is named and the rest go on: what was found stands."""
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        kept = os.path.join(folder, os.path.basename(path))
+        try:
+            fd = os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as to, open(path, "rb") as f:
+                    shutil.copyfileobj(f, to)
+            except BaseException:   # also when stopped: part of a file would pass for one
+                os.unlink(kept)
+                raise
+        except OSError as err:
+            print(f"cycle_gate: --out: {os.path.basename(path)} could not be written ({type(err).__name__}); "
+                  "what is there by that name is not of this run", file=sys.stderr)
+
+
+def _outputs(recording: str, folder: str) -> list:
     name = Path(recording).resolve().name
-    outputs = [os.path.join(folder, f"{name}-{side}.jsonl") for side in SIDES]
+    return [os.path.join(folder, f"{name}-{side}.jsonl") for side in SIDES]
+
+
+def _run_both(recording: str, codes, options, work: str) -> list:
+    """Play the recording on both sides, and give back the two outputs."""
+    outputs = _outputs(recording, work)
     # Only the base has to get back all that was saved: a head that does not is what the comparison is to find.
     must = {"base": ["--must-restore"]} if "--stores" in options else {}
     played = _run([(side, code, out, [recording, *options, *must.get(side, [])]) for side, code, out in zip(SIDES, codes, outputs)], work)
@@ -379,20 +415,33 @@ def gate(args, work: str) -> int:
         raise Refused("--out: two recordings have the same name, and so would their outputs")
     if args.out and any(Path(args.out).resolve().is_relative_to(Path(recording).resolve()) for recording in args.recordings):
         raise Refused("--out is inside a recording")
-    folder = args.out or work
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    if args.out:
+        try:   # found out now, not after an hour of playing
+            os.makedirs(args.out, mode=0o700, exist_ok=True)
+            tempfile.TemporaryFile(dir=args.out).close()
+        except OSError as err:
+            raise Refused(f"--out cannot be written ({type(err).__name__})") from None
+        if held := [os.path.basename(path) for recording in args.recordings for out in _outputs(recording, args.out)
+                    for path in (out, f"{out}.screen") if os.path.lexists(path)]:
+            raise Refused(f"--out already holds {', '.join(held)}: give another folder")
     codes = [None if args.self else _base_code(args.base, work), None]
     options = [] if args.ticks is None else ["--ticks", str(args.ticks)]
     results, excused, left_out, beside = set(), Counter(), 0, []
     for recording in args.recordings:
         print(f"== {recording}", flush=True)
-        restart, saved = [], []
+        restart, saved, damage = [], [], []
         if args.restart_at is not None:
-            stores, saved = _saved_by(recording, codes[0], args.restart_at, work)
+            stores, saved, damage = _saved_by(recording, codes[0], args.restart_at, work)
             restart = ["--stores", stores, "--from", str(args.restart_at)]
-        found = Comparison(_run_both(recording, codes, [*options, *restart], folder, work), args.allow, strict=args.self)
-        if lost := [line for line in found.damage.values() if not line["last"]]:
-            raise Refused("the recording is " + " ".join(map(damaged, lost)))
+        try:
+            outputs = _run_both(recording, codes, [*options, *restart], work)
+        finally:   # also with no verdict, or when stopped: they are what one looks at then
+            if args.out:
+                _export([path for out in _outputs(recording, work) for path in (out, f"{out}.screen")], args.out)
+        found = Comparison(outputs, args.allow, strict=args.self)
+        found.damage.update((line["what"], line) for line in damage)
+        if lost := _lost(found.damage.values()):
+            raise Refused(lost)
         if not (found.kinds.keys() | found.left_out.keys()) - {*QUESTIONS, "unknown"}:
             raise Refused("neither run published anything: nothing was compared")
         print("\n".join(found.text(args.show_values)), flush=True)
@@ -422,7 +471,7 @@ def main() -> int:
     parser.add_argument("--ticks", type=int, help="stop both runs after this many ticks and pushes")
     parser.add_argument("--restart-at", type=int, metavar="N", help="compare what both sides make of a restart at this tick, from what the base had saved")
     parser.add_argument("--show-values", action="store_true", help="print the differing lines whole: they say where people were")
-    parser.add_argument("--out", metavar="folder", help="keep the outputs here, as <recording>-base.jsonl and -head.jsonl, with what each run said (.screen)")
+    parser.add_argument("--out", metavar="folder", help="keep the outputs here, as <recording>-base.jsonl and -head.jsonl, with what each run said (.screen); the folder may hold none of those names yet")
     args = parser.parse_args()
     if args.self and args.allow:
         parser.error("--self excuses nothing: leave out --allow")

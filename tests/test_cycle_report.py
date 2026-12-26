@@ -4,6 +4,7 @@ The scripted house publishes no `pub` states (the stand-in fires no state_change
 recording made through the real Recording, and the run's side is written by hand. What the runner itself writes
 (misses, untapped) is reported from a real run of the scripted house."""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 
 from sextant import cycle_log, election_log
 from test_cycle_run import DOOR, RESTART, _rewritten, dumped, played, recorded, run_recording  # noqa: F401 - dumped, played and recorded are fixtures
+import cycle_report  # isort: skip - tools/ is on the path from test_cycle_run on
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -345,6 +347,41 @@ def test_a_fix_the_run_has_a_tick_before_the_house_is_known_once_the_house_says_
                         *(_said(n, tracker, latitude=1.0, longitude=2.0, location_accuracy=10, location_name=None) for n in (3, 9)), END]))
     assert out["entities"]["unplaced"] == {"device_tracker": 1} and out["entities"]["all"]["alike"] == out["entities"]["all"]["of"] == 4
     assert (out["lag"]["all"]["cycles"], out["lag"]["all"]["house_alone"]) == ({"-1": 1}, 0)
+
+
+@pytest.mark.parametrize("published, unplaced", [(0, 3), (1, 4)], ids=["at once", "once the house says it"])
+def test_a_name_the_house_takes_back_later_counts_as_unplaced_from_then_on(tmp_path, published, unplaced):
+    tracker, at = "device_tracker.robin_sextant", {"latitude": 1.0, "longitude": 2.0, "gps_accuracy": 10}
+    said = _said(1, tracker, latitude=1.0, longitude=2.0, location_accuracy=10, location_name=None)
+    on = {"k": "miss", "i": 9, "n": "zones", "a": []}   # the run goes on to the recording's end
+    states = {0: {tracker: "unknown"}, 2: {tracker: ("Work", at)}}
+    states[published] = {tracker: ("home", at)}
+    out = _json(*_pair(tmp_path, states, [said, on, END]))
+    assert out["entities"]["unplaced"] == {"device_tracker": unplaced}
+    # A state the run writes afterwards is compared again.
+    out = _json(*_pair(tmp_path / "again", states, [said, _said(9, tracker, location_name="Work"), END]))
+    assert out["entities"]["unplaced"] == {"device_tracker": unplaced - 1}
+
+
+def test_a_removed_entity_is_no_longer_where_the_fix_had_it(tmp_path):
+    tracker, at = "device_tracker.robin_sextant", {"latitude": 1.0, "longitude": 2.0, "gps_accuracy": 10}
+    lines = [_said(1, tracker, latitude=1.0, longitude=2.0, location_accuracy=10, location_name=None),
+             {"k": "entity", "i": 3, "op": "remove", "e": tracker}, {"k": "miss", "i": 9, "n": "zones", "a": []}, END]
+    out = _json(*_pair(tmp_path, {0: {tracker: ("home", at)}, 2: {tracker: ("Work", at)}}, lines))
+    assert out["entities"]["unplaced"] == {}
+
+
+def test_the_run_is_read_from_one_file_whatever_takes_its_place_meanwhile(tmp_path, monkeypatch):
+    lines = [_said(1, ROOM, state="Kitchen"), {"k": "miss", "i": 9, "n": "zones", "a": []}, END]
+    recording, run = _pair(tmp_path, {0: {ROOM: "Kitchen"}}, lines)
+    compare = cycle_report._compare
+
+    def replaced(*args):
+        (tmp_path / "other").write_text(json.dumps(_said(1, ROOM, state="Hall")) + "\n")
+        os.replace(tmp_path / "other", run)
+        return compare(*args)
+    monkeypatch.setattr(cycle_report, "_compare", replaced)
+    assert cycle_report.report(str(recording), str(run))["things"]["room"]["alike"] == 5
 
 
 def test_a_tracker_that_says_its_zones_has_a_state_whatever_its_coordinates(tmp_path):

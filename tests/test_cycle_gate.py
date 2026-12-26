@@ -358,11 +358,14 @@ def test_only_the_runner_s_own_line_is_an_absent_tick(tmp_path):
         assert found.code() == 1 and found.excused == {"absent *": [0, 0]} and found.errors
 
 
-def test_both_runs_go_at_once_and_one_that_fails_stops_the_other(versions, recorded):  # noqa: F811
-    began = time.monotonic()
-    done = versions(base="\n__import__('time').sleep(100)\n", head="\nraise SystemExit(7)\n")(recorded[0])
+def test_both_runs_go_at_once_and_one_that_fails_stops_the_other(versions, recorded, tmp_path):  # noqa: F811
+    # The head fails only once the base is under way, and the base never ends by itself: were they not at once, or the
+    # base not stopped, the gate would not come back (_python's timeout is against that alone).
+    under_way = str(tmp_path / "under_way")
+    base = f"\nopen({under_way!r}, 'w').close()\nwhile True: __import__('time').sleep(1)\n"
+    head = f"\nwhile not __import__('os').path.exists({under_way!r}): __import__('time').sleep(0.05)\nraise SystemExit(7)\n"
+    done = versions(base=base, head=head)(recorded[0])
     assert done.returncode == 4 and "the head run failed (exit 7)" in done.stderr, done.stdout + done.stderr
-    assert time.monotonic() - began < 60
 
 
 @pytest.mark.parametrize("how, args, running_when", [
@@ -380,6 +383,64 @@ def test_a_gate_that_is_stopped_takes_its_runs_and_their_files_with_it(versions,
     assert list(gate.work.glob(running_when))
     running.send_signal(how)
     assert running.wait(30) == 128 + how and not list(gate.work.iterdir())
+
+
+def test_out_gets_the_outputs_only_from_the_gate_s_own_folder_also_when_it_is_stopped(versions, recorded, tmp_path):  # noqa: F811
+    # Two gates may have one --out: what a run writes and what is compared are each gate's own.
+    gate, kept = versions(base="\n__import__('time').sleep(100)\n"), tmp_path / "kept"
+    running = subprocess.Popen([sys.executable, gate.repo / "tools" / "cycle_gate.py", "--base", "HEAD", recorded[0], "--out", kept],
+                               env={**os.environ, "TMPDIR": str(gate.work)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ended = time.monotonic() + 60
+    while not list(gate.work.glob("*/*-head.jsonl")) and time.monotonic() < ended:
+        time.sleep(0.05)
+    assert list(gate.work.glob("*/*-head.jsonl")) and not list(kept.iterdir())
+    running.send_signal(signal.SIGTERM)
+    assert running.wait(30) == 128 + signal.SIGTERM and not list(gate.work.iterdir())
+    name = recorded[0].name
+    assert {f"{name}-head.jsonl", f"{name}-head.jsonl.screen", f"{name}-base.jsonl.screen"} <= {path.name for path in kept.iterdir()}
+    assert {stat.S_IMODE(path.stat().st_mode) for path in kept.iterdir()} == {0o600}
+
+
+def test_an_out_that_cannot_be_written_is_refused_before_anything_is_played(versions, recorded, tmp_path):  # noqa: F811
+    kept = tmp_path / "kept"
+    kept.mkdir(mode=0o500)
+    done = versions()(recorded[0], "--out", kept)
+    assert done.returncode == 4 and "--out cannot be written" in done.stderr and "base" not in done.stdout, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("held", ["base.jsonl", "base.jsonl.screen", "head.jsonl", "head.jsonl.screen"])
+def test_an_out_that_holds_a_name_of_this_gate_is_refused_before_anything_is_played(versions, recorded, tmp_path, held):  # noqa: F811
+    other = shutil.copytree(recorded[0], tmp_path / "other")
+    kept, name = tmp_path / "kept", f"other-{held}"   # of the second recording
+    kept.mkdir()
+    (kept / name).write_text("of another gate")
+    done = versions()(recorded[0], other, "--out", kept)
+    assert done.returncode == 4 and f"--out already holds {name}: give another folder" in done.stderr, done.stdout + done.stderr
+    assert "base" not in done.stdout and str(kept) not in done.stderr
+    assert [path.name for path in kept.iterdir()] == [name] and (kept / name).read_text() == "of another gate"
+
+
+@pytest.mark.parametrize("more, code, why", [("", 0, ""), ("\nraise SystemExit(7)\n", 4, "the head run failed (exit 7)")], ids=["verdict", "refusal"])
+def test_a_file_another_gate_put_in_out_meanwhile_is_left_to_it(versions, recorded, tmp_path, more, code, why):  # noqa: F811
+    kept, name = tmp_path / "kept", recorded[0].name
+    theirs = [kept / f"{name}-base.jsonl", kept / f"{name}-head.jsonl.screen"]
+    first = "".join(f"\nopen({str(path)!r}, 'w').write('theirs')" for path in theirs)
+    done = versions(head=first + more)(recorded[0], "--ticks", 12, "--out", kept)
+    assert done.returncode == code and why in done.stderr, done.stdout + done.stderr
+    for path in theirs:
+        assert path.read_text() == "theirs" and f"{path.name} could not be written" in done.stderr
+    assert str(kept) not in done.stderr and (kept / f"{name}-base.jsonl.screen").exists()
+
+
+def test_a_copy_that_fails_half_way_leaves_no_part_of_it(tmp_path, monkeypatch, capsys):
+    def half(f, to):
+        to.write(f.read(2))
+        raise OSError(28, "full")
+    (tmp_path / "kept").mkdir()
+    (tmp_path / "out").write_text("output")
+    monkeypatch.setattr(cycle_gate.shutil, "copyfileobj", half)
+    cycle_gate._export([str(tmp_path / "out")], str(tmp_path / "kept"))
+    assert not list((tmp_path / "kept").iterdir()) and "out could not be written" in capsys.readouterr().err
 
 
 def test_two_recordings_in_one_command(versions, recorded, tmp_path):  # noqa: F811
@@ -419,11 +480,10 @@ def test_the_kept_outputs_of_two_recordings_need_two_names(versions, recorded, t
 @pytest.mark.parametrize("there", [False, True])
 def test_ticks_and_out(versions, recorded, tmp_path, there):  # noqa: F811
     names = [f"{recorded[0].name}-{side}.jsonl{screen}" for side in ("base", "head") for screen in ("", ".screen")]
-    if there:   # the folder and the files of an earlier time, open to all
+    if there:   # a folder of the user's own, with something else in it
         (tmp_path / "kept").mkdir()
-        for name in names:
-            (tmp_path / "kept" / name).write_text("earlier")
-            (tmp_path / "kept" / name).chmod(0o644)
+        (tmp_path / "kept" / "notes").touch(mode=0o600)
+        names.append("notes")
     umask = os.umask(0)
     try:
         done = versions()(recorded[0], "--ticks", "12", "--out", tmp_path / "kept")
@@ -681,3 +741,29 @@ def test_an_engine_error_before_the_restart_is_said_with_the_verdict(versions, r
     done = versions(base=early)(recorded[0], "--restart-at", 40, "--ticks", 41)
     assert done.returncode == 0, done.stdout + done.stderr
     assert "ENGINE ERRORS in the base's run up to tick 40" in done.stdout and "Robin" not in done.stdout + done.stderr
+
+
+def _damaged_before_the_restart(recorded, tmp_path):
+    """A copy of the recording with one damaged answer that only a run up to a restart at 40 asks for."""
+    recording = shutil.copytree(recorded[0], tmp_path / "rec")
+    (path,) = recording.glob("*.jsonl.*")
+    texts = unpacked(path).splitlines(keepends=True)
+    lines = [json.loads(text) for text in texts]
+    reads = {}   # name and arguments -> where its answers are
+    for at, line in enumerate(lines):
+        if line["k"] == "read":
+            reads.setdefault((line["n"], json.dumps(line["a"])), []).append(at)
+    # An answer of the first cycles that a later one takes the place of long before the restart.
+    broken = next(at for of_one in reads.values() for at, after in zip(of_one, of_one[1:])
+                  if lines[at]["n"] == "bermuda.async_get_readings" and 4 < (lines[at]["i"] or 0) < 20 and lines[after]["v"] != {"same": True})
+    texts[broken] = texts[broken].replace('"v":{', '"v":{{', 1)
+    path.write_bytes((cycle_log.zstd if path.suffix == ".zst" else gzip).compress("".join(texts).encode()))
+    return recording
+
+
+@pytest.mark.parametrize("saved", [True, False], ids=["and saved", "and saved nothing"])
+def test_damage_only_the_base_s_run_up_to_the_restart_comes_by_gives_no_verdict(versions, recorded, tmp_path, saved):  # noqa: F811
+    recording = _damaged_before_the_restart(recorded, tmp_path)
+    gate = versions() if saved else versions(base=_saves("out['things'] = {}"), module="runtime")
+    done = gate(recording, "--restart-at", 40, "--ticks", 50)
+    assert done.returncode == 4 and "the recording is DAMAGED: an answer of bermuda.async_get_readings" in done.stderr, done.stdout + done.stderr

@@ -472,7 +472,7 @@ def test_stop_closes_the_recording_without_a_reload(tmp_path, monkeypatch, bermu
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("waiting_for", ["window", "header"])
+@pytest.mark.parametrize("waiting_for", ["window", "readers", "header"])
 def test_a_stop_while_the_recording_is_opening_leaves_nothing_recording(tmp_path, monkeypatch, bermuda, waiting_for):
     async def scenario():
         hass, call, _reloads = await _service(tmp_path, monkeypatch)
@@ -493,8 +493,10 @@ def test_a_stop_while_the_recording_is_opening_leaves_nothing_recording(tmp_path
             return answer
 
         monkeypatch.setattr(cycle_recorder.Store, "async_load", slow_load)
-        if waiting_for == "header":
-            hass.async_add_executor_job = lambda fn, *args: held(executor(fn, *args))
+        attached, record = [], world.record
+        monkeypatch.setattr(world, "record", lambda sink: (attached.append(sink), record(sink)))
+        job = {"readers": "_readers", "header": "_create"}.get(waiting_for)
+        hass.async_add_executor_job = lambda fn, *args: held(executor(fn, *args)) if fn.__name__ == job else executor(fn, *args)
         opening = asyncio.create_task(cycle_recorder.async_open(hass, "1.2.3"))
         await reached.wait()
         stopping = asyncio.create_task(call(stop=True))   # it waits for the opening to notice it
@@ -502,6 +504,7 @@ def test_a_stop_while_the_recording_is_opening_leaves_nothing_recording(tmp_path
         gate.set()
         await opening
         await stopping
+        assert attached == []   # not even until the queued stop got the lock
         assert world.mode == "off" and cycle_recorder.DATA not in hass.data and hass.bus.listeners == []
         assert not hass._store_backing[_WINDOW]
         # And the stop is spent: the next start records.
@@ -1706,3 +1709,19 @@ def test_an_id_the_recorder_learns_has_an_unchanged_state_recorded_again(tmp_pat
         await recorder.async_close()
 
     asyncio.run(go())
+
+
+def test_the_readers_are_imported_off_the_loop(tmp_path, bermuda, monkeypatch):
+    """Their modules may be read from disk then: in Home Assistant's own start the platforms are not loaded yet."""
+    asked, readers = [], cycle_recorder._readers
+    monkeypatch.setattr(cycle_recorder, "_readers", lambda: asked.append(threading.current_thread()) or readers())
+
+    async def main():
+        hass = _wire(make_hass(tmp_path))
+        hass.async_add_executor_job = lambda fn, *args: hass.loop.run_in_executor(None, fn, *args)
+        hass._store_backing[_WINDOW] = {"until": time.time() + 3600, "max_mb": 100}
+        await cycle_recorder.async_open(hass, "1.2.3")
+        assert len(asked) == 1 and asked[0] is not threading.main_thread()
+        await cycle_recorder.async_close(hass)
+
+    asyncio.run(main())

@@ -261,12 +261,18 @@ def _load_engine(code: str | None, lines) -> None:
         if not (Path(code) / "sextant" / "__init__.py").is_file():
             raise Refused(f"--code {code}: no sextant package in it")
         sys.path.insert(0, str(Path(code).resolve()))   # before this checkout's, which conftest has put there
-    engine = importlib.import_module("sextant")
-    for found in pkgutil.iter_modules(engine.__path__):   # all of them now: the clock is to stand in each from the first tick
-        try:
-            importlib.import_module(f"sextant.{found.name}")
-        except Exception as err:  # noqa: BLE001 - its text may be anything
-            lines({"k": "error", "where": f"import {found.name}", "what": type(err).__name__})
+    # Compiled from the source as it is now: bytecode beside it may be of an edit of the same size in the same second.
+    # Nothing can lie under the null device, so none is read, and none is written.
+    kept, sys.pycache_prefix = sys.pycache_prefix, os.devnull
+    try:
+        engine = importlib.import_module("sextant")
+        for found in pkgutil.iter_modules(engine.__path__):   # all of them now: the clock is to stand in each from the first tick
+            try:
+                importlib.import_module(f"sextant.{found.name}")
+            except Exception as err:  # noqa: BLE001 - its text may be anything
+                lines({"k": "error", "where": f"import {found.name}", "what": type(err).__name__})
+    finally:
+        sys.pycache_prefix = kept
     if "sextant.world" not in sys.modules:
         raise Refused("this code has no world.py: it cannot be replayed")
 

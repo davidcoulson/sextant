@@ -58,25 +58,23 @@ def _is_set(value) -> str:
 RULES = {"estimator": str, "activity": str, "zone_locked": str, "closed": _is_set, "anchor": _is_set, "cross": _is_set}
 
 
-def _run_lines(path: str):
-    """The lines of a run's output, without the half line a killed run ends in."""
-    with open(path, encoding="utf-8") as f:
-        for text in f:
-            try:
-                line = json.loads(text)
-            except ValueError:
-                if text.endswith("\n"):
-                    raise
-                return
-            yield line
+def _run_lines(f):
+    """The lines of a run's output, open, from its start, without the half line a killed run ends in."""
+    f.seek(0)
+    for text in f:
+        try:
+            line = json.loads(text)
+        except ValueError:
+            if text.endswith("\n"):
+                raise
+            return
+        yield line
 
 
-def _cut(path: str) -> bool:
+def _cut(f) -> bool:
     """Whether the output ends in the middle of a line."""
-    with open(path, "rb") as f:
-        size = f.seek(0, os.SEEK_END)
-        f.seek(max(0, size - 1))
-        return f.read() not in (b"", b"\n")
+    size = os.fstat(f.fileno()).st_size
+    return os.pread(f.fileno(), 1, max(0, size - 1)) not in (b"", b"\n")
 
 
 def _state(line: dict):
@@ -149,7 +147,7 @@ class Side:
         self.states[entity] = state   # None: removed
 
 
-def _compare(reader, run: str, began: int, last: int, complete) -> dict:
+def _compare(reader, run, began: int, last: int, complete) -> dict:
     """Both files walked side by side, a line at a time, from the tick or push the run began at, counted from 1. Of a run not known to be complete the cycle its last line is in
     may lack others: that one is not compared."""
     lags = {kind: Lag() for kind in (*KINDS, "all")}
@@ -161,6 +159,7 @@ def _compare(reader, run: str, began: int, last: int, complete) -> dict:
     # Coordinates -> the state Home Assistant gave one of the house's trackers for them; themselves when it gave two (the
     # engine can say "not_home" against the zones).
     placed, unplaced = {}, Counter()
+    behind = {}   # entity -> the fix its state in the run was made from, until the run writes another state
     fixes = {}   # entity -> the run's fix that the house has not had yet, the state before it, and its cycle and time
 
     def changed(side):
@@ -185,12 +184,14 @@ def _compare(reader, run: str, began: int, last: int, complete) -> dict:
                 ours.states.pop(held.get("e"), None)
             if held["k"] == "state":
                 state = _state(held)
+                behind[held["e"]] = state if isinstance(state, tuple) else None
                 state = placed.get(state, state)
                 if isinstance(state, tuple) and ours.states.get(held["e"]) != state:
                     fixes[held["e"]] = state, ours.states.get(held["e"], state), cycles, now[2]
                 ours.says(held["e"], state)
             elif held["k"] == "entity" and held["op"] == "remove":
                 ours.says(held["e"], None)
+                behind.pop(held["e"], None)
             elif held["k"] in unanswered:
                 asks, questions, in_ticks = unanswered[held["k"]][held["n"]]
                 asks.append(held.get("asks"))
@@ -203,7 +204,8 @@ def _compare(reader, run: str, began: int, last: int, complete) -> dict:
         compared += 1
         for entity, state in house.states.items():
             said = ours.states.get(entity)
-            if isinstance(said, tuple):
+            # A fix the house has since given two states for says nothing, though it was given one of them here.
+            if isinstance(said, tuple) or isinstance(placed.get(behind.get(entity)), tuple):
                 unplaced[entity] += 1
             elif state is not None or said is not None:
                 counts, alike = score[entity], said == state
@@ -325,6 +327,12 @@ def report(recording: str, run: str, kept: str | None = None, ids: bool = False)
     if not os.path.isfile(run):
         raise Refused("the second argument is not a file")
     reader = _own_cycle_log().Reader(recording)
+    # One open file for every read of it: another run may take its place meanwhile.
+    with open(run, encoding="utf-8") as f:
+        return _report(reader, f, kept, ids)
+
+
+def _report(reader, run, kept: str | None, ids: bool) -> dict:
     began, last, errors, unknown, asked, counted = 1, 0, Counter(), {}, set(), {}
     damage = reader.damage()
     for line in _run_lines(run):
