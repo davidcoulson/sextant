@@ -396,6 +396,18 @@ def test_the_core_no_longer_creates_either_toybox_sensor_and_never_deletes_its_r
     assert all(reg.entities.get(e.entity_id) is e for e in (renamed, blocked, theirs))
 
 
+def test_a_toybox_sensor_stays_renamed_while_a_state_without_an_entry_has_its_fixed_id(tmp_path, monkeypatch):
+    hass = _hass(tmp_path, tracked={"cat"})
+    _patch_bermuda(monkeypatch, hass)
+    reg = er.async_get(hass)
+    renamed = reg.add("sensor.my_cats", unique_id="sextant_cat_activity")
+    reg.states["sensor.sextant_cat_activity"] = {}
+    added, add = _added()
+    run(sn.async_setup_entry(hass, None, add))
+    assert reg.async_get("sensor.my_cats") is renamed and reg.async_get("sensor.sextant_cat_activity") is None
+    assert GLOBAL_ENTITY_IDS <= {e.entity_id for e in added}, "and the setup goes on"
+
+
 def test_the_legacy_clean_up_takes_only_the_core_s_own_old_entries(tmp_path, monkeypatch):
     """It goes by the entity id alone (sensor.<name>_<name>_sextant_room): one of the two sensors renamed to such an
     id, or another integration's entity, was deleted with them."""

@@ -157,6 +157,9 @@ class FakeEntityRegistry:
         self.entities.pop(entity_id, None)
 
     def async_update_entity(self, entity_id, new_unique_id=None, new_entity_id=None, **_kw):
+        # Taken by an entry, or by a state without one: Home Assistant refuses either.
+        if new_entity_id and new_entity_id != entity_id and (new_entity_id in self.entities or new_entity_id in self.states):
+            raise ValueError("Entity with this ID is already registered")
         entry = self.entities.pop(entity_id)
         if new_unique_id:
             entry.unique_id = new_unique_id
