@@ -443,6 +443,22 @@ def test_a_copy_that_fails_half_way_leaves_no_part_of_it(tmp_path, monkeypatch, 
     assert not list((tmp_path / "kept").iterdir()) and "out could not be written" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("swap", [lambda kept, other: kept.symlink_to(other), lambda kept, other: kept.write_text("theirs")], ids=["link", "file"])
+def test_a_failed_copy_removes_only_the_file_it_made(tmp_path, monkeypatch, swap):
+    kept, other = tmp_path / "kept" / "out", tmp_path / "other"
+
+    def swapped(_f, _to):
+        kept.unlink()
+        swap(kept, other)
+        raise OSError(28, "full")
+    kept.parent.mkdir()
+    other.write_text("unrelated")
+    (tmp_path / "out").write_text("output")
+    monkeypatch.setattr(cycle_gate.shutil, "copyfileobj", swapped)
+    cycle_gate._export([str(tmp_path / "out")], str(kept.parent))
+    assert os.path.lexists(kept) and other.read_text() == "unrelated"
+
+
 def test_two_recordings_in_one_command(versions, recorded, tmp_path):  # noqa: F811
     other = shutil.copytree(recorded[0], tmp_path / "other")
     done = versions(head=_each_cycle("hass.states.get('sensor.x')"))(recorded[0], other)

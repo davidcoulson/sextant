@@ -58,6 +58,7 @@ Run it as the tests are run: Python 3.14, with requirements_test.txt.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import heapq
 import itertools
 import json
@@ -383,11 +384,14 @@ def _export(paths, folder: str) -> None:
         kept = os.path.join(folder, os.path.basename(path))
         try:
             fd = os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            mine = os.fstat(fd)
             try:
                 with os.fdopen(fd, "wb") as to, open(path, "rb") as f:
                     shutil.copyfileobj(f, to)
             except BaseException:   # also when stopped: part of a file would pass for one
-                os.unlink(kept)
+                with contextlib.suppress(OSError):   # the stop or failure is what has to go on
+                    if os.path.samestat(mine, os.lstat(kept)):   # not what someone has put at its name since
+                        os.unlink(kept)
                 raise
         except OSError as err:
             print(f"cycle_gate: --out: {os.path.basename(path)} could not be written ({type(err).__name__}); "
