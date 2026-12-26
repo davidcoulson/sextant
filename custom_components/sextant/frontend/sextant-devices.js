@@ -9,6 +9,11 @@
  * accessories (with a step-by-step add) and the Tiles' binding state.
  */
 import { LitElement, html, css, nothing } from "./lit.js";
+import * as lit from "./lit.js";
+import * as ui from "./sextant-ui.js";
+import { Sections, thingDraft, optionRows, saveSettings } from "./sextant-settings.js";
+import "./sextant-section-robots.js";
+import "./sextant-option-battery.js";
 import { pointInPolygon, thingColor } from "./sextant-map.js";
 import { PET_CLASSES, wifiPills } from "./sextant-groups.js";
 
@@ -55,10 +60,6 @@ class SextantDevices extends LitElement {
     _findmyWizard: { state: true },
     _addWizard: { state: true },
     _loaded: { state: true },
-    _robots: { state: true },
-    _robotFloor: { state: true },
-    _robotMap: { state: true },
-    _robotOverrides: { state: true },
   };
 
   constructor() {
@@ -85,15 +86,42 @@ class SextantDevices extends LitElement {
     this._addWizard = null;     // "Add a thing" chooser: {kind, irk, error}
     this._sort = null;          // the heard list's column sort, {key, dir}; null is most recently seen first
     this._pendingTrack = null;  // config_value just sent to Bermuda: open its dialog once it appears
+    this._sections = new Sections(() => this._sectionContext());
+    this._onAddons = () => this.requestUpdate();   // an add-on can arrive after the page is open
   }
 
   connectedCallback() {
     super.connectedCallback();
+    window.addEventListener("sextant-addons", this._onAddons);
+    this._sections.attach();
     this._refresh();
     this._timer = setInterval(() => this._refreshLight(), 15000);
   }
 
-  disconnectedCallback() { super.disconnectedCallback(); clearInterval(this._timer); this._setFindAt(""); }
+  disconnectedCallback() {
+    super.disconnectedCallback();
+    window.removeEventListener("sextant-addons", this._onAddons);
+    clearInterval(this._timer);
+    this._setFindAt("");
+    this._sections.stop();
+  }
+
+  _isAdmin() { return this.hass?.user?.is_admin !== false; }
+
+  /** What a thingsSections registration is made with. */
+  _sectionContext() {
+    const page = this;
+    const host = {
+      get hass() { return page.hass; },
+      get data() { return page.data; },
+      get renderRoot() { return page.renderRoot; },   // where ui.toast(host, ...) puts its message
+      callWS: (message) => callWS(page, page.hass, message),
+      refresh: () => page.requestUpdate(),
+      busy: (v) => { page._busy = v; },
+      layoutChanged: () => page.dispatchEvent(new CustomEvent("layout-changed", { bubbles: true, composed: true })),
+    };
+    return { lit, ui, host };
+  }
 
   /** Find mode: sort what is heard by its signal at one proxy, refreshed every
    * 3 s, so a device held against that proxy rises to the top. */
@@ -193,7 +221,7 @@ class SextantDevices extends LitElement {
       ws({ type: "sextant/bermuda/options" }),
       ws({ type: "sextant/bermuda/tile_identities" }),
     ]);
-    this._loadRobots();
+    this._sections.load(this._isAdmin());
     this._tracked = tracked?.tracked ?? null;
     // The heard list is folded; it opens while nothing is tracked yet (and on Find near or Add a thing).
     if (this._tracked && !Object.keys(this._tracked).length) this._heardOpen = true;
@@ -277,6 +305,7 @@ class SextantDevices extends LitElement {
     this._wizard = {
       new: true, config_value: c.config_value, address: c.address, slug: null,
       name: "", placeholder: c.name || c.address, thing_class: c.kind === "tile" ? "tag" : "", height: "", ref: "", icon: "", file: null,
+      extra: thingDraft(this.data?.layout, null, this._isAdmin()),
     };
   }
 
@@ -338,19 +367,6 @@ class SextantDevices extends LitElement {
     return w.classHome ?? this.data?.layout?.class_always_home?.[w.thing_class] ?? PET_CLASSES.includes(w.thing_class);
   }
 
-  /** Percentage battery sensors to offer for "Battery sensor"; the current choice always included.
-   * Ranked by name so a thing's own sensor comes first: a pet's Holy-IoT tag is
-   * sensor.great_room_holy_iot_sensors_<pet>_battery. */
-  _levelSensors(current, slug) {
-    const states = this.hass?.states || {};
-    const ids = Object.keys(states).filter((e) => e.startsWith("sensor.")
-      && (states[e]?.attributes?.device_class === "battery" || /_battery(_level)?$/.test(e))
-      && states[e]?.attributes?.unit_of_measurement === "%");
-    if (current && !ids.includes(current)) ids.push(current);
-    const mine = (e) => (slug && e.includes(slug) ? 0 : 1);
-    return ids.sort((a, b) => mine(a) - mine(b) || a.localeCompare(b));
-  }
-
   _openWizard(slug, address) {
     const layout = this.data?.layout || {};
     this._wizard = {
@@ -363,7 +379,7 @@ class SextantDevices extends LitElement {
       locates: typeof layout.thing_locates_owner?.[slug] === "boolean" ? (layout.thing_locates_owner[slug] ? "yes" : "no") : "",
       alwaysHome: typeof layout.thing_always_home?.[slug] === "boolean" ? (layout.thing_always_home[slug] ? "yes" : "no") : "",
       charging: layout.thing_charging_entity?.[slug] || "",
-      battery: layout.thing_battery_entity?.[slug] || "",
+      extra: thingDraft(layout, slug, this._isAdmin()),   // the thing options' values
       home: layout.thing_home_entity?.[slug] || "",
       height: toDisplayLen(layout.thing_heights?.[slug], this.hass),
       ref: layout.thing_ref_offsets?.[slug] ?? "",
@@ -454,6 +470,11 @@ class SextantDevices extends LitElement {
     }, "image/png");
   }
 
+  /** The thing as its options see it: with what the dialog holds now. */
+  _optionThing(w) {
+    return { slug: w.slug, address: w.address, name: w.name || w.placeholder, thing_class: w.thing_class, owner: w.owner };
+  }
+
   async _saveWizard() {
     const w = this._wizard;
     if (!w) return;
@@ -465,7 +486,6 @@ class SextantDevices extends LitElement {
       locates_owner: w.locates === "yes" ? true : w.locates === "no" ? false : null,
       always_home: w.alwaysHome === "yes" ? true : w.alwaysHome === "no" ? false : null,
       charging_entity: w.charging || null,
-      battery_entity: w.battery || null,
       home_entity: w.home || null,
       // Only when the switch was touched, and only for a thing that has a class.
       ...(typeof w.classHome === "boolean" && w.thing_class ? { class_always_home: w.classHome } : {}),
@@ -480,17 +500,18 @@ class SextantDevices extends LitElement {
       estimator: w.estimator || null,
       color: w.color || null,
     };
+    const sent = saveSettings(settings, w.extra, this._optionThing(w), this._isAdmin());
     if (w.new) {
       // Nothing has touched Bermuda yet. Now it does; the settings follow once the device has a slug.
-      this._pendingTrack = { value: w.config_value, since: Date.now(), settings, file: w.file };
+      this._pendingTrack = { value: w.config_value, since: Date.now(), settings: sent, file: w.file };
       const r = await this._track([w.config_value], []);
       if (r) this._wizard = null; else this._pendingTrack = null;
       return;
     }
     this._busy = true;
-    let icon = settings.icon;
+    let icon = sent.icon;
     if (w.file) { const uploaded = await this._uploadIcon(w.slug, w.file); if (uploaded) icon = uploaded; }
-    const r = await this._tune(w.slug, { ...settings, icon });
+    const r = await this._tune(w.slug, { ...sent, icon });
     this._busy = false;
     if (r) { toast(this, `${w.name.trim() || w.placeholder} saved`); this._wizard = null; }
   }
@@ -567,13 +588,7 @@ class SextantDevices extends LitElement {
           ], onChange: (v) => { w.charging = v; this.requestUpdate(); }, style: "width: 320px" })}
           <span class="small muted">While it says Charging, Charged or Full (or on), ${w.name || w.placeholder || "this thing"} does not place its owner until it moves again.</span>
         </div>` : nothing}
-        <div class="row">
-          ${uiSelect({ label: "Battery sensor", value: w.battery || "", options: [
-            { value: "", label: "None" },
-            ...this._levelSensors(w.battery, w.slug).map((e) => ({ value: e, label: `${this.hass?.states?.[e]?.attributes?.friendly_name || e} (${this.hass?.states?.[e]?.state ?? "?"}%)` })),
-          ], onChange: (v) => { w.battery = v; this.requestUpdate(); }, style: "width: 320px" })}
-          <span class="small muted">Shown on Live, with a badge at 20%. Tells a flat battery apart from a thing that has left.</span>
-        </div>
+        ${optionRows(w.extra, this._optionThing(w), this._isAdmin(), { lit, ui, hass: this.hass, data: this.data }, () => this.requestUpdate())}
         <div class="row">
           ${uiSelect({ label: "Home tracker", value: w.home || "", options: [
             { value: "", label: "None" },
@@ -911,7 +926,7 @@ class SextantDevices extends LitElement {
         <p class="small muted">${finding || this._showAll ? "" : html`Lists devices at least two placed proxies heard in the last ${RECENT_SECS} s${lonely.size ? `; ${lonely.size} heard by one proxy are left out` : ""}. Show all lifts that. `}AirTags are added on the Bermuda page.</p>
       </details></section>
       ${this._renderPeople()}
-      ${this._renderRobots()}`;
+      ${this._sections.render(this._isAdmin())}`;
   }
 
   _renderBermuda() {
@@ -952,94 +967,6 @@ class SextantDevices extends LitElement {
         ${this._renderTiles()}
       </section>
     </div>`;
-  }
-
-  async _loadRobots() {
-    const r = await callWS(this, this.hass, { type: "sextant/robot/list" });
-    this._robots = r;
-  }
-
-  async _alignRobot(vacuum, floor, mapEntity, roomOverrides, mapId) {
-    this._busy = `robot:${vacuum}`;
-    const r = await callWS(this, this.hass, {
-      type: "sextant/robot/align", vacuum, floor,
-      ...(mapEntity ? { map_entity: mapEntity } : {}),
-      ...(roomOverrides ? { room_overrides: roomOverrides, map_id: mapId } : {}),
-    });
-    this._busy = null;
-    if (!r) return;
-    if (roomOverrides) { const { [vacuum]: _done, ...rest } = this._robotOverrides || {}; this._robotOverrides = rest; }
-    const f = r.fit;
-    toast(this, f ? `${r.name}: ${f.pairs.length} point${f.pairs.length === 1 ? "" : "s"} agree to ${fmtNum(f.rms_m, 2)} m` : `${r.name}: fewer than two rooms match by name`);
-    this._loadRobots();
-    this.dispatchEvent(new CustomEvent("layout-changed", { bubbles: true, composed: true }));
-  }
-
-  async _removeRobot(vacuum, name) {
-    if (!(await confirmAsync(`Stop placing ${name} on the plan?`, { ok: "Stop placing", danger: true }))) return;
-    const r = await callWS(this, this.hass, { type: "sextant/robot/remove", vacuum });
-    if (r) { this._loadRobots(); this.dispatchEvent(new CustomEvent("layout-changed", { bubbles: true, composed: true })); }
-  }
-
-  /** Robot vacuums: their own maps lined up with a floor (robots.py). */
-  _renderRobots() {
-    const list = this._robots?.robots || [];
-    if (!list.length) return nothing;
-    const floors = (this.data?.layout?.floor || []).map((f) => f.name);
-    const geometrySensors = this._robots?.geometry_sensors || [];
-    return html`<section class="card wide">
-      <h3>Robot vacuums <span class="muted small">placed from their own maps</span></h3>
-      ${!this._robots?.action_available && list.some((r) => r.provider === "roborock") ? html`<p class="small warn">The Roborock integration here has no <code>get_vacuum_map_rooms</code> action: install the roborock override 2026.9.3.2 or later.</p>` : nothing}
-      <p class="small muted">Line up matches rooms with the same name (or linked area) on both maps and lays the robot's map over the floor. Then select the robot on Live and press <b>Mark dock</b> (<ha-icon icon="mdi:home-import-outline" style="--mdc-icon-size: 16px"></ha-icon>), which is needed if only two rooms match.</p>
-      ${list.map((r) => {
-        const f = r.fit, busy = this._busy === `robot:${r.vacuum}`;
-        const floor = this._robotFloor?.[r.vacuum] || r.floor || floors[0];
-        const mapEntity = this._robotMap?.[r.vacuum] || r.map_entity || "";
-        // A draft belongs to the map it was edited against: a list refresh onto another map drops it.
-        const draft = this._robotOverrides?.[r.vacuum]?.mapId === r.map_id ? this._robotOverrides[r.vacuum].rooms : null;
-        const roomOverrides = draft || r.room_overrides || {};
-        const floorZones = (this.data?.layout?.floor || []).find((item) => item.name === floor)?.zones || [];
-        const roomOptions = floorZones.filter((z) => z.entity_id && !z.no_go)
-          .map((z) => ({ value: z.entity_id, label: z.entity_id }));
-        return html`<div class="robot" style="padding: 8px 0; border-top: 1px solid var(--divider-color)">
-          <div class="row"><b>${r.name}</b><span class="muted small">${r.state || "unknown"}${r.map_name ? ` · map "${r.map_name}"` : ""}</span><span class="grow"></span>
-            ${uiSelect({ label: "Floor", value: floor, options: floors.map((n) => ({ value: n, label: n })), onChange: (v) => { this._robotFloor = { ...(this._robotFloor || {}), [r.vacuum]: v }; }, style: "width: 180px" })}
-            ${uiButton({ label: busy ? "Reading its map…" : f ? "Line up again" : "Line up", kind: "primary", icon: "mdi:vector-link", disabled: busy || (r.provider === "roborock" && !this._robots?.action_available) || (r.provider === "ecovacs" && !mapEntity), onClick: () => this._alignRobot(r.vacuum, floor, mapEntity, r.provider === "ecovacs" ? draft : null, r.map_id) })}
-            ${r.floor ? html`<button class="iconbtn danger" title="Stop placing ${r.name}" aria-label="Stop placing ${r.name}" @click=${() => this._removeRobot(r.vacuum, r.name)}><ha-icon icon="mdi:trash-can-outline"></ha-icon></button>` : nothing}
-          </div>
-          ${r.other_map ? html`<div class="small warn">${r.name} has its map "${r.other_map}" selected, not the one lined up with ${r.floor}, so it is not placed.</div>` : nothing}
-          ${r.provider === "ecovacs" ? html`<div class="row" style="padding-top: 6px">
-            ${uiSelect({ label: "Map geometry sensor", value: mapEntity, options: [{ value: "", label: "Select a sensor" }, ...geometrySensors.map((s) => ({ value: s.entity_id, label: s.name }))], onChange: (v) => { this._robotMap = { ...(this._robotMap || {}), [r.vacuum]: v }; }, style: "width: 320px" })}
-            ${!geometrySensors.length ? html`<span class="small warn">Install Ecovacs Map Data to provide a geometry sensor.</span>` : nothing}
-          </div>
-          ${(r.rooms || []).length ? html`<details class="small"><summary class="muted">Room-name overrides</summary>
-            <p class="muted">Use these only when automatic name matching is wrong.</p>
-            ${(r.rooms || []).map((room) => html`<div class="row">
-              <span class="grow">${room.name} · ID ${room.id}</span>
-              ${uiSelect({ label: `Match ${room.name}`, value: roomOverrides[String(room.id)] || "", options: [{ value: "", label: "Automatic" }, ...roomOptions], onChange: (v) => {
-                const next = { ...roomOverrides };
-                if (v) next[String(room.id)] = v; else delete next[String(room.id)];
-                this._robotOverrides = { ...(this._robotOverrides || {}), [r.vacuum]: { mapId: r.map_id, rooms: next } };
-              }, style: "width: 220px" })}
-            </div>`)}
-          </details>` : nothing}` : nothing}
-          ${r.floor && !f ? html`<div class="small warn">Fewer than two of its rooms match a room on ${r.floor}. Give them the same names, then line up again.</div>` : nothing}
-          ${f ? html`<div class="small">
-              <b>${f.pairs.length}</b> point${f.pairs.length === 1 ? "" : "s"} line up, off by <b>${fmtNum(f.rms_m, 1)} m</b> on average
-              ${r.dock_marked ? html` · <span class="pill ok">dock marked</span>` : html` · <span class="pill warn" title="On Live, select ${r.name} and use Mark dock">dock not marked</span>`}
-              ${f.pairs.length <= 2 && !r.dock_marked ? html`<div class="warn">With two points the map could be mirrored: mark the dock to settle it.</div>` : nothing}
-            </div>` : nothing}
-          ${f || (r.floor && r.reads && (r.reads.ok || r.reads.failed)) || r.unmatched?.robot?.length || r.unmatched?.plan?.length ? html`<details class="small"><summary class="muted">Details</summary>
-          ${f ? html`<div class="muted">${fmtNum(f.rms_m, 2)} m RMS${f.transform.reflect ? ", mirrored" : ""}, rotated ${fmtNum(f.transform.theta * 180 / Math.PI, 1)}°${f.scale_ratio ? ` · the rooms imply ${fmtNum(f.scale_ratio, 2)}× the floor's scale` : ""}</div>
-              <div class="muted">${f.pairs.map((p) => html`<span class="pill" title="${fmtNum(p.residual_m, 2)} m apart after the fit">${p.pair} ${fmtNum(p.residual_m, 1)} m</span> `)}</div>
-              ${f.dropped?.length ? html`<div class="muted">Left out, the maps disagree: ${f.dropped.map((d) => `${d.pair} (${fmtNum(d.residual_m, 1)} m)`).join(", ")}</div>` : nothing}
-` : nothing}
-          ${r.floor && r.reads && (r.reads.ok || r.reads.failed) ? html`<div class="small muted" title=${r.reads.last_error ? `Last failure: ${r.reads.last_error}` : ""}>Reads since restart: <b>${r.reads.ok}</b> ok, <b>${r.reads.failed}</b> failed${r.reads.ok + r.reads.failed ? ` (${Math.round(100 * r.reads.failed / (r.reads.ok + r.reads.failed))}%)` : ""}${r.reads.failed ? " · a failed read keeps the last position" : ""}</div>` : nothing}
-          ${r.unmatched && (r.unmatched.robot?.length || r.unmatched.plan?.length) ? html`<div class="small muted">No match: ${r.unmatched.robot?.length ? html`robot's <i>${r.unmatched.robot.join(", ")}</i>` : nothing}${r.unmatched.robot?.length && r.unmatched.plan?.length ? "; " : ""}${r.unmatched.plan?.length ? html`plan's <i>${r.unmatched.plan.join(", ")}</i>` : nothing}</div>` : nothing}
-          </details>` : nothing}
-        </div>`;
-      })}
-    </section>`;
   }
 
   /** Each owner, where they read as being, and their GPS sources in order:
