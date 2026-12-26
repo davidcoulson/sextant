@@ -584,7 +584,7 @@ def test_a_replayed_pet_is_let_out_on_the_floor_odds_of_its_own_rows(monkeypatch
     boxes = {"Kitchen": (0, 100), "Hall": (100, 400), "Office": (400, 500)}
     zones = [{"entity_id": name, "cords": [{"x": x, "y": y} for x, y in ((a, 0), (b, 0), (b, 100), (a, 100))]} for name, (a, b) in boxes.items()]
     layout = {"floor": [{"name": "F", "scale": 100.0, "receivers": [], "zones": zones}], "thing_classes": {"socks": "cat"},
-              "tuning": {"zone_hysteresis": True, "zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0,
+              "tuning": {"zone_hysteresis": True, "zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0,
                          "zone_switch_secs": 0.0, "door_pet_out_secs": 600.0}}
 
     def rooms(floors):
