@@ -1747,7 +1747,7 @@ class SextantEdit extends LitElement {
     /* Pulled in by a family: the same ink as a picked one, but no fill, so it
        reads as "counts, though you did not pick it yourself". */
     .classpick .cls.implied { color: var(--primary-text-color); background: transparent; }
-    .classpick .cls:hover { border-color: var(--primary-color); }
+    .classpick .cls:hover:not(.on) { border-color: var(--primary-color); }
     :host { display: grid; grid-template-columns: 1fr 320px; min-height: 0; }
     .stage { position: relative; min-width: 0; }
     canvas { width: 100%; height: 100%; display: block; --sextant-map-bg: var(--card-background-color, #fff); }
@@ -1759,7 +1759,7 @@ class SextantEdit extends LitElement {
     .toolbar button.tool.chip > span:not(.lockicons) { display: inline; position: static; font-size: 13px; white-space: nowrap; }
     .toolbar button.tool { display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; min-width: 0; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--primary-text-color); cursor: pointer; }
     .toolbar button.tool > span:not(.lockicons) { display: none; }
-    .toolbar button.tool:hover:not([disabled]) { background: var(--secondary-background-color, rgba(0,0,0,0.06)); }
+    .toolbar button.tool:hover:not([disabled], .active) { background: var(--secondary-background-color, rgba(0,0,0,0.06)); }
     .toolbar button.tool[disabled] { opacity: 0.4; cursor: default; }
     .toolbar button.tool:focus-visible, .zoom button:focus-visible { outline: 2px solid var(--primary-color, #03a9f4); outline-offset: 1px; }
     .toolbar button.tool ha-icon { --mdc-icon-size: 21px; }
