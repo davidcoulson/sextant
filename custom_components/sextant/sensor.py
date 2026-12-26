@@ -9,8 +9,9 @@ import logging
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import ACCURACY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, FIT_ATTRIBUTES, GLOBAL_ENTITY_IDS, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID  # single source of truth (shared with __init__)
-from . import bermuda_source
+from .const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, FIT_ATTRIBUTES, GLOBAL_ENTITY_IDS, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID  # single source of truth (shared with __init__)
+from . import bermuda_source, world
+from .api import addon_owns
 from .storage import get_layout
 
 _LOGGER = logging.getLogger(__name__)
@@ -22,6 +23,7 @@ SENSOR_KINDS = [
     ("sextant_room", "Sextant Room"),
     ("sextant_floor", "Sextant Floor"),
     ("sextant_nearest_room", "Sextant Nearest Room"),
+    ("sextant_nearest_proxy", "Sextant Nearest Proxy"),
     ("sextant_spot", "Sextant Spot"),
     # The one an automation should usually read: the spot when the thing is in
     # one, the room when it is not. Without it every automation that wants "so
@@ -201,7 +203,7 @@ def remove_sensors_for_things(hass, things, reason="untracked"):
             if ent_reg.async_get(entity_id) is not None:
                 ent_reg.async_remove(entity_id)
                 removed += 1
-            if getattr(states, "get", None) is not None and states.get(entity_id) is not None:
+            if getattr(states, "get", None) is not None and world.state(hass, entity_id) is not None:
                 states.async_remove(entity_id)
         # Its Release button (button.py) goes with it, found by unique_id: it may have been renamed.
         (hass.data.get("sextant_buttons") or {}).pop(thing, None)
@@ -294,10 +296,7 @@ def get_filtered_entities(hass):
 
     ent_reg = er.async_get(hass)
     filtered = set()
-    for state in hass.states.async_all():
-        eid = state.entity_id
-        if not (eid.startswith("sensor.") and "_distance_to_" in eid):
-            continue
+    for eid in world.entity_ids(hass, "sensor", "_distance_to_"):
         entry = ent_reg.async_get(eid)
         if entry is None or entry.platform != "bermuda":
             continue
@@ -356,7 +355,7 @@ class CustomDistanceSensor(SensorEntity, RestoreEntity):
         await super().async_added_to_hass()
         if self._updated:
             return  # a cycle already ran while the entity was pending; its result (even unknown) wins
-        last = await self.async_get_last_state()
+        last = await world.last_state(self)
         if last is not None and last.state not in ("unknown", "unavailable"):
             self._state = last.state
             self._attrs = dict(last.attributes)
@@ -396,6 +395,13 @@ class SextantBatterySensor(CustomDistanceSensor):
     @property
     def state(self):
         return self.native_value
+
+
+@world.reads("registry.battery")
+def _registered_battery(hass, thing):
+    """The entity id of a thing's battery sensor made on an earlier run, or None. Asked per thing, so that a recording
+    names none that is tracked no more."""
+    return er.async_get(hass).async_get_entity_id("sensor", "sextant", f"{BATTERY_KIND[0]}_{thing}")
 
 
 def _battery_sensor(hass, thing):
@@ -645,7 +651,7 @@ def ensure_person_sensors(hass, people, pets=()):
                     continue
                 sensors_cache[entity_id] = sensor
                 continue
-            name = (hass.states.get(person).attributes.get("friendly_name") if hass.states.get(person) else None) or slug
+            name = (world.state(hass, person).attributes.get("friendly_name") if world.state(hass, person) else None) or slug
             sensor = CustomDistanceSensor(f"{name} {label}", f"{suffix}_{slug}", entity_id, f"person_{slug}",
                                           attrs={"via": None}, device_name=name, model=device_model(person in pets))
             sensors_cache[entity_id] = sensor
@@ -705,9 +711,9 @@ def cleanup_legacy_sextant_entities(hass):
 def cleanup_legacy_sextant_states(hass):
     """Remove lingering legacy states from the state machine."""
     legacy_state_ids = [
-        state.entity_id
-        for state in hass.states.async_all()
-        if is_legacy_sextant_entity_id(state.entity_id)
+        entity_id
+        for entity_id in world.entity_ids(hass, "sensor", "_sextant_")
+        if is_legacy_sextant_entity_id(entity_id)
     ]
     for entity_id in legacy_state_ids:
         _LOGGER.info("Removing legacy Sextant state: %s", entity_id)
@@ -750,6 +756,30 @@ def normalize_sextant_registry_entity_ids_from_cache(hass):
             expected_by_uid[uid] = expected_entity_id
     _rename_registry_entities(hass, expected_by_uid, "Post-add migration")
 
+@world.pushes("bermuda_updated")
+def _bermuda_updated(hass):
+    """Bermuda has new readings: give a newly tracked device its sensors."""
+    sensors_cache = hass.data.get("sextant_sensors")
+    if sensors_cache is None:
+        return  # unloading/reloading
+    # Cheap guard: only do the (registry-walking) discovery when the set of
+    # tracked devices has actually changed.
+    tracked = bermuda_source.async_get_tracked_device_prefixes(hass)
+    if tracked is None or tracked == hass.data.get("sextant_known_things"):
+        return
+    hass.data["sextant_known_things"] = set(tracked)
+
+    new_sensors = []
+    for entity in sorted(tracked):
+        ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors)
+    from .button import ensure_release_buttons  # noqa: PLC0415
+    ensure_release_buttons(hass, sorted(tracked))
+    if new_sensors:
+        hass.data["sextant_add_entities"](new_sensors, update_before_add=True)
+        normalize_sextant_registry_entity_ids_from_cache(hass)
+
+
+@world.tick("platform.sensor")
 async def async_setup_entry(hass, config_entry, async_add_entities):
     """Set dynamic sensors based on the filtered entities"""
     _LOGGER.info("async_setup_entry in sensor.py has been called")
@@ -761,7 +791,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     migrate_renamed_sensor_kinds(hass)
 
     from . import robot_vacuums  # noqa: PLC0415 - sensor.py imports this package
-    entities = sorted(set(get_filtered_entities(hass)) | {t for t, vac in robot_vacuums(get_layout(hass)) if er.async_get(hass).async_get(vac)})
+    entities = sorted(set(get_filtered_entities(hass)) | {t for t, vac in robot_vacuums(get_layout(hass)) if world.in_registry(er.async_get(hass), vac)})
     _LOGGER.info(f"Creating sensors for entities: {entities}")
     normalize_sextant_registry_entity_ids(hass, entities)
 
@@ -788,6 +818,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
             for entry in entity_registry.entities.values()
             if entry.platform == "sextant" and entry.entity_id not in expected_entity_ids
             and entry.entity_id not in GLOBAL_ENTITY_IDS  # keep the global sensors
+            # One the user renamed: it gets its fixed id back below, with everything set on its registry entry.
+            and not (entry.entity_id.startswith("sensor.") and f"sensor.{entry.unique_id}" in GLOBAL_ENTITY_IDS)
             and not (isinstance(entry.unique_id, str) and (
                 entry.unique_id.startswith(person_prefixes)
                 or (entry.unique_id.startswith(room_prefixes) and entry.entity_id.startswith("binary_sensor."))
@@ -827,11 +859,12 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         pauses = SextantHabitPausesSensor()
         hass.data["sextant_sensors"][HABIT_PAUSES_ENTITY_ID] = pauses
         new_sensors.append(pauses)
-    if CAT_ACTIVITY_ENTITY_ID not in hass.data["sextant_sensors"]:
+    toybox = addon_owns(hass, ADDON_TOYBOX)   # then these two are its to make
+    if not toybox and CAT_ACTIVITY_ENTITY_ID not in hass.data["sextant_sensors"]:
         cats = SextantCatActivitySensor()
         hass.data["sextant_sensors"][CAT_ACTIVITY_ENTITY_ID] = cats
         new_sensors.append(cats)
-    if HOLIDAY_ENTITY_ID not in hass.data["sextant_sensors"]:
+    if not toybox and HOLIDAY_ENTITY_ID not in hass.data["sextant_sensors"]:
         holiday = SextantHolidaySensor()
         hass.data["sextant_sensors"][HOLIDAY_ENTITY_ID] = holiday
         new_sensors.append(holiday)
@@ -839,13 +872,11 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         ensure_sensors_for_entity(hass, entity, hass.data["sextant_sensors"], new_sensors)
     # A battery sensor already made comes back now, with its last level, not at the tag's next advert:
     # a dead tag never sends one.
-    prefix = BATTERY_KIND[0] + "_"
-    for entry in list(entity_registry.entities.values()):
-        if entry.platform != "sextant" or not str(entry.unique_id).startswith(prefix):
-            continue
-        thing = entry.unique_id[len(prefix):]
-        if thing in entities and entry.entity_id not in hass.data["sextant_sensors"]:
-            sensor = _battery_sensor(hass, thing)
+    batteries = {entity_id: thing for thing in entities if (entity_id := _registered_battery(hass, thing))}
+    # In the registry's order; a replay has no registry, only the answers.
+    for entity_id in [e for e in entity_registry.entities if e in batteries] or batteries:
+        if entity_id not in hass.data["sextant_sensors"]:
+            sensor = _battery_sensor(hass, batteries[entity_id])
             hass.data["sextant_sensors"][sensor.entity_id] = sensor
             new_sensors.append(sensor)
 
@@ -901,24 +932,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     # the websocket.
     @callback
     def bermuda_updated():
-        sensors_cache = hass.data.get("sextant_sensors")
-        if sensors_cache is None:
-            return  # unloading/reloading
-        # Cheap guard: only do the (registry-walking) discovery when the set of
-        # tracked devices has actually changed.
-        tracked = bermuda_source.async_get_tracked_device_prefixes(hass)
-        if tracked is None or tracked == hass.data.get("sextant_known_things"):
-            return
-        hass.data["sextant_known_things"] = set(tracked)
-
-        new_sensors = []
-        for entity in sorted(tracked):
-            ensure_sensors_for_entity(hass, entity, sensors_cache, new_sensors)
-        from .button import ensure_release_buttons  # noqa: PLC0415
-        ensure_release_buttons(hass, sorted(tracked))
-        if new_sensors:
-            async_add_entities(new_sensors, update_before_add=True)
-            normalize_sextant_registry_entity_ids_from_cache(hass)
+        _bermuda_updated(hass)
 
     old_berm_unsub = hass.data.pop("sextant_bermuda_listener_unsub", None)
     if old_berm_unsub:

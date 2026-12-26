@@ -3,11 +3,13 @@ import aiofiles.os
 import collections
 import contextlib
 import copy
+import functools
 import itertools
 import importlib
 import importlib.util
 import sys
 import time
+import types
 from pathlib import Path
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
@@ -29,13 +31,15 @@ from .solver_numpy import fit_point
 import voluptuous as vol
 from homeassistant.core import ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryChange, ConfigEntryState
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.loader import DATA_CUSTOM_COMPONENTS, DATA_INTEGRATIONS, async_get_custom_components
 from homeassistant.helpers import config_validation as cv
 import logging
 import asyncio
 from datetime import datetime, timedelta, timezone
 import math
+import operator
 import os
 import json
 import re
@@ -53,12 +57,13 @@ except ImportError:  # very old shapely
 from asyncio import wait_for, TimeoutError
 
 from .const import INVALID_RANGE_M
-from .const import DOMAIN, DEFAULT_UPDATE_INTERVAL, FIT_ATTRIBUTES, OPTION_SHOW_SIDEBAR_PANEL, OPTION_UPDATE_INTERVAL
+from .const import ADDON_NAMES, DOMAIN, DEFAULT_UPDATE_INTERVAL, FAMILY, FIT_ATTRIBUTES, OPTION_SHOW_SIDEBAR_PANEL, OPTION_UPDATE_INTERVAL
 from .calibration import (
     DUMP_DEVICES_TIMEOUT_S,
     _scanner_token,
     apply_corrections,
     async_cancel_calibration,
+    async_hand_over_calibration,
     async_restore_calibration_state,
     async_shutdown_calibration,
     async_start_auto_if_enabled,
@@ -78,6 +83,7 @@ from .storage import (
     get_layout_for_edit,
     get_layout_version,
     load_fp_gains,
+    load_fp_refs,
     load_habits,
     load_wifi_heat,
     load_layout,
@@ -85,6 +91,7 @@ from .storage import (
     load_truth,
     save_truth,
     save_fp_gains,
+    save_fp_refs,
     save_habits,
     save_wifi_heat,
     save_runtime,
@@ -92,12 +99,14 @@ from .storage import (
     migrate_legacy,
     save_layout,
 )
-from .const import ACCURACY_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
+from .const import BERMUDA_FEATURES, BERMUDA_URL, MIN_BERMUDA_FORK
+from .const import ACCURACY_ENTITY_ID, ADDON_CALIBRATION, ADDON_TOYBOX, CALIBRATING_ENTITY_ID, CAT_ACTIVITY_ENTITY_ID, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID
 from . import history as history_mod
 from . import habits as habits_mod
 from . import bermuda_source
 from . import tag_battery
 from . import activity as activity_mod
+from . import api as api_mod
 from . import layout_check
 from . import election_log
 from . import robots as robots_mod
@@ -106,6 +115,7 @@ from . import radars as radars_mod
 from . import fingerprint
 from . import floor_field
 from . import registration
+from . import requires
 from . import truth as truth_mod
 from . import persons as persons_mod
 from . import kpi
@@ -114,6 +124,8 @@ from . import person_log as person_log_mod
 from . import heat as heat_mod
 from . import rooms as rooms_mod
 from . import runtime as runtime_mod
+from . import world
+from . import cycle_recorder
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -651,9 +663,6 @@ PARK_FLOOR_LEAD_S = 900.0
 # been through the wall), but only this long: Willow left the Master Bedroom at 23:00, came up
 # to the Catwalk at 06:23 with the door still shut, and was put back in the bedroom and held.
 DOOR_BACK_S = 600.0
-# A phone or watch shut in a room whose own proxies have missed it this long, every cycle, with its
-# dot outside and the cross-over claiming an open room, walked out as the door shut (_elect_zone).
-DOOR_WALK_UNHEARD_S = 20.0
 # A thing read inside a shut room for DOOR_HELD_MIN_S while kept out of it, until at most DOOR_HELD_OUT_S
 # before the door next shut, was at the door: that shutting's entry grace (door_entry_grace_secs) does not let it in. Leela, 2026-12-04 06:35: at the
 # Master Bedroom door 2.7 min, let in 10 s after an 8 s opening, held "shut in" 8.5 min. Over a day of
@@ -670,6 +679,13 @@ DOOR_LET_IN_GAP_S = 60.0
 # longest such run for a thing that stayed inside was 23 s (Michelle's phone, Willow).
 DOOR_OUT_START_S = 60.0
 DOOR_OUT_LEAD_S = 40.0
+# The share of a shut-in pet's cycles over door_pet_out_secs that must put it outside (see _pet_door_out).
+# shortcut: fixed, not a tuning value; make it one if a house needs another share.
+DOOR_PET_OUT_SHARE = 0.8
+# A phone shut in a room this long outside it, within together_m of its owner's worn watch (also
+# outside), was carried out (_phone_with_watch_out). David's phone, 2026-12-19 23:43: 20-60 s all
+# let it out within a minute of the watch, and no other phone or watch shut-in that day.
+DOOR_WITH_WATCH_S = 30.0
 # shortcut: fixed, not a tuning value; make it one if a house needs another ratio.
 FLOOR_NEAR_RATIO = 0.5
 FLOOR_DARK_GRACE_S = 45.0    # how long a dark incumbent holds everything frozen (was 3 cycles at 15 s)
@@ -749,21 +765,23 @@ _kf_position_state = {}
 # sub-zone's dwell state (see _elect_subzone). Reset on floor change and
 # on prune, like the Kalman state.
 _zone_state = {}
-_cross_state = {}   # entity -> the cross-over elector's timers and distance averages (see _cross_over)
 _shut_in = {}   # entity -> (floor, room, door's last_changed or None) it was in when that room's door shut
 _away_since = {}   # entity -> when a thing shut in a room was first placed out of it (see DOOR_BACK_S)
 _let_out = {}   # entity -> the _shut_in entry _door_let_out ended: that shutting does not shut it in again
+_door_out = {}   # pet -> (its _shut_in entry, when first seen shut in, [(t, outside, collar moving)] over door_pet_out_secs)
 _held_out = {}   # entity -> [floor, room, since, last]: read inside that shut room while kept out of it (DOOR_HELD_MIN_S)
 _behind_since = {}   # entity -> (floor, since): another floor's raw score has led this one every cycle since
 _habits = habits_mod.new_store()   # where each thing usually is, by day type and hour (habits.py)
 _habits_last = {}                   # entity -> when it was last counted into _habits
 _habits_step = {}                   # entity -> (when, since, room key): the step just counted into its room
+_worn_read = {}     # watch -> (worn: True, False or None, when the person stage last read it), for _phone_with_watch_out
 _local_tz = None                    # the house's time zone, for the hour of the day
 HABIT_CONFIDENT_SHARE = 0.8         # an election counts toward the habits only when this sure
 _subzone_state = {}
 # thing -> {"out_since", "in_since", "outside"}: the outside-the-house election.
 _outside_state = {}
 _tag_beacons: dict = {}  # slug -> its latest advert's iBeacon minors (tag_battery.beacons_now), for the election log
+_tag_activity: dict = {}  # slug -> this cycle's _activity of that advert, read once at the start of the cycle
 _minor_counts: dict = {}  # slug -> Counter of the cycles each motion-slot minor was heard in
 MINOR_COUNTS_CAP = 2000   # about three hours of cycles; past it every count halves
 _last_moving: dict = {}   # slug -> when its collar last said it was moving
@@ -773,6 +791,8 @@ _activity_at: dict = {}     # slug -> when its collar last gave an activity
 ACTIVITY_KEEP_S = 120.0     # how long the last activity stays shown with no frame; then the collar is not being heard
 _still_since: dict = {}     # slug -> when its collar's current run of still began
 STILL_SHOW_S = 300.0        # still is shown once it has lasted this long; nothing before (David, 2026-11-29)
+_collar_run: dict = {}      # slug -> [when its collar's unbroken run of still began (None while it moves), when last heard]
+COLLAR_QUIET_S = 60.0       # a collar unheard this long says nothing: its still run starts again (_collar_holds_floor)
 _slot_runs: dict = {}  # slug -> deque of (t, heard Shake, heard Fall), one per cycle that heard a Holy-IoT frame
 SHARE_WINDOW_S = 120.0
 _cat_activity: dict = {}  # slug -> {hour start: points} (activity.py), for sensor.sextant_cat_activity
@@ -861,6 +881,47 @@ def _activity(entity, beacon):
         return None
     still = counts.most_common(1)[0][0]
     return "still" if set(seen) == {still} else "moving"
+
+
+def _slot_says(activity, beacon):
+    """``activity`` when this cycle's ``beacon`` named it by a motion slot (tag_battery.SLOTS); None when it was
+    only learned from the tag's changing minors, which is too weak to park or unpark a thing (_elect_zone)."""
+    slots = (beacon or {}).get("slots") or () if (beacon or {}).get("holy") else ()
+    return activity if any(tuple(f) in tag_battery.SLOTS for f in slots) else None
+
+
+def _collar_seen(entity, activity, now, age=None):
+    """Keep the still run _collar_holds_floor reads, from this cycle's collar activity (None: no frame, no change).
+    ``age`` (s) is that of the collar's latest packet: a cached frame is not a new hearing."""
+    if activity is None:
+        return
+    heard = now - (age if isinstance(age, (int, float)) and age > 0 else 0.0)
+    run = _collar_run.get(entity)
+    if run is None or heard - run[1] > COLLAR_QUIET_S:
+        run = _collar_run[entity] = [None, heard]
+    run[1] = max(run[1], heard)
+    if activity != "still":
+        run[0] = None
+    elif run[0] is None:
+        run[0] = now
+
+
+def _collar_holds_floor(layout, entity, now):
+    """Whether a collar that has said still, unbroken, for floor_collar_still_secs keeps its thing's floor
+    the way a shut door does (_elect_floor's shut_in): a lead under the margin never wins, one over it
+    still waits out the dwell. A cat seldom changes floor without its collar moving. Meg on the
+    Gingerbread House bed (Catwalk, Second Floor), 2026-12-19: still throughout, and twice in an hour
+    a Ground Floor lead of about 0.03 held five minutes put him in the Foyer; 119 of the six cats'
+    243 floor changes that day came while their collars said still. From the run _collar_seen keeps,
+    fed at the start of every cycle, fix or none, so no shake is missed: one shake ends the hold until the
+    collar has been still that long again, and a collar
+    not heard for COLLAR_QUIET_S, or never heard, does not hold. Only the collar's motion slots count as moving:
+    a soft walk under their threshold holds against a small lead, never against one over the margin.
+    The cost: a pet put on the wrong floor while it moved is held there against a small lead too, until the
+    collar moves again or the right floor leads by the margin (Meg, 03:15, grooming on the Catwalk)."""
+    secs = _tuning(layout, "floor_collar_still_secs")
+    run = _collar_run.get(entity)
+    return bool(secs > 0 and run is not None and run[0] is not None and now - run[1] <= COLLAR_QUIET_S and now - run[0] >= secs)
 
 
 def _still_hold(entity, activity, now, layout, point=None, scale=None, last_moving=None, spots=None, floor=None, cycle=None):
@@ -1007,7 +1068,6 @@ def _new_subzone_state(floor_name, zone, now):
 
 # Near-field anchor per thing: {"slug", "floor", "since", "pending": (slug, since) | None}
 _anchor_state = {}
-_anchor_heard = {}   # entity -> (anchor proxy, when, metres) last heard: _anchor_carry
 
 # --- Runtime tuning (sextant.set_tuning) ------------------------------------------
 # Knobs for the accuracy work that are safe to flip on a live install without
@@ -1121,6 +1181,9 @@ TUNING_SPEC = {
     # while its owner's other phone or watch sits on that floor unchallenged
     # (_companion_holds_floor). 0 = off.
     "floor_companion_secs": (0.0, float, 0.0, 3600.0),
+    # A thing whose motion collar has said still, unbroken, this long keeps its floor against a
+    # lead under the margin; one over it waits out the dwell (_collar_holds_floor). 0 = off.
+    "floor_collar_still_secs": (120.0, float, 0.0, 3600.0),
     "floor_tenure_full_secs": (600.0, float, 1.0, 86400.0),
     # How much a floor's confidence is scaled by how near its nearest receiver
     # is, relative to the nearest receiver on any competing floor (see
@@ -1223,22 +1286,6 @@ TUNING_SPEC = {
     "zone_clear_secs": (10.0, float, 0.0, 600.0),
     "zone_clear_inset_m": (0.75, float, 0.0, 5.0),
     "zone_agree_secs": (4.0, float, 0.0, 600.0),         # phones and watches: fix and nearest proxy name the same room; 0 = off
-    # Phones and watches: the room the nearest proxies name, on any floor, once the
-    # distances show the thing moved there, for this long (see _cross_over). It takes
-    # the floor with it unless zone_cross_floor is off (then only the elected floor's
-    # proxies count). 0 = off, the default: its answer is still logged (cross), to
-    # compare with the published room over a day before it is let act. Replayed it
-    # halves the lag again, and names the Morning Room at the Kitchen peninsula,
-    # where no Kitchen proxy is among the nearest.
-    "zone_cross_secs": (0.0, float, 0.0, 600.0),
-    "zone_cross_floor": (True, bool),
-    # While the cross-over elector acts, a proxy in the room holds it against the fix; this
-    # long (s) of the fix leading another room ends that hold. 0 = the proxies hold for good.
-    "zone_cross_stay_secs": (120.0, float, 0.0, 3600.0),
-    # Phones and watches: the dot this far (m) clear of its room's walls for this long (s)
-    # takes the dot's room, past the proxies' hold. 0 s = off.
-    "zone_circle_exit_m": (1.0, float, 0.0, 10.0),
-    "zone_circle_exit_secs": (0.0, float, 0.0, 600.0),
     # A carried thing (a bag, a laptop, a case) with no person placed on its floor
     # was put down: it changes room only after another room leads for this long
     # without a break. No anchor or clear-move shortcut. 0 s = off.
@@ -1247,7 +1294,9 @@ TUNING_SPEC = {
     # where its point was: it leaves that room only when the point stays more than
     # park_move_m from there for park_move_secs. Its fit creeps across a room line
     # with no speed at all (2026-12-01 night: a laptop 1.3 m into the foyer, a bag
-    # 5 m out of the kitchen), but no creep held 3 m for 40 s. 0 m = off.
+    # 5 m out of the kitchen), but no creep held 3 m for 40 s. 0 m = off. A tag with
+    # motion slots ends it sooner by moving, and while the still hold is on (up to
+    # motion_hold_release_m) distance does not let it go.
     "park_move_m": (3.0, float, 0.0, 20.0),
     "park_move_secs": (60.0, float, 0.0, 3600.0),
     # How long a thing may go unheard before the Live page draws it as a
@@ -1256,6 +1305,7 @@ TUNING_SPEC = {
     # nothing about positioning changes, and position_timeout still decides
     # when the thing leaves the map altogether.
     "stale_after_secs": (120.0, float, 15.0, 3600.0),
+    "nearest_proxy_secs": (120.0, float, 0.0, 3600.0),   # the nearest-proxy sensor's hold (_publish_nearest_proxy); 0 = off
     # How long a restart may take and still be resumed rather than started
     # cold (see runtime.py). Past it only each thing's last sighting is kept.
     "restore_state_secs": (runtime_mod.DEFAULT_MAX_AGE_SECS, float, 0.0, 86400.0),
@@ -1287,7 +1337,8 @@ TUNING_SPEC = {
     "watch_still_secs": (14400.0, float, 0.0, 86400.0),
     # A phone within this many metres of its owner's worn watch speaks for them
     # in the watch's place: more proxies hear it, so its room holds steadier
-    # (persons.pick). 0 = off, the worn watch always speaks.
+    # (persons.pick). Also how close a phone shut in a room must keep to the worn
+    # watch outside it to be let out (_phone_with_watch_out). 0 = off, the worn watch always speaks.
     "together_m": (5.0, float, 0.0, 30.0),
     # ...until the two have been further apart for this long: the phone was
     # left behind, and the watch speaks.
@@ -1349,6 +1400,14 @@ TUNING_SPEC = {
     # door, the door shut, and the fix sat in his room 2 h while he was published on the Catwalk. Over
     # that day's log no other phone or watch read inside a shut room 10 min. Not pets. 0 is off.
     "door_let_in_secs": (600.0, float, 0.0, 7200.0),
+    # A pet shut in a room is let out once, over this long, its dot was out of the room or its floor
+    # outvoted by the floor margin on most cycles (DOOR_PET_OUT_SHARE) and its collar moved: a cat
+    # walking about is not shut in a room the evidence keeps leaving. Socks, 2026-12-19 10:40: put
+    # in Eilee's Room on a 0.03 floor lead three minutes before its door shut, he walked about the
+    # Sewing Room below for 58 minutes, held there by every brief read back inside. Over two nights
+    # of shut-ins (9) only his two ended sooner (39 and 2 min); a still collar (a cat asleep on the
+    # bed, read through the floor) or none never lets one out. 0 is off.
+    "door_pet_out_secs": (600.0, float, 0.0, 7200.0),
     # A thing in a room when its door shut is only placed outside it once other rooms have led
     # clearly and without a break this long; until then a blip through the wall changes nothing.
     # 300: Fry, really shut in the Office, read outside it for 3.4 minutes at most (2026-12-01).
@@ -1399,6 +1458,10 @@ TUNING_SPEC = {
     # the scrubber, timeline, Activity and the stability KPI - is always for
     # administrators; a stored value is ignored.)
 }
+# Settings that no longer exist. async_apply_tuning skips one that is sent and drops one that is stored,
+# never an error: an automation may still send it, and the Tuning page sends every stored key back.
+REMOVED_TUNING = frozenset({"zone_cross_secs", "zone_cross_floor", "zone_cross_stay_secs", "zone_cross_still_secs",
+                            "zone_circle_exit_m", "zone_circle_exit_secs"})
 
 # Reference fingerprints: receiver-to-receiver ranges, refreshed on a slow
 # cadence at the top of the loop (the receivers do not move).
@@ -1406,7 +1469,16 @@ FINGERPRINT_REFRESH_SECS = 20.0
 # The learned gains are written out this often (when they moved), so a restart starts warm
 # instead of walking the shared gain back from 1.0 and every thing's from scratch.
 FP_GAIN_PERSIST_SECS = 300.0
+# The reference samples are written out this often (when new ones came in). The proxies
+# forward each other's beacons only while Sextant calibrates, so without this a restart
+# would leave the fingerprint with almost no references until the next calibration run.
+FP_REF_PERSIST_SECS = 3600.0
 _fingerprint_db = fingerprint.ReferenceDB()
+# The saved references' lifecycle: "unloaded" until setup has read the store, "pending" until
+# the first refresh restores them (it needs the layout), then "ready"; "failed" when the
+# file could not be read. Only "ready" may save, so nothing overwrites a set not yet merged in.
+_fp_refs_state = "unloaded"
+_pending_fp_refs = None
 # The last cycles' solver inputs per thing, for truth marks (truth.py).
 _truth_buffer = truth_mod.Buffer()
 
@@ -1473,6 +1545,7 @@ def _set_truth_marks(marks):
     """Replace the marks the fingerprint matcher draws references from."""
     _truth_marks[:] = list(marks or [])
     _mark_ref_cache["key"] = None
+    _auto_pin_declined.clear()
 
 
 _kept_pin_tried = {}   # mark id -> when it last tried fresh readings
@@ -1606,14 +1679,24 @@ def _floors_to_solve(candidates, incumbent, fp_floors):
     return to_solve
 
 
+def _zones_box(zone_polys):
+    """(minx, miny, maxx, maxy) around every room, or None without rooms."""
+    boxes = [polygon.bounds for _zone_id, polygon, _buffer_size, _no_go in zone_polys]
+    if not boxes:
+        return None
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
 def _floor_bounds(weighted, zone_polys):
     """The box a floor's solve is held to: its receivers and rooms, with a margin."""
     xs = [p[0] for p in weighted]
     ys = [p[1] for p in weighted]
-    for _zone_id, polygon, _buffer_size, _no_go in zone_polys:
-        minx, miny, maxx, maxy = polygon.bounds
-        xs.extend((minx, maxx))
-        ys.extend((miny, maxy))
+    box = getattr(zone_polys, "zone_box", None)   # _FloorZones: worked out once per layout version
+    if box is None:
+        box = _zones_box(zone_polys)
+    if box is not None:
+        xs.extend((box[0], box[2]))
+        ys.extend((box[1], box[3]))
     margin = 0.1 * max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
     return (min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin)
 
@@ -1825,6 +1908,60 @@ def _restore_fp_gains(saved):
     _persist_fp_gains.saved = _fp_gain_snapshot()
 
 
+def _set_pending_fp_refs(saved):
+    """What load_fp_refs returned at setup: a snapshot (maybe empty) or None (unreadable)."""
+    global _pending_fp_refs, _fp_refs_state
+    if saved is None:
+        _pending_fp_refs, _fp_refs_state = None, "failed"
+        _LOGGER.warning("Fingerprint references not loaded: they will not be saved this run, so the file is kept")
+    else:
+        _pending_fp_refs, _fp_refs_state = saved, "pending"
+
+
+def _restore_fp_refs(layout):
+    """Merge the samples saved before a restart into the reference DB, once."""
+    global _pending_fp_refs, _fp_refs_state
+    if _fp_refs_state != "pending":
+        return
+    saved, _pending_fp_refs, _fp_refs_state = _pending_fp_refs, None, "ready"
+    fresh_run = not _fingerprint_db.pairs()
+    n, dropped = _fingerprint_db.restore(saved, fingerprint.receiver_positions(layout), time.time())
+    if fresh_run and not dropped:
+        _persist_fp_refs.saved_revision = _fingerprint_db.revision   # the file already says this
+    if n:
+        _LOGGER.info("Fingerprint references: %d proxy pairs restored from before the restart", n)
+
+
+async def _save_fp_refs_now(hass, rows, at, revision, now_ts):
+    try:
+        snap = await hass.async_add_executor_job(fingerprint.build_snapshot, rows, at, now_ts)
+        await save_fp_refs(hass, snap)
+    except Exception as e:  # noqa: BLE001
+        _LOGGER.warning("Could not save the fingerprint references: %s", e)
+        return
+    _persist_fp_refs.saved_revision = revision
+
+
+def _persist_fp_refs(hass, now_ts, force=False):
+    """Every FP_REF_PERSIST_SECS (or when forced), start saving the reference samples if they
+    changed since the last successful save; returns the save task, or None."""
+    if not force and now_ts - getattr(_persist_fp_refs, "last", 0.0) < FP_REF_PERSIST_SECS:
+        return None
+    task = getattr(_persist_fp_refs, "task", None)
+    if _fp_refs_state != "ready" or (task is not None and not task.done()) \
+            or _fingerprint_db.revision == getattr(_persist_fp_refs, "saved_revision", None):
+        return None   # the hour starts at a save, so the first samples are saved at once
+    _persist_fp_refs.last = now_ts
+    rows, at = _fingerprint_db.snapshot_rows()
+    try:
+        task = _persist_fp_refs.task = hass.async_create_task(
+            _save_fp_refs_now(hass, rows, at, _fingerprint_db.revision, now_ts))
+    except Exception as e:  # noqa: BLE001
+        _LOGGER.debug("Fingerprint references not saved: %s", e)
+        return None
+    return task
+
+
 def _refresh_fingerprint_references(hass, layout, now_ts):
     """Sample Bermuda's scanner ranging into the reference DB when due."""
     if not _fingerprint_wanted(layout):
@@ -1833,6 +1970,10 @@ def _refresh_fingerprint_references(hass, layout, now_ts):
         return
     _refresh_fingerprint_references.last = now_ts
     _persist_fp_gains(hass, now_ts)
+    positions = fingerprint.receiver_positions(layout)
+    _fingerprint_db.forget_moved(positions, now_ts)
+    _restore_fp_refs(layout)
+    _persist_fp_refs(hass, now_ts)
     ranging = bermuda_source.async_get_scanner_ranging(hass, max_age=fingerprint.REF_MAX_AGE_SECS)
     if ranging is None:
         if not getattr(_refresh_fingerprint_references, "warned", False):
@@ -1843,7 +1984,7 @@ def _refresh_fingerprint_references(hass, layout, now_ts):
                 _tuning(layout, "position_estimator"),
             )
         return
-    _fingerprint_db.ingest(ranging)
+    _fingerprint_db.ingest(ranging, positions=positions, now=now_ts)
 
 
 def _coerce_tuning(key, value, fallback=None):
@@ -1990,7 +2131,7 @@ def _median_distance(reading, window_secs, min_samples):
     once. quality in (0, 1] rises with the sample count, so a distance backed
     by one packet pulls the fit less than one backed by five.
     """
-    history = reading.get("history")
+    history = reading.get("hist_rssi") or reading.get("history")
     ref_power = reading.get("ref_power")
     attenuation = reading.get("attenuation")
     if (
@@ -2004,10 +2145,13 @@ def _median_distance(reading, window_secs, min_samples):
     age = reading.get("age") or 0.0
     newest = None
     samples = []
-    for item in history:
+    # Bermuda's columns are newest first and its stamps never rise, so the first
+    # sample outside the window ends it: a pair keeps 96 and the window holds a few.
+    columns = bool(reading.get("hist_rssi"))
+    for rssi, stamp in _history_pairs(reading):
         try:
-            rssi, stamp = float(item[0]), float(item[1])
-        except (TypeError, ValueError, IndexError):
+            rssi, stamp = float(rssi), float(stamp)
+        except (TypeError, ValueError):
             continue
         if not math.isfinite(rssi) or rssi >= 0:
             continue    # Android's 127 = "no RSSI", relayed as +127 dBm by some proxies; no BLE reading is >= 0 dBm
@@ -2015,17 +2159,31 @@ def _median_distance(reading, window_secs, min_samples):
             newest = stamp
         if age + (newest - stamp) <= window_secs:
             samples.append(rssi)
+        elif columns and age + (newest - stamp) > window_secs:   # really outside, not a NaN stamp
+            break
     if len(samples) < max(1, int(min_samples)):
         return None
-    rssi_med = float(np.median(samples))
+    # Plain Python: ~20 samples per reading, every reading of every thing each
+    # cycle, on the event loop - numpy's per-call overhead was most of the cost.
+    rssi_med = float(fingerprint._median(samples))
     distance = 10.0 ** ((ref_power - (rssi_med + offset)) / (10.0 * attenuation))
     quality = min(1.0, len(samples) / MEDIAN_TARGET_SAMPLES)
     # Five jumpy samples deserve less trust than five tight ones. The spread is
     # the MAD scaled to a standard deviation, so one glitch does not count.
-    spread = 1.4826 * float(np.median(np.abs(np.asarray(samples) - rssi_med)))
+    spread = 1.4826 * float(fingerprint._median([abs(rssi - rssi_med) for rssi in samples]))
     if spread > MEDIAN_SPREAD_REF_DB:
         quality *= MEDIAN_SPREAD_REF_DB / spread
     return distance, quality
+
+
+def _history_pairs(reading):
+    """A reading's RSSI samples as (rssi, stamp), newest first: from Bermuda's
+    flat columns (``hist_rssi``/``hist_stamp``, feature rssi_history_columns)
+    or its older list of pairs."""
+    rssi = reading.get("hist_rssi")
+    if rssi:   # unpacked straight from zip, so it reuses one tuple for every sample
+        return zip(rssi, reading.get("hist_stamp") or (), strict=False)
+    return ((item[0], item[1]) for item in reading.get("history") or () if isinstance(item, (list, tuple)) and len(item) >= 2)
 
 
 def _stale_limit(reading, max_age, factor):
@@ -2037,11 +2195,28 @@ def _stale_limit(reading, max_age, factor):
     factor 0, it is ``max_age``."""
     if not max_age or not factor or not isinstance(reading, dict):
         return max_age
-    stamps = []
-    for item in reading.get("history") or []:
+    rssi = reading.get("hist_rssi")
+    stamps = reading.get("hist_stamp") if rssi else None
+    if type(stamps) is tuple:
+        # Bermuda's columns: the gaps and their sort without a Python loop. A stamp
+        # that is not a finite number sends it to the sample-by-sample walk below.
+        stamps = stamps[:len(rssi)]
+        if len(stamps) < 3:
+            return max_age
         try:
-            stamp = float(item[1])
-        except (TypeError, ValueError, IndexError):
+            gaps = sorted(map(abs, map(operator.sub, stamps, stamps[1:])))
+            usable = math.isfinite(sum(gaps))
+        except TypeError:
+            usable = False
+        if usable:
+            mid = len(gaps) // 2
+            gap = gaps[mid] if len(gaps) % 2 else (gaps[mid - 1] + gaps[mid]) / 2
+            return min(float(max_age), max(STALE_FLOOR_SECS, factor * gap))
+    stamps = []
+    for _rssi, stamp in _history_pairs(reading):
+        try:
+            stamp = float(stamp)
+        except (TypeError, ValueError):
             continue
         if math.isfinite(stamp):
             stamps.append(stamp)
@@ -2079,6 +2254,43 @@ def _select_receivers(entries, max_receivers, max_range, near_always):
         kept.append(point)
         heard.append((entry[2] if len(entry) > 2 else None, round(float(distance), 2)))
     return kept, heard
+
+
+def _extra_voters(entries, heard, no_vote, max_receivers, max_range):
+    """The voters to score a floor's fit with beyond the ones its solve kept.
+
+    The cap in _select_receivers is for the position: the far proxies are noise
+    there. But a floor's confidence counts the voters among the kept ones, so
+    every position-only proxy (floor_vote off) inside the cap pushed a voter
+    out of the count: a cat under a row of non-voting ceiling lights had two
+    Basement voters of the eight kept, and the floor above, all voters, won on
+    coverage with its proxies further away (Leela, 2026-12-22). So the next
+    nearest voters are added back, for the score only, until the floor has
+    ``max_receivers`` voters or runs out inside ``max_range``.
+
+    Returns ``(points, heard)``, nearest first: the points in the solver's
+    weighted shape ``(x, y, r, quality, slant_px)``, ``heard`` the (name,
+    distance) pairs behind them. Nothing when there is no cap or no name to
+    tell a proxy by.
+    """
+    if not max_receivers or not no_vote:
+        return [], []
+    # Counted per kept point, as the fit score counts them.
+    short = max(int(max_receivers), 3) - sum(1 for name, _m in heard if name not in no_vote)
+    if short <= 0 or len(heard) >= len(entries):
+        return [], []   # the usual cycle: nobody crowded out, nothing sorted
+    seen = {name for name, _m in heard}
+    points, extra = [], []
+    for entry in sorted(entries, key=lambda e: e[0]):
+        if len(points) >= short:
+            break
+        distance, pt, name = entry[0], entry[1], entry[2] if len(entry) > 2 else None
+        if name is None or name in seen or name in no_vote or (max_range and distance > max_range):
+            continue
+        seen.add(name)
+        points.append((pt[0], pt[1], pt[2], pt[4] if len(pt) > 4 else 1.0, pt[3]))
+        extra.append((name, round(float(distance), 2)))
+    return points, extra
 
 
 def _thing_height(data, entity=None):
@@ -2447,177 +2659,201 @@ CYCLE_ERROR_REPEAT_EVERY = 40   # roughly every ten minutes at a 15 s cycle
 _thing_error_counts = {}
 
 
+@world.tick("cycle")
+async def _cycle_once(hass):
+    """One pass of the positioning loop. True: it already did its own waiting, so the next pass follows at once."""
+    global tracked_entities, new_global_data
+    # Receiver liveness and the self-localization accuracy sensor are
+    # receiver-side diagnostics, independent of how many beacons are being
+    # tracked — so they run on their own slow cadence at the TOP of the loop,
+    # BEFORE the "too few things" early-continues below (otherwise a fresh
+    # deploy, or any time nobody is home, would never publish them).
+    now_ts = time.time()
+    if now_ts - getattr(update_tracked_entities, "last_liveness", 0.0) >= RECEIVER_DUMP_INTERVAL:
+        update_tracked_entities.last_liveness = now_ts
+        try:
+            await update_receiver_liveness(hass)
+        except Exception as e:  # outside the cycle's try: raising here ended the loop for good
+            _LOGGER.warning("Sextant receiver liveness update failed: %s", e)
+
+    # Runs on the first tick too, so a fresh deploy shows a value quickly.
+    # The scipy solves run in the executor so the loop is never blocked; the
+    # calibration sample deques are snapshotted here on the loop thread first
+    # to avoid a "mutated during iteration" race with calibration's ingest.
+    # Skipped entirely while the accuracy sensor is not live in HA (the
+    # user disabled it, or it has not been added yet): a leave-one-out
+    # solve over every placed receiver is real work, and its only consumer
+    # here is that sensor. The /api/sextant/selftest endpoint computes on
+    # demand and is unaffected.
+    if (
+        now_ts - getattr(update_tracked_entities, "last_selftest", 0.0) >= SELFTEST_SENSOR_INTERVAL
+        and _sensor_is_live(hass, ACCURACY_ENTITY_ID)
+    ):
+        update_tracked_entities.last_selftest = now_ts
+        try:
+            samples = _range_samples(hass)
+            result = await hass.async_add_executor_job(run_selftest, hass, samples)
+            state, attrs = _selftest_summary(result)
+            update_sextant_sensor_state(hass, ACCURACY_ENTITY_ID, state, attrs)
+        except Exception as e:  # never let the diagnostic sensor stall tracking
+            _LOGGER.warning("Sextant self-test sensor update failed: %s", e)
+
+    # Persist the position history at a slow cadence (and prune expired day
+    # segments hourly), so a restart does not lose the scrubback window.
+    if now_ts - getattr(update_tracked_entities, "last_history_flush", 0.0) >= HISTORY_FLUSH_INTERVAL:
+        update_tracked_entities.last_history_flush = now_ts
+        prune_due = now_ts - getattr(update_tracked_entities, "last_history_prune", 0.0) >= 3600
+        if prune_due:
+            update_tracked_entities.last_history_prune = now_ts
+        try:
+            await flush_position_history(hass, prune=prune_due)
+        except Exception as e:  # disk trouble must not stop tracking
+            _LOGGER.warning("Sextant position history flush failed: %s", e)
+
+    try:
+        # This used to render a Jinja template that selected every
+        # "sensor.*_distance_to_*" and then intersect it with the Bermuda
+        # ones. The intersection was provably the second list: both walk
+        # the sensor states and both require "_distance_to_"
+        # in the id, so the template only ever added look-alikes from other
+        # integrations for the next line to discard again. Rendering a
+        # template over every sensor state, once a second, to compute a
+        # superset of a list we already have was the single cost in this
+        # loop that grew with the size of the user's Home Assistant rather
+        # than with the number of beacons.
+        await prune_stale_positions(hass)
+
+        # Which devices to track, and how many usable readings exist.
+        #
+        # Both used to be derived from the distance entities, which meant
+        # "trackable" really meant "has entities enabled". Ask Bermuda what
+        # it is actually tracking instead: it creates those entities only
+        # for devices with create_sensor set, so the two agree - except the
+        # API answer still works when the entities are disabled.
+        _tag_beacons.clear()   # refilled below with Bermuda's devices; without them a row logs none, not last cycle's
+        _tag_activity.clear()
+        tracked_prefixes = bermuda_source.async_get_tracked_device_prefixes(hass)
+        if tracked_prefixes is not None:
+            # Bermuda's tracked set is authoritative: anything Sextant still
+            # carries for a device outside it (untracked while HA was down)
+            # is an orphan and goes. One set comparison per cycle.
+            from .sensor import prune_sensors_for_untracked  # noqa: PLC0415 - sensor imports this package
+            # A slug Bermuda reports now is tracked, even one the cached set has not caught up with.
+            devices = bermuda_source.async_get_tracked_devices(hass)
+            ids = bermuda_source.async_get_tracked_unique_ids(hass, devices)
+            # Robots are Sextant's own things, not Bermuda's: keep theirs.
+            full_tracked = set(tracked_prefixes) | set(robot_things(get_layout(hass))) | set(ids or ())
+            prune_sensors_for_untracked(hass, full_tracked)
+            # Before the guards below: a tag's battery needs no fix, only an advert.
+            from .sensor import publish_tag_batteries  # noqa: PLC0415 - sensor.py imports this package
+            publish_tag_batteries(hass, tag_battery.levels_now(hass, devices))
+            _tag_beacons.update(tag_battery.beacons_now(hass, devices))
+            # Each collar's activity once a cycle, before any thing can stop short of a fix (dark floor,
+            # too few readings): a shake on such a cycle still ends a still run (_collar_holds_floor).
+            for slug, beacon in _tag_beacons.items():
+                _tag_activity[slug] = act = _activity(slug, beacon)
+                _collar_seen(slug, act, time.time(), beacon.get("age"))
+            tag_battery.watch(devices)
+            # A device Bermuda renamed under a new slug: its settings
+            # follow it there, matched by the stable unique_id thing_ids
+            # remembers - before the sweep below could delete them.
+            if ids:
+                await carry_renamed_thing_settings(hass, full_tracked, ids)
+            # And what the sensors' reconcile cannot reach - the settings of
+            # a slug Bermuda has left for good - goes too, once the grace in
+            # sweep_untracked_things has run out.
+            await sweep_untracked_things(hass, full_tracked)
+            unique_values = sorted(tracked_prefixes)
+            # One snapshot for the whole cycle (bermuda_source.hold): released below.
+            bermuda_source.hold(hass, True)
+            # With the stamps when the stale rule is on, so presence drops a
+            # reading by the rule the solver uses, from the one snapshot.
+            # History when the solver will want it (update_receiver_radii's want_history),
+            # so one build serves the count and every thing.
+            cycle_tuning = get_layout(hass) or {}
+            readings = bermuda_source.async_get_readings(
+                hass, include_history=_tuning(cycle_tuning, "distance_estimator") == "median"
+                or bool(_tuning(cycle_tuning, "stale_interval_factor"))) or {}
+            # Count device<->scanner pairs with a live distance, which is
+            # what the entity count approximated before.
+            num_points = sum(
+                1
+                for (prefix, _slug), reading in readings.items()
+                if prefix in tracked_prefixes and reading.get("distance") is not None
+            )
+        else:
+            tracked_entities = _bermuda_distance_sensor_ids(hass)
+            num_points = len(tracked_entities)
+            unique_values = list(
+                {item.split("_distance_to_")[0].replace("sensor.", "") for item in tracked_entities}
+            )
+
+        if not unique_values:
+            _LOGGER.info("There are no devices present to track, sleep 10 seconds")
+            _update_people(hass)
+            api_mod.run_after_cycle(hass)
+            _maintain_dead_issues(hass)
+            bermuda_source.hold(hass, False)   # not through the backoff
+            await asyncio.sleep(10)
+            return True  # Skip and start over
+        if num_points < 3:
+            _LOGGER.info("There are not enough things with available data to track, sleep 10 seconds")
+            # Too few readings to solve, but a thing one proxy still hears is here, not leaving.
+            heard_now = _heard_now(hass, readings if tracked_prefixes is not None else None, tracked_entities)
+            for ent in heard_now & set(unique_values):
+                _last_seen[ent] = {**(_last_seen.get(ent) or {}), "updated": time.time()}
+            _update_people(hass)
+            api_mod.run_after_cycle(hass)
+            _maintain_dead_issues(hass)
+            bermuda_source.hold(hass, False)   # not through the backoff
+            await asyncio.sleep(10)
+            return True  # Skip and start over
+        # A thing added to Bermuda since setup has no sensors yet.
+        from .sensor import ensure_sensors_for_things  # sensor.py imports this package
+        ensure_sensors_for_things(hass, unique_values)
+        async with FRAME_LOCK:
+            # Use a separate copy per entity to avoid cross-entity mutation side effects.
+            layout, version = get_layout(hass), get_layout_version(hass)
+            epochs = dict(_frame_epoch)   # the frames this layout copy is in (sextant.import_layout's transform)
+            _refresh_fingerprint_references(hass, layout, now_ts)
+            new_global_data = [{"entity": ent, "data": _thing_layout(layout), "epochs": epochs} for ent in unique_values]
+
+            started = time.perf_counter()
+            await process_entities(hass, new_global_data, cycle=(layout, version))
+            _cycle_last.update(at=time.time(), ms=round((time.perf_counter() - started) * 1000.0))
+        async_dispatcher_send(hass, SIGNAL_BPS_UPDATE, _push_payload(hass))
+        api_mod.run_after_cycle(hass)
+
+    except Exception as e:  # noqa: BLE001 - one bad cycle must not end the loop
+        # Loudly, and with the traceback. This used to log "Error executing
+        # Jinja code" at INFO, where the recorder's WARNING+ log file never
+        # showed it: a cycle that raised every fifteen seconds looked
+        # exactly like a cycle that ran, and a restore that crashed the
+        # elections was invisible for a day. Repeats of the same failure
+        # are counted rather than repeated, so a persistent one does not
+        # bury the log.
+        global _cycle_error_last, _cycle_error_count, _cycle_error_at, _cycle_error_where
+        message = f"{type(e).__name__}: {e}"
+        _cycle_error_at = time.time()
+        import traceback  # noqa: PLC0415 - only on a failure
+        ours = [f for f in traceback.extract_tb(e.__traceback__) if "/sextant/" in f.filename.replace("\\", "/")]
+        _cycle_error_where = f"{ours[-1].filename.replace(chr(92), '/').rsplit('/', 1)[-1]}:{ours[-1].lineno} in {ours[-1].name}" if ours else None
+        if message == _cycle_error_last:
+            _cycle_error_count += 1
+            if _cycle_error_count % CYCLE_ERROR_REPEAT_EVERY == 0:
+                _LOGGER.error("Positioning cycle still failing (%d times): %s", _cycle_error_count, message)
+        else:
+            _cycle_error_last, _cycle_error_count = message, 1
+            _LOGGER.exception("Positioning cycle failed: %s", message)
+    finally:
+        bermuda_source.hold(hass, False)
+
+
 async def update_tracked_entities(hass):
     """Update tracked_entities with the result of the Jinja code once per second."""
-    global tracked_entities, new_global_data
     while True:
-        # Receiver liveness and the self-localization accuracy sensor are
-        # receiver-side diagnostics, independent of how many beacons are being
-        # tracked — so they run on their own slow cadence at the TOP of the loop,
-        # BEFORE the "too few things" early-continues below (otherwise a fresh
-        # deploy, or any time nobody is home, would never publish them).
-        now_ts = time.time()
-        if now_ts - getattr(update_tracked_entities, "last_liveness", 0.0) >= RECEIVER_DUMP_INTERVAL:
-            update_tracked_entities.last_liveness = now_ts
-            try:
-                await update_receiver_liveness(hass)
-            except Exception as e:  # outside the cycle's try: raising here ended the loop for good
-                _LOGGER.warning("Sextant receiver liveness update failed: %s", e)
-
-        # Runs on the first tick too, so a fresh deploy shows a value quickly.
-        # The scipy solves run in the executor so the loop is never blocked; the
-        # calibration sample deques are snapshotted here on the loop thread first
-        # to avoid a "mutated during iteration" race with calibration's ingest.
-        # Skipped entirely while the accuracy sensor is not live in HA (the
-        # user disabled it, or it has not been added yet): a leave-one-out
-        # solve over every placed receiver is real work, and its only consumer
-        # here is that sensor. The /api/sextant/selftest endpoint computes on
-        # demand and is unaffected.
-        if (
-            now_ts - getattr(update_tracked_entities, "last_selftest", 0.0) >= SELFTEST_SENSOR_INTERVAL
-            and _sensor_is_live(hass, ACCURACY_ENTITY_ID)
-        ):
-            update_tracked_entities.last_selftest = now_ts
-            try:
-                samples = {k: list(v) for k, v in get_calibration_state(hass).get("samples", {}).items()}
-                result = await hass.async_add_executor_job(run_selftest, hass, samples)
-                state, attrs = _selftest_summary(result)
-                update_sextant_sensor_state(hass, ACCURACY_ENTITY_ID, state, attrs)
-            except Exception as e:  # never let the diagnostic sensor stall tracking
-                _LOGGER.warning("Sextant self-test sensor update failed: %s", e)
-
-        # Persist the position history at a slow cadence (and prune expired day
-        # segments hourly), so a restart does not lose the scrubback window.
-        if now_ts - getattr(update_tracked_entities, "last_history_flush", 0.0) >= HISTORY_FLUSH_INTERVAL:
-            update_tracked_entities.last_history_flush = now_ts
-            prune_due = now_ts - getattr(update_tracked_entities, "last_history_prune", 0.0) >= 3600
-            if prune_due:
-                update_tracked_entities.last_history_prune = now_ts
-            try:
-                await flush_position_history(hass, prune=prune_due)
-            except Exception as e:  # disk trouble must not stop tracking
-                _LOGGER.warning("Sextant position history flush failed: %s", e)
-
-        try:
-            # This used to render a Jinja template that selected every
-            # "sensor.*_distance_to_*" and then intersect it with the Bermuda
-            # ones. The intersection was provably the second list: both walk
-            # hass.states.async_all("sensor") and both require "_distance_to_"
-            # in the id, so the template only ever added look-alikes from other
-            # integrations for the next line to discard again. Rendering a
-            # template over every sensor state, once a second, to compute a
-            # superset of a list we already have was the single cost in this
-            # loop that grew with the size of the user's Home Assistant rather
-            # than with the number of beacons.
-            await prune_stale_positions(hass)
-
-            # Which devices to track, and how many usable readings exist.
-            #
-            # Both used to be derived from the distance entities, which meant
-            # "trackable" really meant "has entities enabled". Ask Bermuda what
-            # it is actually tracking instead: it creates those entities only
-            # for devices with create_sensor set, so the two agree - except the
-            # API answer still works when the entities are disabled.
-            _tag_beacons.clear()   # refilled below with Bermuda's devices; without them a row logs none, not last cycle's
-            tracked_prefixes = bermuda_source.async_get_tracked_device_prefixes(hass)
-            if tracked_prefixes is not None:
-                # Bermuda's tracked set is authoritative: anything Sextant still
-                # carries for a device outside it (untracked while HA was down)
-                # is an orphan and goes. One set comparison per cycle.
-                from .sensor import prune_sensors_for_untracked  # noqa: PLC0415 - sensor imports this package
-                # A slug Bermuda reports now is tracked, even one the cached set has not caught up with.
-                devices = bermuda_source.async_get_tracked_devices(hass)
-                ids = bermuda_source.async_get_tracked_unique_ids(hass, devices)
-                # Robots are Sextant's own things, not Bermuda's: keep theirs.
-                full_tracked = set(tracked_prefixes) | set(robot_things(get_layout(hass))) | set(ids or ())
-                prune_sensors_for_untracked(hass, full_tracked)
-                # Before the guards below: a tag's battery needs no fix, only an advert.
-                from .sensor import publish_tag_batteries  # noqa: PLC0415 - sensor.py imports this package
-                publish_tag_batteries(hass, tag_battery.levels_now(hass, devices))
-                _tag_beacons.update(tag_battery.beacons_now(hass, devices))
-                tag_battery.watch(devices)
-                # A device Bermuda renamed under a new slug: its settings
-                # follow it there, matched by the stable unique_id thing_ids
-                # remembers - before the sweep below could delete them.
-                if ids:
-                    await carry_renamed_thing_settings(hass, full_tracked, ids)
-                # And what the sensors' reconcile cannot reach - the settings of
-                # a slug Bermuda has left for good - goes too, once the grace in
-                # sweep_untracked_things has run out.
-                await sweep_untracked_things(hass, full_tracked)
-                unique_values = sorted(tracked_prefixes)
-                # With the stamps when the stale rule is on, so presence drops a
-                # reading by the rule the solver uses, from the one snapshot.
-                readings = bermuda_source.async_get_readings(
-                    hass, include_history=bool(_tuning(get_layout(hass) or {}, "stale_interval_factor"))) or {}
-                # Count device<->scanner pairs with a live distance, which is
-                # what the entity count approximated before.
-                num_points = sum(
-                    1
-                    for (prefix, _slug), reading in readings.items()
-                    if prefix in tracked_prefixes and reading.get("distance") is not None
-                )
-            else:
-                tracked_entities = _bermuda_distance_sensor_ids(hass)
-                num_points = len(tracked_entities)
-                unique_values = list(
-                    {item.split("_distance_to_")[0].replace("sensor.", "") for item in tracked_entities}
-                )
-
-            if not unique_values:
-                _LOGGER.info("There are no devices present to track, sleep 10 seconds")
-                _update_people(hass)
-                _maintain_dead_issues(hass)
-                await asyncio.sleep(10)
-                continue  # Skip and start over
-            if num_points < 3:
-                _LOGGER.info("There are not enough things with available data to track, sleep 10 seconds")
-                # Too few readings to solve, but a thing one proxy still hears is here, not leaving.
-                heard_now = _heard_now(hass, readings if tracked_prefixes is not None else None, tracked_entities)
-                for ent in heard_now & set(unique_values):
-                    _last_seen[ent] = {**(_last_seen.get(ent) or {}), "updated": time.time()}
-                _update_people(hass)
-                _maintain_dead_issues(hass)
-                await asyncio.sleep(10)
-                continue  # Skip and start over
-            # A thing added to Bermuda since setup has no sensors yet.
-            from .sensor import ensure_sensors_for_things  # sensor.py imports this package
-            ensure_sensors_for_things(hass, unique_values)
-            async with FRAME_LOCK:
-                # Use a separate copy per entity to avoid cross-entity mutation side effects.
-                layout, version = get_layout(hass), get_layout_version(hass)
-                epochs = dict(_frame_epoch)   # the frames this layout copy is in (sextant.import_layout's transform)
-                _refresh_fingerprint_references(hass, layout, now_ts)
-                new_global_data = [{"entity": ent, "data": _thing_layout(layout), "epochs": epochs} for ent in unique_values]
-
-                started = time.perf_counter()
-                await process_entities(hass, new_global_data, cycle=(layout, version))
-                _cycle_last.update(at=time.time(), ms=round((time.perf_counter() - started) * 1000.0))
-            async_dispatcher_send(hass, SIGNAL_BPS_UPDATE, _push_payload(hass))
-
-        except Exception as e:  # noqa: BLE001 - one bad cycle must not end the loop
-            # Loudly, and with the traceback. This used to log "Error executing
-            # Jinja code" at INFO, where the recorder's WARNING+ log file never
-            # showed it: a cycle that raised every fifteen seconds looked
-            # exactly like a cycle that ran, and a restore that crashed the
-            # elections was invisible for a day. Repeats of the same failure
-            # are counted rather than repeated, so a persistent one does not
-            # bury the log.
-            global _cycle_error_last, _cycle_error_count, _cycle_error_at, _cycle_error_where
-            message = f"{type(e).__name__}: {e}"
-            _cycle_error_at = time.time()
-            import traceback  # noqa: PLC0415 - only on a failure
-            ours = [f for f in traceback.extract_tb(e.__traceback__) if "/sextant/" in f.filename.replace("\\", "/")]
-            _cycle_error_where = f"{ours[-1].filename.replace(chr(92), '/').rsplit('/', 1)[-1]}:{ours[-1].lineno} in {ours[-1].name}" if ours else None
-            if message == _cycle_error_last:
-                _cycle_error_count += 1
-                if _cycle_error_count % CYCLE_ERROR_REPEAT_EVERY == 0:
-                    _LOGGER.error("Positioning cycle still failing (%d times): %s", _cycle_error_count, message)
-            else:
-                _cycle_error_last, _cycle_error_count = message, 1
-                _LOGGER.exception("Positioning cycle failed: %s", message)
-
-        await _wait_for_next_cycle()
+        if not await _cycle_once(hass):
+            await _wait_for_next_cycle()
 
 
 # State strings that mean "not working" when a status/availability entity is read.
@@ -2662,10 +2898,7 @@ def _bermuda_distance_sensor_ids(hass):
 
     ent_reg = er.async_get(hass)
     ids = []
-    for st in hass.states.async_all("sensor"):
-        eid = st.entity_id
-        if "_distance_to_" not in eid:
-            continue
+    for eid in world.entity_ids(hass, "sensor", "_distance_to_"):
         entry = ent_reg.async_get(eid)
         if entry is None or entry.platform != "bermuda":
             continue
@@ -2693,7 +2926,7 @@ def _scanner_slugs_and_readings(hass):
         return slugs, with_reading
 
     with_reading = set()
-    for st in hass.states.async_all("sensor"):
+    for st in world.states(hass, "sensor", "_distance_to_"):
         eid = st.entity_id
         if eid not in allowed:
             continue
@@ -2833,6 +3066,8 @@ async def async_resolve_receiver_addresses(hass) -> bool:
     directory = bermuda_source.async_get_scanner_directory(hass)
     if not directory:
         return False
+    _proxy_names.clear()
+    _proxy_names.update((address, s["name"]) for address, s in directory.items() if s.get("name"))
     layout = get_layout(hass)
     if not isinstance(layout, dict):
         return False
@@ -2953,7 +3188,7 @@ def _scanner_linking(hass, coordinates_json):
             by_slug.setdefault(scanner_slug, []).append({"device": device_slug, "entity_id": eid, "state": state})
     else:
         allowed = set(_bermuda_distance_sensor_ids(hass))
-        for st in hass.states.async_all("sensor"):
+        for st in world.states(hass, "sensor", "_distance_to_"):
             eid = st.entity_id
             if eid not in allowed:
                 continue
@@ -3034,7 +3269,7 @@ def _beacon_links(hass):
             })
     else:
         allowed = set(_bermuda_distance_sensor_ids(hass))
-        for st in hass.states.async_all("sensor"):
+        for st in world.states(hass, "sensor", "_distance_to_"):
             eid = st.entity_id
             if eid not in allowed:
                 continue
@@ -3061,6 +3296,36 @@ def _beacon_links(hass):
         for r in recs:
             r.pop("_m", None)  # internal sort key only
         out.append({"device": device, "receivers": recs})
+    return out
+
+
+@world.reads("bermuda.dump")
+async def _dump_devices(hass):
+    """What _refresh_dump_ages needs of Bermuda's dump, or None. Numbered, not keyed as the dump
+    is: its keys are device ids, and a recording never holds one."""
+    try:
+        devices = await wait_for(
+            hass.services.async_call(
+                "bermuda", "dump_devices", {"configured_devices": True},
+                blocking=True, return_response=True,
+            ),
+            timeout=DUMP_DEVICES_TIMEOUT_S,
+        ) or {}
+    except TimeoutError:
+        _LOGGER.warning(
+            "Receiver liveness: bermuda.dump_devices timed out after %ss; "
+            "skipping this refresh", DUMP_DEVICES_TIMEOUT_S,
+        )
+        return None
+    except Exception as e:
+        _LOGGER.info(f"Receiver liveness: dump_devices unavailable: {e}")
+        return None
+    if not isinstance(devices, dict):
+        return None
+    out = {}
+    for i, dev in enumerate(d for d in devices.values() if isinstance(d, dict)):
+        scanner = dev.get("_is_scanner") is True
+        out[i] = {"last_seen": dev.get("last_seen"), "_is_scanner": scanner, "name": dev.get("name") if scanner else None}
     return out
 
 
@@ -3185,25 +3450,8 @@ async def update_receiver_liveness(hass):
         dom["rl_anchor_wall"] = time.time()
         dom["rl_newest"] = None  # not a dump; nothing to re-anchor against
     else:
-        try:
-            devices = await wait_for(
-                hass.services.async_call(
-                    "bermuda", "dump_devices", {"configured_devices": True},
-                    blocking=True, return_response=True,
-                ),
-                timeout=DUMP_DEVICES_TIMEOUT_S,
-            ) or {}
-        except TimeoutError:
-            _LOGGER.warning(
-                "Receiver liveness: bermuda.dump_devices timed out after %ss; "
-                "skipping this refresh", DUMP_DEVICES_TIMEOUT_S,
-            )
-            devices = None
-        except Exception as e:
-            _LOGGER.info(f"Receiver liveness: dump_devices unavailable: {e}")
-            devices = None
-
-        if isinstance(devices, dict):
+        devices = await _dump_devices(hass)
+        if devices is not None:
             _refresh_dump_ages(hass, dom, devices)
     ages = dom.get("rl_ages", {})
     elapsed = max(0.0, time.time() - dom["rl_anchor_wall"]) if dom.get("rl_anchor_wall") else 0.0
@@ -3239,12 +3487,12 @@ async def update_receiver_liveness(hass):
         # ESPHome keeps its status sensor available with state "off" when the
         # proxy disconnects, so "any entity not unavailable" would miss it.
         for eid in eids:
-            st = hass.states.get(eid)
+            st = world.state(hass, eid)
             if st and st.attributes.get("device_class") == "connectivity" and st.state is not None:
                 return _state_looks_online(st.state)
         saw_state = False
         for eid in eids:
-            st = hass.states.get(eid)
+            st = world.state(hass, eid)
             if st is None or st.state is None:
                 continue
             saw_state = True
@@ -3267,7 +3515,7 @@ async def update_receiver_liveness(hass):
             if api_ages is None:
                 guessed.add(slug)  # the dump's ages only grow while dump_devices is failing
             return (age + elapsed) <= RECEIVER_OFFLINE_SECS
-        st = hass.states.get(f"binary_sensor.{slug}_status")
+        st = world.state(hass, f"binary_sensor.{slug}_status")
         if st and st.attributes.get("device_class") == "connectivity":
             return _state_looks_online(st.state)
         resolved = device_online(slug)
@@ -3351,6 +3599,7 @@ async def update_receiver_radii(hass, eids, gap_rule=True):
     median_window = _median_window(eids["data"], eids["entity"])
     median_min = _tuning(eids["data"], "median_min_samples")
     stale_factor = _tuning(eids["data"], "stale_interval_factor") if gap_rule else 0
+    stale_below = min(max_age, STALE_FLOOR_SECS) if max_age and stale_factor else 0
     # The stale rule needs the stamps whichever estimator is in use: without
     # them every reading lived the full reading_max_age, and a proxy that had
     # stopped hearing a thing held the fix at the old spot for that long.
@@ -3408,7 +3657,7 @@ async def update_receiver_radii(hass, eids, gap_rule=True):
                     receiver.pop("distance", None)
                     continue
             else:
-                rec_value = hass.states.get(entity_id)
+                rec_value = world.state(hass, entity_id)
                 if rec_value is None:
                     continue
                 age = _reading_age_secs(rec_value)
@@ -3442,7 +3691,9 @@ async def update_receiver_radii(hass, eids, gap_rule=True):
             # fix to a receiver that can no longer see the device. Removing
             # "distance" takes this receiver out of the cycle's candidate
             # solve (see extract_candidate_floors).
-            limit = _stale_limit(reading, max_age, stale_factor)
+            # No limit is under min(max_age, STALE_FLOOR_SECS), so a reading younger
+            # than that is not stale and its gaps need no working out.
+            limit = max_age if age is not None and age <= stale_below else _stale_limit(reading, max_age, stale_factor)
             if limit and age is not None and age > limit:
                 gap_dropped += age <= max_age and _solves(receiver)
                 receiver.pop("distance", None)
@@ -3661,6 +3912,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             "min_wr": min_wr, "stable_hint": stable_hint, "scale": scale,
             "zone_polys": zone_polys,
             "no_vote": cand.get("no_vote") or set(),
+            "vote_extra": cand.get("vote_extra") or [], "vote_heard": cand.get("vote_heard") or [],
             "fingerprint": None if not thing_vec or floor_name not in refs_by_floor else {
                 "mode": estimator,
                 "thing": thing_vec,
@@ -3724,7 +3976,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             "fix": fix,
             "weighted": weighted,
             "heard": job.get("heard") or [],   # (proxy, metres) behind this floor's solve
-            "no_vote": job.get("no_vote") or (),
+            "vote_heard": job.get("vote_heard") or [],   # voters beyond the cap, scored but not solved with
             "bounds": floor_bounds,
             "zone_polys": zone_polys,
             "scale": scale,
@@ -3825,6 +4077,8 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             # catwalk went from eight receivers to three and the floor below
             # won on what was left, and no telemetry said so.
             "heard": [[name, metres] for name, metres in (solved[f].get("heard") or [])],
+            # The voters beyond the cap that the fit was also scored on (_extra_voters).
+            **({"voters": [[name, metres] for name, metres in solved[f]["vote_heard"]]} if solved[f].get("vote_heard") else {}),
             # The shadow fix with the other floors' proxies borrowed (logged only).
             **({"cross": shadows[f]} if f in shadows else {}),
         }
@@ -3853,65 +4107,22 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
     margin, switch_secs = _floor_margin(layout, entity, tenure, shut_in)
     held = _floor_held(zs, (_floor_challenge.get(entity) or {}).get("led", now))
     companion = not shut_in and _companion_holds_floor(hass, layout, entity, incumbent, now)
+    collar = not shut_in and _collar_holds_floor(layout, entity, now)
     parked = bool(zs.get("locked") and _tuning(layout, "park_move_m") > 0
                   and (layout.get("thing_classes") or {}).get(entity) in UNATTENDED_CLASSES)
     lowest_floor_name, challenge = _elect_floor(
         probs, incumbent, solved, _floor_challenge.get(entity),
         now=now, switch_secs=switch_secs, margin=margin, scores=scores,
-        held=held, shut_in=shut_in or companion, parked=parked,
+        held=held, shut_in=shut_in or companion or collar, parked=parked,
     )
     if replay_in is not None:
-        replay_in["el"].update(held=held, door=bool(shut_in), comp=companion, park=parked, pick=lowest_floor_name)
+        replay_in["el"].update(held=held, door=bool(shut_in), comp=companion, collar=collar, park=parked, pick=lowest_floor_name)
     if challenge is None:
         _floor_challenge.pop(entity, None)
     else:
         _floor_challenge[entity] = challenge
     if lowest_floor_name is None:
         return  # nothing electable this cycle: keep last values
-
-    # Cross-over (see _cross_over): the room the nearest proxies on any floor name
-    # moves a phone or watch at once, and takes the floor with it. The floor
-    # election above waits out a two-minute lead on a walk downstairs; the proxies
-    # at the bottom of the stairs say so in seconds.
-    cross = claim = None
-    proxied = ()
-    if (layout.get("thing_classes") or {}).get(entity) in ("phone", "watch"):
-        cross_secs = _tuning(layout, "zone_cross_secs")
-        acts = cross_secs > 0 and incumbent is not None and bool(_tuning(layout, "zone_hysteresis"))
-        pulls = bool(_tuning(layout, "zone_cross_floor"))
-        # A shut room is no contender (nor does it block the next room from challenging); the thing's own room always is.
-        shut = {f: _closed_rooms(hass, s["zone_polys"], layout, now) for f, s in solved.items()} if acts else {}
-        if incumbent in shut:
-            shut[incumbent] -= _arrived_through(entity, incumbent, _doors_shut(hass, solved[incumbent]["zone_polys"], now), layout, now)
-        heard_rooms = [
-            (metres, (f, room)) for f, s in solved.items()
-            for pt, (name, metres) in zip(s["weighted"], s.get("heard") or ())
-            # A proxy with no floor vote names no room: the open basement's ceiling lights, four of
-            # them nearer than the Home Theater's own proxies, held a phone out of the theater for
-            # 8 minutes. No proxy names one on another floor with the floor pull off.
-            if name not in s["no_vote"] and (f == incumbent or pulls)
-            for room in [next((zid for zid, poly, _b, no_go in s["zone_polys"] if not no_go and poly.covers(Point(pt[0], pt[1]))), None)]
-            if room is not None and ((f, room) == (incumbent, zs.get("zone")) or room not in shut.get(f, ()))
-        ]
-        anchor = _anchor_state.get(entity) or {}
-        if incumbent in solved:
-            heard_rooms += _anchor_carry(_anchor_heard, entity, anchor.get("slug") if anchor.get("floor") == incumbent else None,
-                                         solved[incumbent].get("heard") or (), incumbent, solved[incumbent]["zone_polys"], zs.get("zone"), layout, now,
-                                         seed=(anchor.get("since"), anchor.get("m")))
-        cross, fired = _cross_over(entity, heard_rooms, (incumbent, zs.get("zone")) if acts else None, cross_secs or CROSS_SHADOW_S, now)
-        if acts:
-            proxied = {room for _m, (f, room) in heard_rooms if f == lowest_floor_name}
-        # With the pull off it never names the floor: not even the one the floor election just left.
-        # Shut in, only a claim on this floor: _elect_zone lets it out only as the door has just shut.
-        if fired and acts and cross[0] in solved and (not shut_in or cross[0] == lowest_floor_name) and (pulls or cross[0] == lowest_floor_name):
-            claim = cross[1]
-            if cross[0] != lowest_floor_name:
-                lowest_floor_name = cross[0]
-                if replay_in is not None:
-                    replay_in["el"]["xo"] = lowest_floor_name   # the cross-over's floor: not replayed, taken as logged
-                proxied = ()   # the claim itself places it there
-                _floor_challenge.pop(entity, None)
-                _floor_probability[entity] = {lowest_floor_name: 1.0}   # as a room switch does: the floor left has to earn its way back
 
     came_from = update_trilateration_and_zone.last_floor.get(entity)
     if came_from != lowest_floor_name:
@@ -4031,7 +4242,7 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         if closed:
             closed -= _companion_rooms(hass, layout, entity, lowest_floor_name, now)
             closed -= _arrived_through(entity, lowest_floor_name, doors_shut, layout, now)
-        activity = _activity(entity, _tag_beacons.get(entity))
+        activity = _tag_activity.get(entity)
         share = _slot_share(entity, _tag_beacons.get(entity), now)
         if share is not None:   # this cycle heard a framed advert: credit the time since the last one
             runs = _slot_runs[entity]
@@ -4047,9 +4258,9 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
             still=_still_hold(entity, activity, now, layout, test_point, scale, floor=lowest_floor_name),
             unattended=_unattended(hass, layout, entity, lowest_floor_name, now),
             parks=(layout.get("thing_classes") or {}).get(entity) in UNATTENDED_CLASSES,
+            slot=_slot_says(activity, _tag_beacons.get(entity)),
             near_point=(Point(*min(weighted, key=lambda pt: pt[2])[:2])
                         if weighted and (layout.get("thing_classes") or {}).get(entity) in ("phone", "watch") else None),
-            claim=claim, proxied=proxied,
         )
         # Sub-zone: only the elected zone's own sub-zones are eligible, with
         # membership smoothing, exit hysteresis, dwell and the zone lock (see
@@ -4115,8 +4326,6 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
                 # floor's own fix, fit, proximity-weighted score, bias (scalar
                 # x field) and final score. What a bias field is tuned from.
                 "floor_cands": floor_cands,
-                # The cross-over elector's room, [floor, room]: the published one while it acts, its own while zone_cross_secs is 0.
-                "cross": list(cross) if cross else None,
                 # Positioning telemetry for the eval harness (tools/sextant_eval.py)
                 # and the debug tab: the pre-Kalman, pre-snap trilaterated fix
                 # next to the published (filtered + snapped) `cords`, so solver
@@ -4260,6 +4469,7 @@ def _solve_floor_jobs(jobs):
             conf, rms_m, _coverage = _score_floor_fit(fix, job["weighted"], job["scale"])
             if no_vote:
                 voters = [p for p, h in zip(job["weighted"], job.get("heard") or ()) if h[0] not in no_vote]
+                voters += job.get("vote_extra") or []   # the voters the position-only proxies crowded out of the cap
                 if voters:
                     conf = _score_floor_fit(fix, voters, job["scale"])[0]  # rms_m stays the whole solve's
             # A fit landing in this floor's no-go zone is physically impossible
@@ -4354,10 +4564,10 @@ def _forget_thing_state(ent, keep_sighting=False):
     stale-position prune can still say "away since". For a thing forgotten on
     purpose (ws_thing_forget) that memory is the point, and its radar pin,
     robot and error bookkeeping go too."""
-    tables = [_kf_position_state, _zone_state, _cross_state, _shut_in, _let_out, _held_out, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state, _anchor_heard, _floor_probability,
-              _floor_probability_at, _floor_challenge, _floor_dark_cycles, _floor_since, _floor_arrived, _arrivals]
+    tables = [_kf_position_state, _zone_state, _shut_in, _let_out, _door_out, _held_out, _worn_read, _away_since, _behind_since, _outside_state, _subzone_state, _anchor_state, _floor_probability,
+              _floor_probability_at, _floor_challenge, _floor_dark_cycles, _floor_since, _floor_arrived, _arrivals, _nearest_proxy, _nearest_proxy_challenge]
     if not keep_sighting:
-        tables += [_last_seen, _presence_published, _radar_still, _radar_last_pin, _robot_state, _thing_error_counts]
+        tables += [_last_seen, _presence_published, _radar_still, _radar_last_pin, _auto_pin_declined, _robot_state, _thing_error_counts]
     for table in tables:
         table.pop(ent, None)
     getattr(update_trilateration_and_zone, "last_floor", {}).pop(ent, None)
@@ -4404,11 +4614,13 @@ def _robot_timeout(layout):
     return max(_position_timeout(layout), 3 * ROBOT_TICK_SECS, _tuning(layout, "robot_poll_secs") + 2 * ROBOT_TICK_SECS)
 
 
-async def prune_stale_positions(hass):
+async def prune_stale_positions(hass, left=()):
     """Drop things not detected by any receiver for the timeout period.
 
     Without this, a person who left home stayed on the map at their last
     position forever, and the zone/floor sensors kept the stale values.
+    ``left`` names things known to have left already (a robot that has
+    another of its maps selected): they are dropped without the wait.
     """
     global apitricords
     layout = get_layout(hass)
@@ -4427,6 +4639,7 @@ async def prune_stale_positions(hass):
         ent for ent in restored
         if now - ((_last_seen.get(ent) or {}).get("updated") or 0) > timeout
     }
+    stale_ents |= set(left)
     if not stale_ents:
         return
     if live & stale_ents:
@@ -4447,7 +4660,8 @@ async def prune_stale_positions(hass):
         _forget_thing_state(ent, keep_sighting=True)
         if shut is not None:
             _shut_in[ent] = shut
-        _LOGGER.info("Thing %s not seen for %ss; clearing its position", ent, timeout)
+        _LOGGER.info("Thing %s %s; clearing its position", ent,
+                     "is known to be elsewhere" if ent in left else f"not seen for {timeout}s")
         gone = _presence_attrs((_last_seen.get(ent) or {}).get("updated"), now, layout if isinstance(layout, dict) else {})
         _presence_published[ent] = gone["presence"]
         loc_state, loc_attrs = _location_state("unknown", "unknown", "unknown", "unknown")
@@ -4457,6 +4671,7 @@ async def prune_stale_positions(hass):
         update_sextant_sensor_state(hass, f"sensor.{ent}_sextant_nearest_room", "unknown", dict(gone))
         update_sextant_sensor_state(hass, f"sensor.{ent}_sextant_spot", "unknown", {"room": "unknown", **gone})
         update_sextant_sensor_state(hass, f"sensor.{ent}_sextant_location", loc_state, {**loc_attrs, **gone})
+        update_sextant_sensor_state(hass, f"sensor.{ent}_sextant_nearest_proxy", "unknown")
 
 # How long a slug Bermuda no longer tracks keeps its settings before the
 # sweep below forgets it: a Bermuda reload or restart, and an untrack undone
@@ -4603,7 +4818,7 @@ async def forget_thing_settings(hass, ents):
     """
     had = [t.pop(ent, None) for ent in ents for t in (_fingerprint_db.thing_gain, _range_scale)]
     for ent in ents:   # a new tag under the same name must not inherit a collar's motion slots
-        for t in (_minor_counts, _last_moving, _still_spot, _shown_activity, _activity_at, _still_since, _slot_runs, _cat_activity):
+        for t in (_minor_counts, _last_moving, _still_spot, _shown_activity, _activity_at, _still_since, _slot_runs, _cat_activity, _collar_run):
             t.pop(ent, None)
     if any(v is not None for v in had):
         # Saved now, not at the next periodic save: a reload before then would
@@ -4827,9 +5042,52 @@ def update_sextant_sensor_state(hass, entity_id, state, attributes=None, now=Non
     sensor._written = (state, steady, now)
     sensor.async_write_ha_state()
 
+# Another proxy takes "nearest" only when this much closer, so two level ones don't swap every cycle.
+NEAREST_PROXY_SHARE = 0.8
+# A cycle with too few readings never reaches the sensor: a longer gap than this (cycles are 4 to 10 s apart) breaks a challenge.
+NEAREST_PROXY_GAP_S = 30.0
+_nearest_proxy = {}   # thing -> the proxy last picked: its address, or the slug when it has none
+_nearest_proxy_challenge = {}   # thing -> (the proxy picked over the held one, since when, last the pick)
+_proxy_names = {}     # address -> Bermuda's name for it, refreshed with the identities
+
+def _publish_nearest_proxy(hass, eids):
+    """The thing's nearest placed proxy, by the name Bermuda's Nearest Scanner gives it."""
+    thing = eids["entity"]
+    heard = {}   # proxy -> its nearest reading (it may be placed on two floors)
+    for floor in eids["data"]["floor"]:
+        for r in floor["receivers"]:
+            key = r.get("address") or r["entity_id"]
+            if "distance" in r and (key not in heard or r["distance"] < heard[key]["distance"]):
+                heard[key] = r
+    name = "unknown"
+    if heard:
+        best = min(heard, key=lambda k: heard[k]["distance"])
+        last = _nearest_proxy.get(thing)
+        if last in heard and heard[best]["distance"] > heard[last]["distance"] * NEAREST_PROXY_SHARE:
+            best = last
+        challenge = None
+        secs = _tuning(eids["data"], "nearest_proxy_secs")
+        if secs > 0 and last in heard and best != last:
+            now, challenge = time.monotonic(), _nearest_proxy_challenge.get(thing)
+            unbroken = challenge and challenge[0] == best and now - challenge[2] <= NEAREST_PROXY_GAP_S
+            challenge = (best, challenge[1] if unbroken else now, now)
+            if now - challenge[1] >= secs:
+                challenge = None
+            else:
+                best = last
+        _nearest_proxy_challenge[thing] = challenge
+        _nearest_proxy[thing] = best
+        name = _proxy_names.get(best.lower()) or heard[best]["entity_id"]
+    else:
+        _nearest_proxy.pop(thing, None)
+        _nearest_proxy_challenge.pop(thing, None)
+    update_sextant_sensor_state(hass, f"sensor.{thing}_sextant_nearest_proxy", name)
+
+
 async def process_single_entity(hass, new_global_data, eids):
     """Process a single entity: first receivers, then trilateration"""
     await update_receiver_radii(hass, eids)  # Wait for the receivers to update
+    _publish_nearest_proxy(hass, eids)
     await update_trilateration_and_zone(hass, new_global_data, eids["entity"])  # When it is complete → perform trilateration
 
 def _thing_layout(layout):
@@ -4956,6 +5214,9 @@ _radar_pushed = None          # what the subscribers were last sent, to send onl
 # thing -> {"radar", "cords", "since"} while one target and that thing stay still
 _radar_still = {}
 _radar_last_pin = {}
+# Thing -> where the pin file had its last automatic pins when one was declined for being too near them, though the
+# pins in memory had none that near. Emptied when the pins change.
+_auto_pin_declined = {}
 
 
 def _radar_specs(hass, now=None):
@@ -4967,6 +5228,13 @@ def _radar_specs(hass, now=None):
     now = time.time() if now is None else now
     if now - _radar_specs_cache["at"] < RADAR_SPECS_TTL_S and _radar_specs_cache["specs"]:
         return _radar_specs_cache["specs"]
+    specs = _find_radars(hass)
+    _radar_specs_cache.update(at=now, specs=specs)
+    return specs
+
+
+@world.reads("registry.radars", default={})
+def _find_radars(hass):
     ent_reg = er.async_get(hass)
     dev_reg = dr.async_get(hass)
     by_device = {}
@@ -4985,7 +5253,6 @@ def _radar_specs(hass, now=None):
         # For the Edit page's Find box: names often carry only the MAC's tail.
         spec["macs"] = sorted(v for kind, v in getattr(dev, "connections", ()) if kind in ("mac", "bluetooth")) if dev else []
         specs[device_id] = spec
-    _radar_specs_cache.update(at=now, specs=specs)
     return specs
 
 
@@ -5048,7 +5315,7 @@ def _radar_targets(hass, layout, floor, radar, spec):
     room, poly = _radar_room(hass, layout, floor, radar)
     margin = RADAR_ROOM_MARGIN_M * scale
     out = []
-    for index, x, y, speed, z in radars_mod.read_targets(spec, hass.states.get):
+    for index, x, y, speed, z in radars_mod.read_targets(spec, functools.partial(world.state, hass)):
         px, py = radars_mod.to_plan(radar, x, y, scale, z, three_d=bool(spec.get("has_z")))
         outside = poly is not None and poly.distance(Point(px, py)) > margin
         height = radars_mod.target_height_m(radar, z)
@@ -5093,6 +5360,12 @@ def _merge_radar_targets(layout, targets):
     return out
 
 
+@world.tick("radar")
+async def _radar_once(hass):
+    """One pass of the radar loop."""
+    return await _radar_cycle(hass, get_layout(hass))
+
+
 async def _radar_loop(hass):
     """Read the radars on their own clock, every mmwave_tick_s: a person
     crossing a room is a different thing to watch than a phone's Bluetooth
@@ -5102,7 +5375,7 @@ async def _radar_loop(hass):
         layout = get_layout(hass)
         tick = _tuning(layout, "mmwave_tick_s")
         try:
-            placed = await _radar_cycle(hass, layout)
+            placed = await _radar_once(hass)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - a radar must never stop the loop
@@ -5141,7 +5414,7 @@ def _room_holds(layout):
 
 def _presence_sensors(hass, layout):
     """(floor, room) -> is the room's presence sensor on."""
-    return {(f.get("name"), z.get("entity_id")): getattr(hass.states.get(z["presence_entity"]), "state", None) == "on"
+    return {(f.get("name"), z.get("entity_id")): getattr(world.state(hass, z["presence_entity"]), "state", None) == "on"
             for f in layout["floor"] for z in (f.get("zones") or [])
             if isinstance(z, dict) and not z.get("no_go") and isinstance(z.get("presence_entity"), str) and z["presence_entity"]}
 
@@ -5298,6 +5571,15 @@ async def _radar_auto_pins(hass, layout, targets, rows, now, seen_by=None):
         _radar_still.pop(ent, None)
 
 
+def _auto_pins(marks, ent):
+    return [m for m in marks if m.get("entity") == ent and str(m.get("source") or "").startswith(AUTO_PIN_SOURCE)]
+
+
+def _auto_pin_too_near(pins, target, scale):
+    x, y = target["cords"]
+    return any(m.get("floor") == target["floor"] and math.hypot(m["x"] - x, m["y"] - y) < AUTO_PIN_MIN_GAP_M * scale for m in pins)
+
+
 async def _add_auto_pin(hass, ent, target, scale, now, frame=None):
     """Record an automatic location pin at a radar target. False when there
     are too few recent cycles to pin, or a recent pin is already that close."""
@@ -5310,10 +5592,16 @@ async def _add_auto_pin(hass, ent, target, scale, now, frame=None):
     async with TRUTH_LOCK:  # the Tune page edits the same file
         if frame is not None and _frame_epoch.get(target["floor"], 0) != frame:
             return False   # an import moved the floor since the target was seen
+        # Someone in their usual seat is declined on every radar tick, and the file holds every pin's samples: the pins
+        # in memory are the file's, so they decide it without a load. Under the lock: a pin being deleted is gone from them.
+        if _auto_pin_too_near(_auto_pin_declined.get(ent) or _auto_pins(_truth_marks, ent)[-5:], target, scale):
+            return False
         store = await load_truth(hass)
         marks = store.setdefault("marks", [])
-        mine = [m for m in marks if m.get("entity") == ent and str(m.get("source") or "").startswith(AUTO_PIN_SOURCE)]
-        if any(m.get("floor") == target["floor"] and math.hypot(m["x"] - x, m["y"] - y) < AUTO_PIN_MIN_GAP_M * scale for m in mine[-5:]):
+        mine = _auto_pins(marks, ent)
+        if _auto_pin_too_near(mine[-5:], target, scale):
+            # The file is not what is in memory (a start that could not read it): remembered, or the next tick loads it again.
+            _auto_pin_declined[ent] = [{k: m[k] for k in ("floor", "x", "y") if k in m} for m in mine[-5:]]
             return False
         mark = {"id": int(store.get("next_id") or 1), "entity": ent, "floor": target["floor"], "x": round(float(x), 2),
                 "y": round(float(y), 2), "t": now, "samples": samples,
@@ -5353,6 +5641,32 @@ def robot_things(layout):
     return [t for t, _v in robot_vacuums(layout)]
 
 
+@world.reads("registry.robot_map")
+def _robot_map_select(hass, vac):
+    """The Roborock integration's "selected map" select on this vacuum's device, or None."""
+    reg = er.async_get(hass)
+    device_id = getattr(reg.async_get(vac), "device_id", None)
+    for e in er.async_entries_for_device(reg, device_id) if device_id else ():
+        if (e.platform == "roborock" and e.entity_id.startswith("select.")
+                and str(e.unique_id or "").startswith("selected_map_")):
+            return e.entity_id
+    return None
+
+
+def _robot_other_map(hass, vac, cfg):
+    """The map a Roborock has selected when it is not the one it was lined up
+    on (robots.other_map), else None. Read from the Roborock integration's
+    "selected map" select on the vacuum's device; a robot without one is
+    placed as before."""
+    try:
+        select = _robot_map_select(hass, vac)
+        st = world.state(hass, select) if select else None
+        return robots_mod.other_map(cfg, st.state, st.attributes.get("options")) if st is not None else None
+    except Exception as e:  # noqa: BLE001 - not knowing the map must never stop the placing
+        _LOGGER.debug("Robot %s: selected map not read: %s", vac, e)
+        return None
+
+
 async def _robot_cycle(hass, layout):
     """Place every lined-up robot: at its dock while docked, else where it last
     said it was, asking again every robot_poll_secs (in the background, so a
@@ -5367,9 +5681,19 @@ async def _robot_cycle(hass, layout):
             continue
         if not isinstance(cfg, dict) or not (cfg.get("fit") or {}).get("transform") or not cfg.get("floor"):
             continue
-        st = hass.states.get(vac)
+        st = world.state(hass, vac)
         state = st.state if st is not None else None
         rs = _robot_state.setdefault(vac, _new_robot_state())
+        rs["other_map"] = _robot_other_map(hass, vac, cfg)
+        if rs["other_map"]:
+            # Its millimetres, and its dock, are another floor's now: nothing
+            # is placed, what was read before is not shown again on return, and
+            # the row it had goes now instead of at the position timeout.
+            rs.update(map=None, at=None)
+            thing = robot_thing(vac)
+            if any(r.get("ent") == thing for r in apitricords):
+                await prune_stale_positions(hass, left={thing})
+            continue
         if state == "docked" and cfg.get("dock_map"):
             await _publish_robot(hass, layout, vac, cfg, cfg["dock_map"], now, state)
             continue
@@ -5383,9 +5707,15 @@ async def _robot_cycle(hass, layout):
             await _publish_robot(hass, layout, vac, cfg, rs["map"], rs["at"], state)
 
 
+@world.tick("robot")
+async def _robot_once(hass):
+    """One pass of the robot tick."""
+    await _robot_cycle(hass, get_layout(hass))
+
+
 async def _ecovacs_robot_cycle(hass, layout, vac, cfg):
     """Align from geometry and publish the latest live Ecovacs position."""
-    source = hass.states.get(cfg.get("map_entity"))
+    source = world.state(hass, cfg.get("map_entity"))
     if source is None or source.state in ("unknown", "unavailable"):
         return False
     data = ecovacs_mod.geometry(source.attributes)
@@ -5418,7 +5748,7 @@ async def _ecovacs_robot_cycle(hass, layout, vac, cfg):
         layout, cfg = current, current_cfg
     if not (cfg.get("fit") or {}).get("transform"):
         return False
-    state_obj = hass.states.get(vac)
+    state_obj = world.state(hass, vac)
     state = state_obj.state if state_obj is not None else None
     if state != "docked" and state not in ROBOT_OUT_STATES:
         return False
@@ -5503,18 +5833,59 @@ def _robot_position_signature(row):
     return tuple(row.get(key) for key in fields)
 
 
-async def _ecovacs_source_changed(hass, event):
-    entity_id = (event.data or {}).get("entity_id")
-    layout = get_layout(hass)
+def _ecovacs_robots_of(layout, entity_id):
+    """(vacuum, its settings) of each Ecovacs robot this entity is the vacuum or the map of."""
     if not isinstance(layout, dict):
         return
-    changed = False
     for vac, cfg in _robots(layout).items():
-        if (isinstance(cfg, dict) and cfg.get("provider") == "ecovacs"
-                and entity_id in (vac, cfg.get("map_entity"))):
-            changed = await _ecovacs_robot_cycle(hass, layout, vac, cfg) or changed
+        if isinstance(cfg, dict) and cfg.get("provider") == "ecovacs" and entity_id in (vac, cfg.get("map_entity")):
+            yield vac, cfg
+
+
+async def _ecovacs_source_changed(hass, event):
+    # Every state change in the house comes here: only a robot's own is a push.
+    entity_id = (event.data or {}).get("entity_id")
+    if any(_ecovacs_robots_of(get_layout(hass), entity_id)):
+        await _ecovacs_entity_changed(hass, entity_id)
+
+
+@world.pushes("ecovacs")
+async def _ecovacs_entity_changed(hass, entity_id):
+    layout = get_layout(hass)
+    changed = False
+    for vac, cfg in _ecovacs_robots_of(layout, entity_id):
+        changed = await _ecovacs_robot_cycle(hass, layout, vac, cfg) or changed
     if changed:
         async_dispatcher_send(hass, SIGNAL_BPS_UPDATE, _push_payload(hass))
+
+
+class OutsideReadError(Exception):
+    """A read that answers with its error rather than raising failed, for the reason it gave."""
+
+
+# These two answer (position, why it failed) rather than raise, so a failed read is recorded too.
+@world.reads("service.ecovacs.raw_get_positions", default=(None, None))
+async def _ecovacs_position(hass, vac, map_id, rotation):
+    try:
+        response = await hass.services.async_call(
+            "ecovacs", "raw_get_positions", {"entity_id": vac},
+            blocking=True, return_response=True,
+        )
+        return ecovacs_mod.raw_position(response, vac, map_id, rotation), None
+    except Exception as e:  # noqa: BLE001 - the poll handles it
+        return None, str(e)
+
+
+@world.reads("service.roborock.get_vacuum_current_position", default=(None, None))
+async def _roborock_position(hass, vac):
+    try:
+        resp = await hass.services.async_call(
+            "roborock", "get_vacuum_current_position", {"entity_id": vac},
+            blocking=True, return_response=True,
+        )
+        return (resp or {}).get(vac) if isinstance(resp, dict) else None, None
+    except Exception as e:  # noqa: BLE001 - the poll handles it
+        return None, str(e)
 
 
 async def _ecovacs_robot_poll(hass, vac, map_id, rotation, epoch=0):
@@ -5522,11 +5893,9 @@ async def _ecovacs_robot_poll(hass, vac, map_id, rotation, epoch=0):
     rs = _robot_state.setdefault(vac, _new_robot_state())
     try:
         try:
-            response = await hass.services.async_call(
-                "ecovacs", "raw_get_positions", {"entity_id": vac},
-                blocking=True, return_response=True,
-            )
-            position = ecovacs_mod.raw_position(response, vac, map_id, rotation)
+            position, error = await _ecovacs_position(hass, vac, map_id, rotation)
+            if error is not None:
+                raise OutsideReadError(error)
             if rs.get("epoch", 0) != epoch:
                 return  # the robot docked or undocked while this read was out
             if position is None:
@@ -5587,6 +5956,13 @@ def _robot_map_path(hass, vac, at_xy):
     new segment): the caller breaks the line there instead of joining two
     passes with a straight line. Returns that list or None.
     """
+    return _roborock_path((hass, at_xy), vac)
+
+
+# The position stands beside hass, not in the key: it is the position service's own answer, already recorded.
+@world.reads("entries.roborock")
+def _roborock_path(asked, vac):
+    hass, at_xy = asked
     duid = _robot_trail_duid(hass, vac)
     best = None
     try:
@@ -5781,12 +6157,12 @@ async def _robot_poll(hass, vac):
     get_vacuum_current_position) and remember the answer."""
     rs = _robot_state.setdefault(vac, _new_robot_state())
     try:
-        resp = await hass.services.async_call(
-            "roborock", "get_vacuum_current_position", {"entity_id": vac},
-            blocking=True, return_response=True,
-        )
-        pos = (resp or {}).get(vac) if isinstance(resp, dict) else None
+        pos, error = await _roborock_position(hass, vac)
+        if error is not None:
+            raise OutsideReadError(error)
         if isinstance(pos, dict) and isinstance(pos.get("x"), (int, float)) and isinstance(pos.get("y"), (int, float)):
+            if _robot_other_map(hass, vac, _robots(get_layout(hass)).get(vac) or {}):
+                return  # the map changed while this read was out: its millimetres and trail may be the other map's
             rs["map"], rs["at"], rs["fails"] = (float(pos["x"]), float(pos["y"])), time.time(), 0
             rs["reads_ok"] = rs.get("reads_ok", 0) + 1
             # The same map carries the path drawn since the task began: draw it
@@ -5801,7 +6177,7 @@ async def _robot_poll(hass, vac):
             # Published now, not on the next timer pass: a short position_timeout could have expired it by then.
             layout = get_layout(hass)
             cfg = _robots(layout).get(vac)
-            st = hass.states.get(vac)
+            st = world.state(hass, vac)
             if (isinstance(cfg, dict) and (cfg.get("fit") or {}).get("transform") and cfg.get("floor")
                     and st is not None and st.state in ROBOT_OUT_STATES):
                 try:
@@ -5972,7 +6348,7 @@ def _heard_now(hass, readings, entity_ids):
     staleness rule: a frozen value must not keep a departed phone "here"."""
     if readings is None:  # entity mode: a distance sensor with a value
         return {e.split("_distance_to_")[0].replace("sensor.", "") for e in entity_ids or []
-                if (st := hass.states.get(e)) is not None and st.state not in ("unknown", "unavailable", "")}
+                if (st := world.state(hass, e)) is not None and st.state not in ("unknown", "unavailable", "")}
     layout = get_layout(hass) or {}
     max_age, factor = _reading_max_age(layout), _tuning(layout, "stale_interval_factor")
     heard = set()
@@ -6101,7 +6477,7 @@ def _dead_things(hass, layout, now):
         # The Battery sensor set for it, else the one Sextant reads from its adverts.
         for bid in (batteries.get(ent), f"sensor.{ent}_sextant_battery"):
             try:
-                level = float(hass.states.get(bid).state)
+                level = float(world.state(hass, bid).state)
                 break
             except (AttributeError, TypeError, ValueError):  # no sensor, or nothing to say
                 continue
@@ -6109,7 +6485,7 @@ def _dead_things(hass, layout, now):
         flat = level is not None and level <= DEAD_BATTERY_PCT
         # Home for as long as away_after_secs, not just now: a phone back from
         # a trip is home by GPS a minute before the first proxy hears it.
-        tracker = hass.states.get(homes[ent]) if ent in homes else None
+        tracker = world.state(hass, homes[ent]) if ent in homes else None
         try:
             home = tracker.state == "home" and now - tracker.last_changed.timestamp() >= _tuning(layout, "away_after_secs")
         except AttributeError:  # no such entity, or no time on it
@@ -6180,7 +6556,7 @@ _SENSOR_TEXT = {"missing": "does not exist in Home Assistant", "gone": "has been
 
 def _update_sensor_issues(hass, layout):
     """One repair per broken room sensor, under a stable id; gone as soon as it reads normally or leaves the room."""
-    found = rooms_mod.sensor_problems(hass.data.get("sextant_room_keys") or [], hass.states.get, time.time(),
+    found = rooms_mod.sensor_problems(hass.data.get("sextant_room_keys") or [], functools.partial(world.state, hass), time.time(),
                                       _tuning(layout, "sensor_stuck_secs"), _tuning(layout, "sensor_gone_secs"), _sensor_bad_since, _sensor_on_since)
     for ent, p in found.items():
         ir.async_create_issue(
@@ -6388,6 +6764,13 @@ async def _save_runtime(hass, final=False):
     next to the rest and changes slowly."""
     global _wifi_heat_saved_at
     now = time.time()
+    if final:
+        # Let a save already under way finish first, then write whatever came in since.
+        task = getattr(_persist_fp_refs, "task", None)
+        if task is not None and not task.done():
+            await task
+        if (task := _persist_fp_refs(hass, now, force=True)) is not None:
+            await task
     if final or now - _wifi_heat_saved_at >= WIFI_HEAT_SAVE_EVERY_S:
         try:
             await save_habits(hass, _habits)
@@ -6447,6 +6830,26 @@ _charging_asked: set = set()   # (thing, sensor) pairs whose charge sensor's his
 CHARGE_LOOKBACK_S = 3 * 86400.0
 
 
+@world.reads("history.last_charge", default=(None, None))
+async def _last_charge(asked, sensor):
+    """(when the sensor's last charge began or None, why it was not read or None)."""
+    hass, now = asked   # the time is no part of the key
+    try:
+        from homeassistant.components.recorder import get_instance, history  # noqa: PLC0415
+        start = datetime.fromtimestamp(now - CHARGE_LOOKBACK_S, timezone.utc)
+        found = await get_instance(hass).async_add_executor_job(
+            lambda: history.state_changes_during_period(
+                hass, start, None, sensor, no_attributes=True, include_start_time_state=False))
+        return persons_mod.last_charge_began(found.get(sensor)), None
+    except Exception as e:  # noqa: BLE001 - _ask_last_charge handles it
+        return None, str(e)
+
+
+@world.reads("config.has_recorder", default=False)
+def _has_recorder(hass):
+    return "recorder" in hass.config.components
+
+
 def _ask_last_charge(hass, ent, sensor, now):
     """A charge that finished before this run began (a restart, an upgrade) left no
     record, and a watch full on its puck then won over the phone its owner carries.
@@ -6457,18 +6860,15 @@ def _ask_last_charge(hass, ent, sensor, now):
 
     async def ask():
         try:
-            from homeassistant.components.recorder import get_instance, history  # noqa: PLC0415
-            start = datetime.fromtimestamp(now - CHARGE_LOOKBACK_S, timezone.utc)
-            found = await get_instance(hass).async_add_executor_job(
-                lambda: history.state_changes_during_period(
-                    hass, start, None, sensor, no_attributes=True, include_start_time_state=False))
-            began = persons_mod.last_charge_began(found.get(sensor))
+            began, error = await _last_charge((hass, now), sensor)
+            if error is not None:
+                raise OutsideReadError(error)
             same = (get_layout(hass) or {}).get("thing_charging_entity", {}).get(ent) == sensor   # not re-pointed meanwhile
             if began is not None and same and _last_charging.get(ent) is None:   # a charge seen live meanwhile wins
                 _last_charging[ent] = began
         except Exception as e:  # noqa: BLE001 - no recorder: the hold starts with the next charge
             _LOGGER.debug("Charge history for %s not read: %s", sensor, e)
-            if "recorder" in hass.config.components:
+            if _has_recorder(hass):
                 _charging_asked.discard((ent, sensor))   # the recorder was not ready: ask again next cycle
     hass.async_create_task(ask())
 
@@ -6555,6 +6955,16 @@ _wifi_ap_cache = {"key": None, "at": 0.0, "out": None}
 WIFI_AP_CACHE_S = 60.0
 
 
+@world.reads("registry.device_count", default=0)
+def _device_count(hass):
+    """How many devices the registry has, or None without one."""
+    try:
+        from homeassistant.helpers import device_registry as dr  # noqa: PLC0415
+        return len(dr.async_get(hass).devices)
+    except Exception:  # noqa: BLE001 - tests without registries
+        return None
+
+
 def _wifi_access_points(hass, layout, macs):
     """_wifi_access_points_uncached, remembered while nothing it reads moved:
     the layout version, the wanted MACs and the device-registry size (plus a
@@ -6563,21 +6973,39 @@ def _wifi_access_points(hass, layout, macs):
     if not wanted:
         return {}
     try:
-        from homeassistant.helpers import device_registry as dr  # noqa: PLC0415
-        reg_size = len(dr.async_get(hass).devices)
-    except Exception:  # noqa: BLE001 - tests without registries
-        reg_size = None
-    try:
         version = get_layout_version(hass)
     except Exception:  # noqa: BLE001 - no layout bucket: do not cache
         version = None
     now = time.monotonic()
-    key = (version, wanted, reg_size)
+    key = (version, wanted, _device_count(hass))
     cache = _wifi_ap_cache
     if version is not None and cache["key"] == key and 0 <= now - cache["at"] < WIFI_AP_CACHE_S:
         return {m: dict(v) for m, v in cache["out"].items()}
     out = _wifi_access_points_uncached(hass, layout, macs)
     cache.update(key=key, at=now, out={m: dict(v) for m, v in out.items()} if version is not None else None)
+    return out
+
+
+@world.reads("registry.access_points")
+def _access_point_devices(hass, macs):
+    """{mac: {"name", "area_id", "floor_id"}} from the device and area registries, or None without them."""
+    try:
+        from homeassistant.helpers import area_registry as ar, device_registry as dr  # noqa: PLC0415
+        dev_reg, area_reg = dr.async_get(hass), ar.async_get(hass)
+    except Exception:  # noqa: BLE001 - tests without registries: only the plan places them
+        return None
+    if dev_reg is None:
+        return None
+    out = {}
+    for device in _iter_registry_devices(dev_reg):
+        found = [k for k in (wifi_mod._mac_key(c[1]) for c in (getattr(device, "connections", None) or ()) if c[0] == "mac") if k in macs]
+        if not found:
+            continue
+        area_id = getattr(device, "area_id", None)
+        area = area_reg.async_get_area(area_id) if area_id else None
+        for mac in found:
+            out[mac] = {"name": getattr(device, "name_by_user", None) or getattr(device, "name", None),
+                        "area_id": area_id, "floor_id": getattr(area, "floor_id", None)}
     return out
 
 
@@ -6608,12 +7036,8 @@ def _wifi_access_points_uncached(hass, layout, macs):
             return {**info, "placed": False}
         return {**info, "floor": p["floor"], "room": _room_at(rooms.get(p["floor"]), p["x"], p["y"]), "placed": True}
 
-    try:
-        from homeassistant.helpers import area_registry as ar, device_registry as dr  # noqa: PLC0415
-        dev_reg, area_reg = dr.async_get(hass), ar.async_get(hass)
-    except Exception:  # noqa: BLE001 - tests without registries: only the plan places them
-        dev_reg = area_reg = None
-    if dev_reg is not None:
+    devices = _access_point_devices(hass, tuple(sorted(wanted)))
+    if devices is not None:
         rooms_by_area, floors_by_id = {}, {}
         for floor in layout.get("floor") or []:
             if isinstance(floor.get("floor_id"), str):
@@ -6621,20 +7045,12 @@ def _wifi_access_points_uncached(hass, layout, macs):
             for z in floor.get("zones") or []:
                 if isinstance(z.get("area_id"), str) and z["area_id"] and not z.get("no_go"):
                     rooms_by_area.setdefault(z["area_id"], (floor["name"], z["entity_id"]))
-        for device in _iter_registry_devices(dev_reg):
-            found = [k for k in (wifi_mod._mac_key(c[1]) for c in (getattr(device, "connections", None) or ()) if c[0] == "mac") if k in wanted]
-            if not found:
-                continue
-            area_id = getattr(device, "area_id", None)
+        for mac, device in devices.items():
+            area_id, floor_id = device["area_id"], device["floor_id"]
             floor_name, room = rooms_by_area.get(area_id, (None, None))
-            area = area_reg.async_get_area(area_id) if area_id else None
-            floor_id = getattr(area, "floor_id", None)
             if floor_name is None and floor_id:
                 floor_name = floors_by_id.get(floor_id)
-            info = {"name": getattr(device, "name_by_user", None) or getattr(device, "name", None), "floor": floor_name, "room": room,
-                    "area_id": area_id, "floor_id": floor_id}
-            for mac in found:
-                out[mac] = where(mac, info)
+            out[mac] = where(mac, {"name": device["name"], "floor": floor_name, "room": room, "area_id": area_id, "floor_id": floor_id})
     for mac in placed:
         if mac not in out:
             out[mac] = where(mac, {"name": names.get(mac), "floor": None, "room": None, "area_id": None, "floor_id": None})
@@ -6649,11 +7065,28 @@ WIFI_HEAT_SEEN_S = 120.0
 WIFI_HEAT_EVERY_S = 10.0
 
 
-def _unifi_clients(hass):
-    """{mac: raw} for every wireless client the UniFi controller has, or None
-    while no UniFi hub is set up. All of them, whatever Home Assistant tracks:
-    the signal map needs the proxies, which are not tracked."""
-    out, loaded = {}, False
+# All the engine reads of a client: _wifi_reading, and wifi.heard_at and seen_for_gps.
+UNIFI_CLIENT_FIELDS = ("ap_mac", "signal", "last_seen", "radio", "channel", "idletime", "uptime")
+
+
+def _assigned_macs(view):
+    """The MACs of the trackers matched to people in this Wi-Fi view."""
+    candidates = view.get("candidates") or {}
+    macs = {(candidates.get(a.get("entity")) or {}).get("mac") for picks in (view.get("assigned") or {}).values() for a in picks or []}
+    return macs - {None, ""}
+
+
+def _unifi_clients(hass, macs=None):
+    """_unifi_records of these MACs, or of the trackers matched to people this cycle."""
+    return _unifi_records(hass, tuple(sorted(_assigned_macs(_wifi_now) if macs is None else macs)))
+
+
+@world.reads("entries.unifi")
+def _unifi_records(hass, macs):
+    """{mac: its UNIFI_CLIENT_FIELDS} for those of ``macs`` that are wireless
+    clients of the UniFi controller, whether or not Home Assistant tracks them
+    (it does not track the proxies), or None while no UniFi hub is set up."""
+    out, loaded, wanted = {}, False, set(macs)
     for entry in hass.config_entries.async_entries("unifi"):
         clients = getattr(getattr(getattr(entry, "runtime_data", None), "api", None), "clients", None)
         try:
@@ -6664,8 +7097,8 @@ def _unifi_clients(hass):
         for raw in raws:
             if isinstance(raw, dict) and not raw.get("is_wired"):
                 mac = wifi_mod.norm_mac(raw.get("mac"))
-                if mac:
-                    out[mac] = raw
+                if mac in wanted:
+                    out[mac] = {key: raw[key] for key in UNIFI_CLIENT_FIELDS if key in raw}
     return out if loaded else None
 
 
@@ -6691,10 +7124,12 @@ def _wifi_heat_cycle(hass, layout, view, by_person, rows, classes, now):
     if 0 <= now - _wifi_heat_tick < WIFI_HEAT_EVERY_S:
         return
     _wifi_heat_tick = now
-    clients = _unifi_clients(hass)
+    floors = {f.get("name"): f for f in layout.get("floor") or [] if isinstance(f, dict) and f.get("name")}
+    proxies = {mac for floor in floors.values() for rc in floor.get("receivers") or []
+               if isinstance(rc, dict) and isinstance(rc.get("cords"), dict) for mac in heat_mod.wifi_macs_of_proxy(rc.get("address"))}
+    clients = _unifi_clients(hass, proxies | _assigned_macs(view))
     if not clients:
         return
-    floors = {f.get("name"): f for f in layout.get("floor") or [] if isinstance(f, dict) and f.get("name")}
     macs = set(clients)
     for name, floor in floors.items():
         scale = floor.get("scale")
@@ -6754,7 +7189,7 @@ def wifi_heat_report(hass, layout, floor=None, band=None):
         if not c.get("mac"):
             continue
         person = owner.get(entity)
-        st = hass.states.get(person) if person and getattr(hass, "states", None) is not None else None
+        st = world.state(hass, person) if person and getattr(hass, "states", None) is not None else None
         who = str((getattr(st, "attributes", None) or {}).get("friendly_name") or "").split(" ")[0]
         names[c["mac"]] = f"{who}'s {c.get('name')}" if who else c.get("name")
     bias = {}
@@ -6807,22 +7242,14 @@ def wifi_field(layout, floor, squares, now=None, band=None):
     return {"grid": field_mod.grid_bands(layout, models, floor, squares, band) if models and floor else None, "models": models}
 
 
-def _wifi_cycle(hass, layout, by_person):
-    """This cycle's Wi-Fi view (see _wifi_now): the client trackers, the
-    access points, and which tracker is whose - the People card's table
-    first, Sextant's own suggestion where it has none."""
-    states = [(st.entity_id, st.state, st.attributes) for st in hass.states.async_all("device_tracker")]
-    # The access points are whatever some client is on, plus any router
-    # tracker that is a Ubiquiti device itself (UniFi tracks its own access
-    # points and switches as clients of nothing): neither is a phone.
-    known = _wifi_store.setdefault("clients", {})
-    infra = set()
+@world.reads("registry.wifi", default={})
+def _unifi_trackers(asked):
+    """{tracker: whether its device is Ubiquiti's own} for the UniFi router trackers among these states."""
+    hass, states = asked   # the states are recorded already: no part of the key
+    out = {}
     try:
         from homeassistant.helpers import device_registry as dr, entity_registry as er  # noqa: PLC0415
         ent_reg, dev_reg = er.async_get(hass), dr.async_get(hass)
-        # The registry says which router trackers are clients before any has
-        # shown an access point: a UniFi tracker whose device is not a
-        # Ubiquiti device is a client; one whose device is, is the network.
         for entity_id, _state, attrs in states:
             if attrs.get("source_type") != wifi_mod.ROUTER:
                 continue
@@ -6830,13 +7257,36 @@ def _wifi_cycle(hass, layout, by_person):
             device = dev_reg.async_get(entry.device_id) if entry and entry.device_id else None
             if entry is None or entry.platform != "unifi" or device is None:
                 continue
-            mac = wifi_mod._mac_key(attrs.get("mac"))
-            if str(getattr(device, "manufacturer", "") or "").startswith("Ubiquiti"):
-                if mac:
-                    infra.add(mac)
-            else:
-                known.setdefault(entity_id, {"mac": mac})
+            out[entity_id] = str(getattr(device, "manufacturer", "") or "").startswith("Ubiquiti")
     except Exception:  # noqa: BLE001 - no registries: the referenced access points still rule themselves out
+        pass
+    return out
+
+
+def _wifi_cycle(hass, layout, by_person):
+    """This cycle's Wi-Fi view (see _wifi_now): the client trackers, the
+    access points, and which tracker is whose - the People card's table
+    first, Sextant's own suggestion where it has none."""
+    states = world.device_trackers(hass)
+    # The access points are whatever some client is on, plus any router
+    # tracker that is a Ubiquiti device itself (UniFi tracks its own access
+    # points and switches as clients of nothing): neither is a phone.
+    known = _wifi_store.setdefault("clients", {})
+    infra = set()
+    # The registry says which router trackers are clients before any has
+    # shown an access point: a UniFi tracker whose device is not a
+    # Ubiquiti device is a client; one whose device is, is the network.
+    ubiquiti = _unifi_trackers((hass, states))
+    try:
+        for entity_id, _state, attrs in states:
+            if entity_id not in ubiquiti:
+                continue
+            mac = wifi_mod._mac_key(attrs.get("mac"))
+            if not ubiquiti[entity_id]:
+                known.setdefault(entity_id, {"mac": mac})
+            elif mac:
+                infra.add(mac)
+    except Exception:  # noqa: BLE001 - an unreadable MAC: the referenced access points still rule themselves out
         pass
     first = wifi_mod.candidates(states, known=known)
     infra |= {c["ap"] for c in first.values() if c.get("ap")}
@@ -6851,7 +7301,7 @@ def _wifi_cycle(hass, layout, by_person):
     # A pet is a person to Home Assistant but carries no phone: never a Wi-Fi owner.
     classes = layout.get("thing_classes") or {}
     people = [p for p, things in by_person.items() if not (things and all(classes.get(t) in rooms_mod.PET_CLASSES for t in things))]
-    names = {p: (getattr(hass.states.get(p), "attributes", {}) or {}).get("friendly_name") or p.split(".", 1)[1] for p in people}
+    names = {p: (getattr(world.state(hass, p), "attributes", {}) or {}).get("friendly_name") or p.split(".", 1)[1] for p in people}
     manual = layout.get("person_wifi") if isinstance(layout.get("person_wifi"), dict) else {}
     # Several trackers per person (a phone and a watch): the table holds lists.
     assigned = {}
@@ -6860,6 +7310,10 @@ def _wifi_cycle(hass, layout, by_person):
             if isinstance(e, str) and e:
                 assigned.setdefault(person, []).append({"entity": e, "how": "manual", "confidence": 1.0})
     taken = {a["entity"] for lst in assigned.values() for a in lst}
+    # Removed on the People card (a laptop that is online says nothing about
+    # its owner): never matched to anyone until it is picked by hand again.
+    ignored = layout.get("wifi_ignored") if isinstance(layout.get("wifi_ignored"), list) else []
+    taken |= {e for e in ignored if isinstance(e, str)}
     for tracker in cands:
         if tracker in taken:
             continue
@@ -6891,7 +7345,7 @@ def _carried(hass, layout, entity):
     """Whether a thing may be on its owner now: not charging, and not a watch off a wrist
     (either sits where it was put)."""
     charger = (layout.get("thing_charging_entity") or {}).get(entity)
-    st = hass.states.get(charger) if isinstance(charger, str) else None
+    st = world.state(hass, charger) if isinstance(charger, str) else None
     if st is not None and persons_mod.charging_now(st.state):
         return False
     if (layout.get("thing_classes") or {}).get(entity) == "watch":
@@ -6955,20 +7409,34 @@ def _wifi_floor_factor(entity, layout, floor_name):
     return wifi_mod.floor_factor(wifi["odds"], floor_name, weight)
 
 
+@world.reads("registry.entities", plain=lambda registry: None)
+def _entity_registry(hass):
+    """The entity registry. A replay has none: there the readers it is handed to answer from the recording."""
+    return er.async_get(hass)
+
+
+@world.reads("entries.mobile_app")
+def _phone_notifier(asked, eid):
+    """The notify action that reaches this tracker's companion-app phone, or None when there is none or it is not up yet."""
+    hass, ent_reg = asked
+    entry = ent_reg.async_get(eid)
+    if not entry or entry.platform != "mobile_app" or not entry.config_entry_id:
+        return None
+    cfg = hass.config_entries.async_get_entry(entry.config_entry_id)
+    name = "mobile_app_" + slugify(str((cfg.data if cfg else {}).get("device_name") or ""))
+    return name if hass.services.has_service("notify", name) else None
+
+
 def _ask_phones_for_location(hass, layout, person):
     """Fire a request_location_update push at each of the person's companion-app
     phones. False when none was sent (no phone, or its notify service is not
     up yet), so the caller asks again next cycle."""
-    ent_reg = er.async_get(hass)
+    ent_reg = _entity_registry(hass)
     sent = False
     for eid in persons_mod.gps_sources(layout, person):
         try:
-            entry = ent_reg.async_get(eid)
-            if not entry or entry.platform != "mobile_app" or not entry.config_entry_id:
-                continue
-            cfg = hass.config_entries.async_get_entry(entry.config_entry_id)
-            name = "mobile_app_" + slugify(str((cfg.data if cfg else {}).get("device_name") or ""))
-            if hass.services.has_service("notify", name):
+            name = _phone_notifier((hass, ent_reg), eid)
+            if name is not None:
                 hass.async_create_task(hass.services.async_call(
                     "notify", name, {"message": "request_location_update"}, blocking=False))
                 sent = True
@@ -6977,20 +7445,31 @@ def _ask_phones_for_location(hass, layout, person):
     return sent
 
 
+def _is_ssid_sensor(e):
+    return e.domain == "sensor" and e.entity_id.endswith(("_ssid", "_wifi_connection"))
+
+
+@world.reads("registry.phones", default=(), plain=lambda entries: [e.entity_id for e in entries if _is_ssid_sensor(e)],
+             back=lambda args, ids: [types.SimpleNamespace(domain="sensor", entity_id=i) for i in ids])
+def _phone_entities(ent_reg, eid):
+    """The registry entries on this tracker's companion-app phone. Recorded: only the ids of its Wi-Fi network sensors."""
+    entry = ent_reg.async_get(eid)
+    if not entry or entry.platform != "mobile_app" or not entry.device_id:
+        return ()
+    return er.async_entries_for_device(ent_reg, entry.device_id)
+
+
 def _phone_ssids(hass, layout, person):
     """[(network, when it changed)] from the Wi-Fi network sensor of each of the person's
     companion-app phones (their GPS sources; iOS *_ssid, Android *_wifi_connection), for
     persons.ssid_left. None found, or the registry not up: [], which says nothing."""
     out = []
     try:
-        ent_reg = er.async_get(hass)
+        ent_reg = _entity_registry(hass)
         for eid in persons_mod.gps_sources(layout, person):
-            entry = ent_reg.async_get(eid)
-            if not entry or entry.platform != "mobile_app" or not entry.device_id:
-                continue
-            for e in er.async_entries_for_device(ent_reg, entry.device_id):
-                if e.domain == "sensor" and e.entity_id.endswith(("_ssid", "_wifi_connection")):
-                    st = hass.states.get(e.entity_id)
+            for e in _phone_entities(ent_reg, eid):
+                if _is_ssid_sensor(e):
+                    st = world.state(hass, e.entity_id)
                     if st is not None:
                         out.append((st.state, st.last_changed.timestamp()))
     except Exception:  # noqa: BLE001 - a phone's network is a help, never a stop
@@ -7008,7 +7487,17 @@ _exit_doors, _exit_door_opened, _exit_out = frozenset(), {}, {}
 def note_exit_door(entity_id, state):
     """An outside door's new state, from the state listener (sensor.py): an
     opening is shorter than a cycle, so the cycle alone would miss it."""
-    if entity_id in _exit_doors and state is not None and rooms_mod.door_closed(state.state) is False:
+    if entity_id in _exit_doors and state is not None:   # every state change comes here: only a door's own is a push
+        _exit_door_changed(None, entity_id, state.state)
+
+
+@world.pushes("exit_door")
+def _exit_door_changed(_hass, entity_id, state):
+    _exit_door_reads(entity_id, state)
+
+
+def _exit_door_reads(entity_id, state):
+    if rooms_mod.door_closed(state) is False:
         _exit_door_opened[entity_id] = time.time()
 
 
@@ -7071,7 +7560,8 @@ def _update_person_sensors(hass):
     global _event_visits, _events_from, _event_places, _place_pending, _exit_doors
     _exit_doors = frozenset(persons_mod.exit_doors(layout))
     for door in _exit_doors:
-        note_exit_door(door, hass.states.get(door))   # a door standing open
+        if (st := world.state(hass, door)) is not None:   # a door standing open
+            _exit_door_reads(door, st.state)   # not note_exit_door: the cycle's own reading is no push
     # The networks the router's clients are on: the house's own (persons.ssid_left).
     home_ssids = {c["ssid"] for c in (view.get("candidates") or {}).values() if c.get("ssid")}
     if _event_visits is None:
@@ -7087,6 +7577,8 @@ def _update_person_sensors(hass):
             if isinstance(seen, dict) and isinstance(seen.get("updated"), (int, float)):
                 heard[ent] = seen["updated"]
             worn = watch_adverts.worn_now(hass, ent, stale) if classes.get(ent) == "watch" else None
+            if classes.get(ent) == "watch":
+                _worn_read[ent] = (worn, now)   # this reading, not _watch_worn's last known one
             if worn is False:
                 locked.add(ent)
             row = rows.get(ent)
@@ -7096,7 +7588,7 @@ def _update_person_sensors(hass):
             at = _metres_at(layout, row)
             charging = False
             if chargers.get(ent):
-                cst = hass.states.get(chargers[ent])
+                cst = world.state(hass, chargers[ent])
                 if _last_charging.get(ent) is None:
                     _ask_last_charge(hass, ent, chargers[ent], now)
                 changed = getattr(cst, "last_changed", None)
@@ -7133,7 +7625,7 @@ def _update_person_sensors(hass):
             heard = {e: t for e, t in heard.items() if e not in locked}
         presences = list(presence_by_ent.values())
         slug = person.split(".", 1)[1]
-        sources, ignored = persons_mod.usable_gps(hass.states.get, layout, person, now, gps_stale, _gps_fixes)
+        sources, ignored = persons_mod.usable_gps(functools.partial(world.state, hass), layout, person, now, gps_stale, _gps_fixes)
         last_heard = max(heard.values()) if heard else None
         # The first usable source, unless BLE has lost them and another has a newer fix
         # that shows them gone, or back (persons.choose_gps).
@@ -7262,7 +7754,7 @@ def _update_person_sensors(hass):
             attrs["via_class"] = classes.get(attrs["via"]) if attrs.get("via") else None
             sensor_id = persons_mod.sensor_entity_id(slug, suffix, person in pets)
             if suffix == "sextant_person_location":
-                prev = hass.states.get(sensor_id)
+                prev = world.state(hass, sensor_id)
                 attrs["watches"] = watches_now
                 attrs["phones"] = phones_now
                 attrs["screens"] = screens_now
@@ -7357,8 +7849,10 @@ def _maintain_rooms(hass):
 def _update_room_sensors(hass):
     """Who is in each room (rooms.py), and how many people are home, after the
     things and the people have been placed this cycle."""
+    toybox = api_mod.addon_owns(hass, ADDON_TOYBOX)   # then the holiday and the cat board are its to publish
     # First, so a failure below cannot hold the cards' holiday pictures back.
-    update_sextant_sensor_state(hass, HOLIDAY_ENTITY_ID, holiday(datetime.fromtimestamp(time.time(), _local_tz)))
+    if not toybox:
+        update_sextant_sensor_state(hass, HOLIDAY_ENTITY_ID, holiday(datetime.fromtimestamp(time.time(), _local_tz)))
     layout = get_layout(hass)
     layout = layout if isinstance(layout, dict) else {}
     from . import binary_sensor as rooms_platform  # noqa: PLC0415 - the platform imports this module
@@ -7398,10 +7892,10 @@ def _update_room_sensors(hass):
     person_floors, person_spots = {}, {}
     for person, things in persons_mod.owners(layout).items():
         slug = person.split(".", 1)[1]
-        st = hass.states.get(f"sensor.{slug}_sextant_person_location") or hass.states.get(f"sensor.{slug}_sextant_pet_location")
+        st = world.state(hass, f"sensor.{slug}_sextant_person_location") or world.state(hass, f"sensor.{slug}_sextant_pet_location")
         if st is None:
             continue
-        name = (getattr(hass.states.get(person), "attributes", {}) or {}).get("friendly_name") or slug
+        name = (getattr(world.state(hass, person), "attributes", {}) or {}).get("friendly_name") or slug
         presences[name] = st.attributes.get("presence") or "away"
         if presences[name] == "away" and st.attributes.get("source") == "wifi":
             presences[name] = "wifi"       # BLE lost them, Wi-Fi still has them in the house
@@ -7439,7 +7933,8 @@ def _update_room_sensors(hass):
                **{k: p[k] for k in ("things", "classes") if p.get(k)}} for p in habits_mod.running_pauses(layout, time.time())]
     update_sextant_sensor_state(hass, HABIT_PAUSES_ENTITY_ID, len(pauses),
                                 {"pauses": pauses, "until": pauses[-1]["until"] if pauses else None})
-    update_sextant_sensor_state(hass, CAT_ACTIVITY_ENTITY_ID, *_cat_board(hass, layout, now))
+    if not toybox:
+        update_sextant_sensor_state(hass, CAT_ACTIVITY_ENTITY_ID, *_cat_board(hass, layout, now))
 
 
 def holiday(day):
@@ -7455,7 +7950,7 @@ def _cat_board(hass, layout, now):
     cats = {}
     for ent, cls in (layout.get("thing_classes") or {}).items():
         if cls == "cat":
-            person = hass.states.get(owners.get(ent) or "")
+            person = world.state(hass, owners.get(ent) or "")
             cats[ent] = (getattr(person, "attributes", {}) or {}).get("friendly_name") or ent
     day, week = (activity_mod.board(_cat_activity, cats, now, span) for span in (activity_mod.DAY_S, activity_mod.WEEK_S))
     leader = day[0]["name"] if day and day[0].pop("raw") > 0 else "none"
@@ -7571,7 +8066,7 @@ def _publish_rooms(hass):
         return {p for k, (_on, a) in answers.items() if k != here and a for p in a.get("people") or []}
 
     def state_of(entity_id):
-        st = hass.states.get(entity_id)
+        st = world.state(hass, entity_id)
         return st.state if st is not None else None
     published, published_people = {}, {}
     people_sensors = hass.data.get("sextant_room_people") or {}
@@ -7731,6 +8226,7 @@ def extract_candidate_floors(new_global_data, tmpentity):
             # Nearest-K cap: with thirty receivers on a floor, the far ones
             # contribute mostly noise, and 1/r^2 does not zero them out.
             cords, heard = _select_receivers(entries, max_receivers, max_range, near_always)
+            vote_extra, vote_heard = _extra_voters(entries, heard, no_vote, max_receivers, max_range)
             voting = [e[0] for e in entries if e[2] not in no_vote]
             nearest = min(voting, default=float("inf"))  # admission and the fingerprint-only gate: voters only
             ranked = sorted(voting)[:prox_k]
@@ -7748,6 +8244,9 @@ def extract_candidate_floors(new_global_data, tmpentity):
                     # The same over every proxy, voters or not: the stand-in when no voter heard it.
                     "near_k_any_m": sum(any_k) / len(any_k) if any_k else float("inf"),
                     "no_vote": no_vote,  # entity_ids of this floor's position-only proxies
+                    # Voters the cap left out because position-only proxies took their
+                    # places: scored with the fit (weighted-point shape), never solved with.
+                    "vote_extra": vote_extra, "vote_heard": vote_heard,
                     "_first": ranked[:1], "_first_any": any_k[:1],
                 })
     # A voting receiver under floor_proximity_near_m, and at most FLOOR_NEAR_RATIO
@@ -8079,6 +8578,52 @@ def _door_let_out(entity, floor, scores, now):
         _let_out[entity] = _shut_in.pop(entity)
 
 
+def _phone_with_watch_out(layout, entity, shutting, at, room_poly, scale, now, gap):
+    """The owner's watch a phone shut in by ``shutting`` (its _shut_in entry), its dot ``at`` ((x, y)
+    in metres) outside that room, is beside; or None. The watch: read worn and unlocked by the last
+    person stage (_worn_read, within ``gap``), placed outside that room on the same floor, not shut
+    in it and not Outside, and its own dot (its zone state's ``dot``, within ``gap``) out of the
+    room's polygon (``room_poly``, in pixels at ``scale``) and together_m from the phone's at most."""
+    radius = _tuning(layout, "together_m")
+    owners = layout.get("thing_owners") or {}
+    person = owners.get(entity)
+    if at is None or radius <= 0 or not isinstance(person, str):
+        return None
+    for w, owner in owners.items():
+        read = _worn_read.get(w)
+        ws = _zone_state.get(w)
+        dot = (ws or {}).get("dot")
+        if (w != entity and owner == person and thing_class(layout, w) == "watch"
+                and read is not None and read[0] is True and 0 <= now - read[1] <= gap   # on its owner's wrist now
+                and ws.get("floor") == shutting[0] and ws.get("zone") not in (None, "unknown", shutting[1])
+                and tuple(_shut_in.get(w) or ())[:2] != tuple(shutting[:2])
+                and not (_outside_state.get(w) or {}).get("outside")
+                and dot is not None and 0 <= now - dot[2] <= gap
+                and not room_poly.covers(Point(dot[0] * scale, dot[1] * scale))
+                and math.dist(at, dot[:2]) <= radius):
+            return w
+    return None
+
+
+def _pet_door_out(entity, shutting, now, outside, moving, secs):
+    """Whether a pet shut in by ``shutting`` (its _shut_in entry) has been outside it, by its dot or
+    its floor, on DOOR_PET_OUT_SHARE of its cycles over the last ``secs``, its collar moving on at
+    least one, and shut in that long. Records this cycle. See door_pet_out_secs."""
+    if secs <= 0:
+        _door_out.pop(entity, None)
+        return False
+    was = _door_out.get(entity)
+    # A gap in the readings starts it again: the window must be covered, not just old enough.
+    if was is None or was[0] != shutting or (was[2] and now - was[2][-1][0] > DOOR_LET_IN_GAP_S):
+        was = _door_out[entity] = (shutting, now, [])
+    seen = was[2]
+    seen.append((now, bool(outside), bool(moving)))
+    while seen[0][0] < now - secs:
+        seen.pop(0)
+    return (now - was[1] >= secs and sum(o for _t, o, _m in seen) >= DOOR_PET_OUT_SHARE * len(seen)
+            and any(m for _t, _o, m in seen))
+
+
 def _companion_holds_floor(hass, layout, entity, floor, now):
     """Whether a still phone or watch keeps this floor because its owner's other phone or
     watch is on it and no floor leads that one's own election. Michelle's watch, under a
@@ -8274,7 +8819,7 @@ def _door_read(hass, door, now=None):
     once it reads closed again: Home Assistant stamps every state anew when it starts, and a door
     that looked just shut would let in whatever reads through the wall (Willow, 2026-12-01 01:29).
     Anything else it does afterwards (opens, goes unavailable) is read as it is."""
-    st, kept = hass.states.get(door), _door_kept.get(door)
+    st, kept = world.state(hass, door), _door_kept.get(door)
     now = time.time() if now is None else now
     real = None if st is None else (st.state, st.last_changed.timestamp())
     if kept is None:
@@ -8400,96 +8945,10 @@ def _doors_shut(hass, zone_polys, now=None):
             if (read := _door_read(hass, door, now)) is not None and rooms_mod.door_closed(read[0])}
 
 
-CROSS_K = 4              # the nearest proxies, on any floor, that score the rooms
-CROSS_D0_M = 0.3         # added to each distance: a proxy at 5 cm is not worth 36 at 30 cm
-CROSS_RATIO = 1.3        # a room challenges when its score is this many times the current room's
-CROSS_OVER = 0.6         # ... and its nearest proxy reads under this share of its own average (or the current room's over 1/this)
-CROSS_AVG_S = 30.0       # the time constant of that average
-CROSS_SLOW_RATIO = 2.0   # without the cross-over: a lead this large,
-CROSS_SLOW_S = 30.0      # held this long
 CROSS_GAP_S = 15.0       # a gap in the readings this long ends a running challenge
-CROSS_SHADOW_S = 4.0     # the hold used for the logged answer while zone_cross_secs is 0
 
 
-def _anchor_carry(memo, entity, slug, heard, floor, polys, room, layout, now, seed=None):
-    """The anchor proxy's last reading, for a cycle whose readings left it out: [(metres, (floor, room))] or [].
-
-    Anchored on a proxy in its published room, the rest of the readings name a room it is not in.
-    Michelle's watch, on the Great Room lamp 2026-12-05 12:25, went to the Kitchen for the 13 s the
-    lamp dropped out. Its last reading stands in for up to CROSS_GAP_S, so the cross-over still runs
-    every cycle and its timers and averages see the room it is in. ``memo`` holds (slug, at, metres)
-    per entity: _anchor_heard live, the replay's own. ``seed`` is (at, metres) of the anchor's adoption.
-    """
-    if slug is None:
-        memo.pop(entity, None)
-        return []
-    m = next((m for name, m in heard if str(name) == str(slug)), None)
-    if m is not None:
-        memo[entity] = (slug, now, m)
-        return []
-    last = memo.get(entity)
-    if (last is None or last[0] != slug) and seed is not None and None not in seed:
-        last = (slug, *seed)   # adopted last cycle, before this memo saw it heard
-    rx = next((rx for f in layout.get("floor") or [] if f.get("name") == floor for rx in f.get("receivers") or [] if str(rx.get("entity_id")) == str(slug)), None)
-    cords = (rx or {}).get("cords") or {}
-    # A near-only proxy with no reading has no say (the anchor lets go of it at once), nor one with no floor
-    # vote, one kept out of positioning or unplaced. One with a reading the solve left out (beyond its range
-    # cap) is heard far off: no stale near reading stands in for that.
-    if (last is None or last[0] != slug or now - last[1] > CROSS_GAP_S or rx is None or rx.get("near_only_m") or not _votes_floor(rx)
-            or not _solves(rx) or cords.get("x") is None or cords.get("y") is None or isinstance(rx.get("distance"), (int, float))):
-        return []
-    at = Point(cords["x"], cords["y"])
-    own = next((zid for zid, poly, _b, no_go in polys if not no_go and poly.covers(at)), None)
-    return [(last[2], (floor, room))] if own is not None and own == room else []
-
-
-def _cross_over(entity, heard, cur, secs, now):
-    """The room the proxies name, from distances alone. Returns ((floor, room), fired).
-
-    ``heard`` is [(metres, (floor, room))], every proxy heard on every floor with the
-    room it stands in. ``cur`` is the published (floor, room); None follows this
-    elector's own last answer (logged only).
-
-    Bermuda names the room of the nearest proxy and has no timer, so it moves in
-    seconds and bounces: 780 times in 14 h on four devices. Here a room scores the
-    sum of 1/(m + 0.3)^2 over the CROSS_K nearest proxies and challenges at
-    CROSS_RATIO times the current room's score, but only while the distances show
-    movement: its nearest proxy reads under CROSS_OVER of its own 30 s average, or
-    the current room's reads over 1/CROSS_OVER of its own. Held ``secs``, it wins.
-    A lead alone flips between neighbours all day (175 bounces replayed, against
-    17 with the movement test). A walk too slow to cross over still gets there:
-    a lead of CROSS_SLOW_RATIO held CROSS_SLOW_S. Replayed over 14 h of phones and
-    watches: median 8.5 s behind Bermuda against 17.3 s for the agree rule alone.
-    """
-    st = _cross_state.setdefault(entity, {"avg": {}, "at": None, "fast": None, "slow": None, "room": None})
-    heard = sorted(heard, key=lambda h: h[0])
-    near, score = {}, {}
-    for metres, key in heard:
-        near.setdefault(key, metres)
-    for metres, key in heard[:CROSS_K]:
-        score[key] = score.get(key, 0.0) + 1.0 / (max(metres, 0.0) + CROSS_D0_M) ** 2
-    fired = False
-    if st["at"] is not None and now - st["at"] > CROSS_GAP_S:   # unheard meanwhile: a lead from before is not a lead held
-        st["fast"] = st["slow"] = None
-    if cur is None:
-        cur = st["room"] or (max(score, key=score.get) if score else None)
-    top = max(score, key=score.get) if score else None
-    avg, inf = st["avg"], float("inf")
-    lead = top is not None and top != cur and score[top] >= CROSS_RATIO * score.get(cur, 0.0)
-    moved = lead and (near[top] <= CROSS_OVER * avg.get(top, inf) or (cur in avg and near.get(cur, inf) >= avg[cur] / CROSS_OVER))
-    strong = lead and cur in near and score[top] >= CROSS_SLOW_RATIO * score.get(cur, 0.0)   # a room no proxy speaks for is not outvoted
-    for name, on in (("fast", moved), ("slow", strong)):
-        st[name] = None if not on else st[name] if st[name] and st[name][0] == top else (top, now)
-    if (st["fast"] and now - st["fast"][1] >= secs) or (st["slow"] and now - st["slow"][1] >= CROSS_SLOW_S):
-        cur, fired, st["fast"], st["slow"] = top, True, None, None
-    step = 1.0 - math.exp(-(min(CROSS_AVG_S, now - st["at"]) if st["at"] else 3.0) / CROSS_AVG_S)
-    for key, metres in near.items():
-        avg[key] = avg.get(key, metres) + step * (metres - avg.get(key, metres))
-    st["at"], st["room"] = now, cur
-    return cur, fired
-
-
-def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, scale, layout, now=None, hold=False, anchor_point=None, closed=(), new_floor=False, doors_shut=None, still=False, unattended=False, parks=False, near_point=None, claim=None, proxied=(), anchor_steady=False):
+def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, scale, layout, now=None, hold=False, anchor_point=None, closed=(), new_floor=False, doors_shut=None, still=False, unattended=False, parks=False, slot=None, near_point=None, anchor_steady=False):
     """The zone to PUBLISH for a thing this cycle. Returns
     (zone, locked, speed_m_s).
 
@@ -8544,6 +9003,8 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
 
     # 1. Membership, smoothed.
     center = (point.x, point.y) if isinstance(point, Point) else (point[0], point[1])
+    metres = (center[0] / scale, center[1] / scale) if isinstance(scale, (int, float)) and scale > 0 else None
+    st["dot"] = metres and (*metres, now)   # for its owner's phone (_phone_with_watch_out)
     speed = None
     if kf_state is not None and kf_state.get("floor") == floor_name:
         samples = _covariance_samples(center, kf_state["P"][:2, :2])
@@ -8600,6 +9061,44 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
         _shut_in.pop(entity, None)
         _away_since.pop(entity, None)
         home = None
+    # A pet walking about outside the room it is shut in is let out (see door_pet_out_secs).
+    if entity in _door_out and _door_out[entity][0] != home:
+        _door_out.pop(entity, None)   # that shutting ended: an unseen one later has the same key, not its evidence
+    if (home is not None and home[0] == floor_name and incumbent == home[1]
+            and thing_class(layout, entity) in rooms_mod.PET_CLASSES):
+        floor_shares = _floor_probability.get(entity) or {}
+        margin = _class_tuning(layout, entity, "floor_switch_class_margin", _tuning(layout, "floor_switch_margin"))
+        lead = max((v for f, v in floor_shares.items() if f != floor_name), default=0.0) - floor_shares.get(floor_name, 0.0)
+        # A dot in another room, not one in no room: a cat by an outside wall reads "unknown".
+        elsewhere = instant_zone not in (None, "unknown", home[1]) and instant_zone in valid
+        if _pet_door_out(entity, home, now, elsewhere or (lead > 0 and lead >= margin),
+                         _tag_activity.get(entity) not in (None, "still"), _tuning(layout, "door_pet_out_secs")):
+            _let_out[entity] = _shut_in.pop(entity)   # this shutting does not hold it again
+            _door_out.pop(entity, None)
+            home = None
+    # A phone shut in a room, outside it beside its owner's worn watch (outside too) for
+    # DOOR_WITH_WATCH_S and moving at least once meanwhile, was carried out: it takes the room
+    # its dot is in. One left on the desk does not go with the watch.
+    # A gap of two cycles (or CROSS_GAP_S) is no break: the watch is placed before or after it.
+    with_watch, watch = st.get("with_watch"), None
+    gap = max(CROSS_GAP_S, 2.0 * float(secToUpdate))
+    room_poly = next((p for zid, p, _b, _n in zone_polys if home is not None and zid == home[1]), None)
+    if (home is not None and home[0] == floor_name and incumbent == home[1] and thing_class(layout, entity) == "phone"
+            and room_poly is not None and instant_zone in valid and instant_zone != home[1] and instant_zone not in closed):
+        watch = _phone_with_watch_out(layout, entity, home, metres, room_poly, scale, now, gap)
+    if watch is not None:
+        kept_on = with_watch and with_watch[0] == (home, watch) and now - with_watch[2] <= gap
+        moved = bool(kept_on and with_watch[3]) or st.get("moving_since") is not None
+        st["with_watch"] = ((home, watch), with_watch[1] if kept_on else now, now, moved)
+        if moved and now - st["with_watch"][1] >= DOOR_WITH_WATCH_S:
+            _let_out[entity] = _shut_in.pop(entity)   # this shutting does not hold it again
+            st["probs"] = {instant_zone: 1.0}
+            st.update(zone=instant_zone, since=now, challenge=None, locked=False, clear=None, agree=None, left_at=None,
+                      entering=False, still_since=None, away_since=None, outvoted_since=None, with_watch=None)
+            _habits_last[entity] = now
+            return instant_zone, False, speed
+    else:
+        st.pop("with_watch", None)
     if incumbent is not None and incumbent in doors_shut and not st.get("entering"):
         # The door's last_changed: an opening and shutting between two cycles is a new shutting.
         at = doors_shut.get(incumbent) if isinstance(doors_shut, dict) else None
@@ -8624,7 +9123,6 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             and 0 <= shut_at - held[3] <= DOOR_HELD_OUT_S):
         closed.add(held[1])   # at the door until just before this shutting, not through it: no entry grace
     # Kept out of a shut room the fix has sat in for door_let_in_secs: it is in there (see the tuning).
-    # Before the claim: a cross-over that names a room outside is the proxies that kept it out.
     # Strictly inside (a point on the wall is not), no anchor on a proxy outside, the same shutting
     # throughout, and not a room this shutting already let it out of.
     let_in_secs = _tuning(layout, "door_let_in_secs")
@@ -8652,61 +9150,6 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
                   still_since=None, away_since=None, outvoted_since=None, let_in=None, entering=False)
         _habits_last[entity] = now
         return room, False, speed
-    # Claimed: the cross-over elector (see _cross_over) names this room. No lock,
-    # smoothing or dwell, and a thing just pulled onto this floor needs no first pick.
-    left = st.get("stay_left")
-    if left and left[0] == claim and now - left[1] < _tuning(layout, "zone_cross_stay_secs"):
-        claim = None   # the fix just won this thing out of that room after the proxies held it there
-    # A phone or watch whose dot has been zone_circle_exit_m clear of its room's walls for
-    # zone_circle_exit_secs is out: it takes the dot's room, whatever the proxies say. David's
-    # phone, 2026-12-04 16:58: two Great Room proxies held it there while the dot sat in the
-    # Morning Room. Replayed over a day (1 m, 45 s): 11.5% of fixes off the dot's room against
-    # 12.8%, 210 bounces against 137.
-    circle_secs = _tuning(layout, "zone_circle_exit_secs")
-    out_of = st.get("circle_left")
-    if out_of and out_of[0] == claim and claim != instant_zone and now - out_of[1] < circle_secs:
-        claim = None   # the proxies may not pull it straight back into the room it walked out of
-    own = next((p for zid, p, _b, _n in zone_polys if zid == incumbent), None)
-    if (circle_secs > 0 and own is not None and instant_zone in valid and instant_zone != incumbent
-            and (layout.get("thing_classes") or {}).get(entity) in ("phone", "watch")
-            and isinstance(scale, (int, float)) and scale > 0
-            and own.distance(point) > _tuning(layout, "zone_circle_exit_m") * scale):
-        was = st.get("circle_out")
-        if was is None or was[0] != incumbent or now - was[2] > CROSS_GAP_S:   # unheard meanwhile: start again
-            st["circle_out"] = (incumbent, now, now)
-        else:
-            st["circle_out"] = (incumbent, was[1], now)
-            # Only a move that will happen: a shut door, a held still or a shut-in keeps the proxies' claim.
-            if now - was[1] >= circle_secs and instant_zone not in closed and not still and home is None:
-                claim = instant_zone
-                st["circle_left"] = (incumbent, now)
-    else:
-        st.pop("circle_out", None)
-    # Out as the door shut: just shut, the proxies claim an open room and none in its own room hears it.
-    # David's watch, 2026-12-05 23:36: walked to the Office, shut its door from the hall and went back
-    # to the Kitchen; only Kitchen proxies heard it, and it was held in the Office for 8 minutes.
-    # A dropout or one noisy fix is not a walk: every cycle for DOOR_WALK_UNHEARD_S of this shutting,
-    # the room's proxies missed it and its dot was outside.
-    unheard = st.get("unheard")
-    if home is None or incumbent != home or home in proxied or instant_zone == home:
-        st.pop("unheard", None)
-    else:
-        st["unheard"] = (unheard[0] if unheard and now - unheard[1] <= CROSS_GAP_S and unheard[2] == shut_at else now, now, shut_at)
-    walked_out = fresh and st.get("unheard") is not None and now - st["unheard"][0] >= DOOR_WALK_UNHEARD_S
-    if claim is not None and claim in valid and claim != incumbent and claim not in closed and not still and (home is None or walked_out):
-        if home is not None:
-            _let_out[entity] = _shut_in.pop(entity)   # this shutting does not hold it again
-            st.pop("unheard", None)
-        st["probs"] = {claim: 1.0}
-        st.update(zone=claim, since=now, challenge=None, locked=False, clear=None, agree=None, left_at=None, entering=False,
-                  still_since=None, away_since=None, outvoted_since=None)
-        _habits_last[entity] = now
-        return claim, False, speed
-    # While a proxy in its room hears it, the proxies decide (the caller passes
-    # proxied only where the cross-over elector acts): the fix puts a phone 2-3 m
-    # off for minutes and took it straight back out of the room just claimed,
-    # 222 bounces replayed against 29 with this. A proxy anchor still moves it.
-    stay = incumbent in proxied
     if not probs:
         return (incumbent if incumbent is not None else instant_zone), False, speed
     best = max(probs, key=probs.get)
@@ -8716,10 +9159,6 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             held[3] = now
         else:
             _held_out[entity] = [floor_name, best, now, now]
-    # ... but not for good: a proxy just through a wall hears a phone on the couch behind it
-    # (Office proxies 0.3 and 0.65 m in from the Great Room couch held David's phone in the
-    # Office 13 minutes). Once the fix has led elsewhere by the margin this long, it decides again.
-    stay_secs = _tuning(layout, "zone_cross_stay_secs")
     # A room whose shutting nobody saw (closed at start, back from unavailable) may be wrong either
     # way, so a long clear lead lets a thing in, as one lets a thing out. So may any shut room for a
     # thing shut in another: it is behind one of the two doors, and the evidence says which. Michelle,
@@ -8729,31 +9168,6 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     unseen = {z for z, seen in (doors_shut.items() if isinstance(doors_shut, dict) else ()) if not seen}
     either = incumbent == home and (layout.get("thing_classes") or {}).get(entity) not in rooms_mod.PET_CLASSES
     contends = lambda z: z == incumbent or z not in closed or z in unseen or either
-    lead = max(filter(contends, probs), key=probs.get, default=incumbent)
-    out = lead != incumbent and probs[lead] - probs.get(incumbent, 0.0) >= _tuning(layout, "zone_switch_margin")
-    # Shut in one room, the lead behind another shut door: a cycle its room's proxies miss it does not
-    # end the lead. David's phone, 2026-12-05 04:07: by the bed behind the shut Master Bedroom door, the
-    # fix 100% there, shut in Jack's Room, whose proxy heard it most cycles; each miss restarted this
-    # clock and each return cancelled the door's challenge, 104 minutes. Not for an open room: David's
-    # watch, shut in the Office 2026-12-04 22:40, read Kitchen through the wall and would leave in 9 min.
-    # (room, since, last cycle, the shut room led for over a miss or None). A run of misses goes on
-    # too: unheard by its own room's proxies while the fix holds the other shut room is no evidence for it.
-    behind = out and incumbent == home and lead in closed
-    was = st.get("stay_out")
-    if was is not None and (was[0] != incumbent or was[1] < st["since"] or was[3] not in (None, lead)):
-        was = None   # another stay in the room, or misses bridged for another lead
-    if not (out and (stay or behind)):
-        st.pop("stay_out", None)
-    elif not stay:
-        if was is not None and now - was[2] <= CROSS_GAP_S:
-            st["stay_out"] = (incumbent, was[1], now, lead)
-    elif was is None or now - was[2] > CROSS_GAP_S:   # unheard meanwhile: a lead from before is not a lead held
-        st["stay_out"] = (incumbent, now, now, None)
-    else:
-        st["stay_out"] = (incumbent, was[1], now, was[3])
-        if stay_secs > 0 and now - was[1] >= stay_secs:
-            stay = False
-            st["stay_left"] = (incumbent, now)   # the proxies through the wall may not claim it straight back
     if incumbent is None:
         if home is not None and same_shutting and home in valid:
             # Back from a silence or a floor blip behind the door it was shut in: it is still inside, and
@@ -8792,6 +9206,8 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     inset = _tuning(layout, "zone_anchor_inset_m")
     lone_secs = _tuning(layout, "unattended_move_secs") if unattended else 0.0
     park_px = _tuning(layout, "park_move_m") * (scale if isinstance(scale, (int, float)) and scale > 0 else 1.0)
+    if parks and park_px > 0 and slot in TAG_MOVED:   # its own motion sensor felt it: not put down. The usual rules now say where it is.
+        st.update(locked=False, still_since=None, outvoted_since=None, park=None, park_away=None)
     if parks and st["locked"] and not st.get("park"):   # locked before parking existed (a reload)
         st["park"], st["park_away"] = [center[0], center[1]], None
     parked = bool(parks and park_px > 0 and st["locked"])   # no clear-move shortcut for it either (a proxy anchor still moves it)
@@ -8811,7 +9227,7 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     # A thing resting by a wall splits its evidence and never gets here.
     clear_secs = _tuning(layout, "zone_clear_secs")
     cz = None
-    if clear_secs > 0 and shares and not hold and not still and not lone_secs and not parked and not stay and incumbent != home:
+    if clear_secs > 0 and shares and not hold and not still and not lone_secs and not parked and incumbent != home:
         top = max(shares, key=shares.get)
         depth = _inset_m(zone_polys, top, center, scale)   # 0 outside the room: samples out of every room vote for the nearest
         if (top != incumbent and top not in closed and shares[top] >= ZONE_CLEAR_SHARE
@@ -8833,7 +9249,7 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     # for 28 bounces instead of 18, while pets' bounces more than doubled.
     agree_secs = _tuning(layout, "zone_agree_secs")
     gz = None
-    if agree_secs > 0 and near_point is not None and not hold and not still and not lone_secs and not parked and not stay and incumbent != home \
+    if agree_secs > 0 and near_point is not None and not hold and not still and not lone_secs and not parked and incumbent != home \
             and not _point_in_no_go(center, zone_polys) and not _point_in_no_go(near_point, zone_polys):
         here = Point(center[0], center[1])
         rooms = [(zid, p) for zid, p, _b, no_go in zone_polys if not no_go]
@@ -8855,9 +9271,10 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
     # The tag's own accelerometer says it has not moved (_still_hold): it keeps
     # its room unless another leads for motion_hold_secs, since a collar that
     # only reports a hard shake says still through a gentle walk. The lock's
-    # unlock clocks are dropped, so a long sit's noise does not unlock it.
+    # unlock clocks are dropped, so a long sit's noise does not unlock it. Not a
+    # parked thing's: its PARK_OUTVOTED_SECS is what ends a wrong first lock.
     if still:
-        st.update(away_since=None, outvoted_since=None)
+        st.update(away_since=None, outvoted_since=st["outvoted_since"] if parked else None)
 
     # 3b. Lock and unlock.
     stationary_secs = _tuning(layout, "stationary_secs")
@@ -8881,7 +9298,8 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
         # reading must be away: one far fix does not start a clock the creep keeps.
         gap = math.hypot(center[0] - st["park"][0], center[1] - st["park"][1])
         st["park_away"] = (st.get("park_away") or now) if gap > park_px else None
-        moved = st["park_away"] is not None and now - st["park_away"] >= _tuning(layout, "park_move_secs")
+        # Its motion slot says still: not carried off (_still_hold ends past motion_hold_release_m).
+        moved = not (still and slot == "still") and st["park_away"] is not None and now - st["park_away"] >= _tuning(layout, "park_move_secs")
         # A wrong room, or a real move under park_move_m, still ends: the room with
         # all but no evidence for PARK_OUTVOTED_SECS (overnight blips lasted 1-3 min).
         st["outvoted_since"] = (st["outvoted_since"] or now) if probs.get(incumbent, 0.0) < ZONE_OUTVOTED_SHARE else None
@@ -8963,7 +9381,7 @@ def _elect_zone(entity, floor_name, instant_zone, point, kf_state, zone_polys, s
             shifted = max(0.05, margin + habits_mod.prior_shift(
                 _habits, entity, _habit_zone(floor_name, incumbent), _habit_zone(floor_name, best), now, gain, _local_tz))
             margin = min(shifted, max(margin, 0.9))   # a habit never makes a unanimous challenger unable to win
-    if stay or best == incumbent or probs[best] - probs.get(incumbent, 0.0) < margin:
+    if best == incumbent or probs[best] - probs.get(incumbent, 0.0) < margin:
         st["challenge"] = None
         if best == incumbent:
             st["left_at"] = None
@@ -9464,6 +9882,7 @@ def _geometry_array(geoms):
 # clock are different thresholds and a fix resting on the margin resolves one
 # way or the other instead of stalling forever. See _elect_zone.
 ZONE_AWAY_RESET_FRACTION = 0.5
+TAG_MOVED = frozenset({"shake", "fall"})   # the motion slots that say a tag moved (_slot_says)
 PARK_OUTVOTED_SECS = 300.0   # a parked thing's room with all but no evidence this long lets it go
 # A locked zone holding less than this share of the smoothed membership
 # evidence has been left, whatever the distance margin says (see _elect_zone).
@@ -9533,7 +9952,7 @@ class _FloorZones(list):
     call over the floor instead of one Python call per zone.
     """
 
-    __slots__ = ("allowed_ids", "allowed_geoms", "allowed_rings", "allowed_boundaries", "snap", "snap_own", "snap_nogo_grown", "doors")
+    __slots__ = ("allowed_ids", "allowed_geoms", "allowed_rings", "allowed_boundaries", "snap", "snap_own", "snap_nogo_grown", "doors", "zone_box")
 
     def __init__(self, tuples):
         super().__init__(tuples)
@@ -9551,6 +9970,8 @@ class _FloorZones(list):
         # filled on first use (most floors never need them).
         self.snap_own = {}
         self.snap_nogo_grown = None
+        # Every room's box together, for _floor_bounds (no-go rooms included: they still bound the floor).
+        self.zone_box = _zones_box(self)
 
 
 def _floor_zone_polygons(hass, data, entity, floor_name):
@@ -9974,13 +10395,16 @@ async def async_apply_tuning(hass, settings, reset=False, keep_maps=False):
     Validation is strict here where a human is typing, and lenient in
     _tuning where the store is read: an unknown key or an out-of-range
     value is refused with the allowed range, rather than silently ignored
-    later. ``reset`` drops every override first; ``keep_maps`` spares the
+    later. A key in REMOVED_TUNING is skipped, sent or stored. ``reset`` drops every override first; ``keep_maps`` spares the
     map-valued ones, which the panel cannot edit and so cannot send back.
     Shared by the
     sextant.set_tuning service and the panel's websocket command.
     """
     updates = {}
     for key, value in (settings or {}).items():
+        if key in REMOVED_TUNING:   # an automation or the panel sending a stored one back: not an error
+            _LOGGER.info("sextant.set_tuning: %s is no longer a setting; skipped", key)
+            continue
         if key not in TUNING_SPEC:
             raise HomeAssistantError(f"unknown tuning key {key!r}; known: {', '.join(sorted(TUNING_SPEC))}", translation_domain=DOMAIN, translation_key="unknown_tuning_key", translation_placeholders={"key": repr(key), "known": ", ".join(sorted(TUNING_SPEC))})
         coerced = _coerce_tuning(key, value, None)
@@ -9999,7 +10423,8 @@ async def async_apply_tuning(hass, settings, reset=False, keep_maps=False):
         if not isinstance(data, dict):
             raise HomeAssistantError("No Sextant layout saved yet; place proxies first.", translation_domain=DOMAIN, translation_key="no_layout_place")
         stored = data.get("tuning")
-        tuning = dict(stored) if isinstance(stored, dict) else {}  # a hand-edited non-map is dropped
+        # a hand-edited non-map is dropped, and so is a setting that no longer exists
+        tuning = {k: v for k, v in stored.items() if k not in REMOVED_TUNING} if isinstance(stored, dict) else {}
         if reset:
             tuning = {k: v for k, v in tuning.items() if keep_maps and k in TUNING_SPEC and TUNING_SPEC[k][1] is dict}
         tuning.update(updates)
@@ -10027,7 +10452,18 @@ def _register_calibration_services(hass) -> None:
     failure instead of a traceback in the log.
     """
 
+    async def _yielded(call: ServiceCall, name: str) -> bool:
+        """Whether this call was Sextant Calibration's to answer, and has been."""
+        if not api_mod.calibration_yielded(hass):
+            return False
+        if (handler := api_mod.service(hass, name)) is None:
+            raise HomeAssistantError("Sextant Calibration is not running. See Repairs.", translation_domain=DOMAIN, translation_key="calibration_not_running")
+        await handler(call)
+        return True
+
     async def _start(call: ServiceCall) -> None:
+        if await _yielded(call, "start_calibration"):
+            return
         try:
             await start_calibration(
                 hass, call.data["floor"], int(call.data.get("duration", 600))
@@ -10036,28 +10472,42 @@ def _register_calibration_services(hass) -> None:
             raise HomeAssistantError(str(err)) from err
 
     async def _cancel(call: ServiceCall) -> None:
-        await async_cancel_calibration(hass)
+        if await _yielded(call, "cancel_calibration"):
+            return
+        try:
+            await async_cancel_calibration(hass)
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
 
     async def _apply(call: ServiceCall) -> None:
+        if await _yielded(call, "apply_corrections"):
+            return
         cal = get_calibration_state(hass)
         floor = call.data.get("floor") or cal.get("floor")
         try:
             await apply_corrections(hass, cal, floor)
         except ValueError as err:
             raise HomeAssistantError(str(err)) from err
-        await save_calibration_state(hass)
+        await save_calibration_state(hass, cal)
 
     async def _reset(call: ServiceCall) -> None:
+        if await _yielded(call, "reset_corrections"):
+            return
         cal = get_calibration_state(hass)
         floor = call.data.get("floor") or cal.get("floor")
         try:
             await reset_corrections(hass, cal, floor)
         except ValueError as err:
             raise HomeAssistantError(str(err)) from err
-        await save_calibration_state(hass)
+        await save_calibration_state(hass, cal)
 
     async def _auto(call: ServiceCall) -> None:
-        await set_auto_calibration(hass, bool(call.data["enabled"]))
+        if await _yielded(call, "set_auto_calibration"):
+            return
+        try:
+            await set_auto_calibration(hass, bool(call.data["enabled"]))
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
 
     async def _heights(call: ServiceCall) -> None:
         """Write receiver mount heights through the layout store.
@@ -10454,6 +10904,9 @@ def _register_calibration_services(hass) -> None:
             for store in (_anchor_state, _kf_position_state, _still_spot):
                 for entity in [e for e, v in store.items() if isinstance(v, dict) and v.get("floor") == name]:
                     store.pop(entity, None)
+            for st in _zone_state.values():
+                if isinstance(st, dict) and st.get("floor") == name:
+                    st.pop("dot", None), st.pop("with_watch", None)   # metres in the old frame
             on = lambda v, name=name: (v.get("floor") if isinstance(v, dict) else getattr(v, "floor", None)) == name  # noqa: E731
             _radar_frame["claims"] = {e: v for e, v in (_radar_frame.get("claims") or {}).items() if not on(v)}
             _radar_frame["targets"] = [v for v in _radar_frame.get("targets") or [] if not on(v)]
@@ -10599,7 +11052,7 @@ def _register_calibration_services(hass) -> None:
 
         keys = {r.get("ent") for r in rows if r.get("ent")}
         names = _thing_names(hass, keys, layout)
-        people = export_mod.people_from_states(hass.states.get, layout)
+        people = export_mod.people_from_states(functools.partial(world.state, hass), layout)
         try:
             return export_mod.build_map(layout, rows, people, names=names, now=now,
                                         floor=call.data.get("floor"), presence_of=presence_of)
@@ -10613,9 +11066,19 @@ def _register_calibration_services(hass) -> None:
     )
 
     async def _reload_code(call: ServiceCall) -> None:
-        await reload_code(hass, call.context)
+        await reload_code(hass, call.context, call.data.get("integration", FAMILY[0]))
 
-    async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code, schema=vol.Schema({}))
+    async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code,
+                                 schema=vol.Schema({vol.Optional("integration"): cv.string}))
+
+    async def _record_cycles(call: ServiceCall) -> None:
+        await cycle_recorder.async_request(hass, call.data, lambda: reload_code(hass, call.context))
+
+    async_register_admin_service(hass, DOMAIN, "record_cycles", _record_cycles, schema=vol.Schema({
+        vol.Optional("hours"): vol.All(vol.Coerce(float), vol.Range(min=1, max=72)),
+        vol.Optional("max_mb"): vol.All(vol.Coerce(int), vol.Range(min=16, max=8192)),
+        vol.Optional("stop"): cv.boolean,
+    }))
 
     async def _release(call: ServiceCall) -> None:
         if not release_thing(hass, call.data["thing"]):
@@ -10624,9 +11087,30 @@ def _register_calibration_services(hass) -> None:
     async_register_admin_service(hass, DOMAIN, "release", _release, schema=vol.Schema({vol.Required("thing"): cv.string}))
 
 
-def _syntax_error() -> str | None:
+def _addon_of(integration: str) -> str | None:
+    """The add-on a reload_code call names, None for Sextant itself. It is the constant from FAMILY,
+    never the caller's text: a package name and a path are made from it."""
+    for name in FAMILY:
+        if name == integration:
+            return None if name == FAMILY[0] else name
+    raise HomeAssistantError(f"{integration} is not a Sextant integration", translation_domain=DOMAIN, translation_key="unknown_integration", translation_placeholders={"integration": integration})
+
+
+def _package_of(addon: str | None) -> tuple:
+    """(package name, integration domain, folder) of an add-on, or of Sextant itself for None."""
+    here = Path(__file__).parent
+    return (f"custom_components.{addon}", addon, here.parent / addon) if addon else (__name__, DOMAIN, here)
+
+
+def _entity_platforms(root: Path) -> tuple:
+    """The entity platforms an add-on has a file for, whatever it calls its own list of them (blocking)."""
+    from homeassistant.const import Platform  # noqa: PLC0415  (the test stubs have none)
+    files = {path.stem for path in root.iterdir()}
+    return tuple(platform.value for platform in Platform if platform.value in files)
+
+
+def _syntax_error(root: Path) -> str | None:
     """The first .py file of the package that does not compile, as "file line N: message" (blocking)."""
-    root = Path(__file__).parent
     for path in sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts):
         try:
             compile(path.read_bytes(), str(path), "exec")
@@ -10635,14 +11119,14 @@ def _syntax_error() -> str | None:
     return None
 
 
-def _restore_code(hass, dropped: list) -> None:
+def _restore_code(hass, dropped: list, package: str, domain: str) -> None:
     """Swap the new modules out and the ones _forget_code dropped back in."""
-    _forget_code(hass, __name__, DOMAIN)
+    _forget_code(hass, package, domain)
     for cache, name, module in dropped:
         cache[name] = module
     # `from custom_components import sextant` reads the parent's attribute, not sys.modules
-    if (parent := sys.modules.get(__name__.rpartition(".")[0])) is not None and __name__ in sys.modules:
-        setattr(parent, DOMAIN, sys.modules[__name__])
+    if (parent := sys.modules.get(package.rpartition(".")[0])) is not None and package in sys.modules:
+        setattr(parent, domain, sys.modules[package])
 
 
 async def _reset_runtime_state(hass, forget: bool = False) -> list:
@@ -10650,22 +11134,43 @@ async def _reset_runtime_state(hass, forget: bool = False) -> list:
 
     The HTTP views and stop listeners cannot be registered twice, so their
     flags stay: the views run the old code until a restart. With ``forget``,
-    also drops the loaded modules and returns them.
+    also drops the loaded modules and returns them. An add-on stays loaded,
+    so what it keeps under its own domain is left to it.
     """
-    from .storage import LAYOUT_LOCK  # noqa: PLC0415
+    from .storage import LAYOUT_LOCK, LAYOUT_VERSION  # noqa: PLC0415
+    await cycle_recorder.async_close(hass)   # a setup that failed was never unloaded, and its recording is still open
     # Under the layout lock, and with no await inside: a layout save still
     # in flight finishes first, instead of landing on the new code's state.
     async with LAYOUT_LOCK:
         for key in [k for k in hass.data if str(k).startswith("sextant_")
                     and k not in ("sextant_views_registered", "sextant_stop_listeners", "sextant_reloading",
-                                  "sextant_reload_blocked", "sextant_started_requirements")]:  # installed only at a restart
+                                  "sextant_reload_blocked", cycle_recorder.LOCK, cycle_recorder.STOPS,
+                                  api_mod.AFTER_CYCLE, api_mod.REGISTERED,  # the add-ons stay loaded and register once
+                                  LAYOUT_VERSION,  # and may hold a version from before
+                                  "sextant_started_requirements")  # installed only at a restart
+                    and not any(k == addon or str(k).startswith(f"{addon}_") for addon in FAMILY[1:])]:
             hass.data.pop(key, None)
         hass.data.pop(DOMAIN, None)
         return _forget_code(hass, __name__, DOMAIN) if forget else []
 
 
+try:
+    from homeassistant.helpers.translation import async_invalidate_translations
+except ImportError:  # Home Assistant before 2026.11
+    from homeassistant.helpers.translation import _async_get_translations_cache
+
+    def async_invalidate_translations(hass, integrations: set[str]) -> None:
+        """Forget the names read from translations, so the next use reads the files again."""
+        data = _async_get_translations_cache(hass).cache_data
+        for loaded in data.loaded.values():
+            loaded.difference_update(integrations)
+        for categories in data.cache.values():
+            for components in categories.values():
+                for domain in integrations:
+                    components.pop(domain, None)
+
+
 RELOAD_NOTICE = "sextant_reload_code"
-_BLOCKED_MESSAGE = "Sextant's last rollback left the new code running; restart Home Assistant"
 
 
 async def _set_up_entries(hass, entries) -> list:
@@ -10680,69 +11185,216 @@ async def _set_up_entries(hass, entries) -> list:
     return down
 
 
-async def reload_code(hass, context=None) -> None:
-    """sextant.reload_code. A failure also goes to Home Assistant's notifications: the caller (an
-    automation, a script, a call that did not wait) may never show its error."""
+async def reload_code(hass, context=None, domain=FAMILY[0]) -> None:
+    """sextant.reload_code, for Sextant itself or the add-on ``domain`` names. A failure also goes to Home
+    Assistant's notifications: the caller (an automation, a script, a call that did not wait) may never show its error."""
+    addon = _addon_of(domain)
+    who = addon or "Sextant"
+    # An add-on has flags and a notice of its own. Sextant's reload never waits for an add-on's: a cycle
+    # recording starts with it, and takes "sextant_reloading" to mean that Sextant is about to start again.
+    prefix = addon or "sextant"
+    notice = f"{addon}_reload_code" if addon else RELOAD_NOTICE
+    fire = functools.partial(_fire_hot_reload, hass, context, addon=addon,
+                             previous=_addon_version(hass, addon) if addon else None)
     # One at a time: a second call would see the entries already unloaded
-    # and purge under the first one's setup.
-    if hass.data.get("sextant_reloading"):
-        busy = HomeAssistantError("Sextant is already reloading its code")
-        _fire_hot_reload(hass, context, False, str(busy))
+    # and purge under the first one's setup. An add-on also waits for Sextant, which it needs to set up.
+    if (sextant_busy := hass.data.get("sextant_reloading")) or hass.data.get(f"{prefix}_reloading"):
+        busy = HomeAssistantError(f"{'Sextant' if sextant_busy else who} is already reloading its code")
+        fire(False, str(busy))
         raise busy
-    if hass.data.get("sextant_reload_blocked"):  # a rollback left the new code running
-        blocked = HomeAssistantError(_BLOCKED_MESSAGE)
-        _fire_hot_reload(hass, context, False, str(blocked))
+    if hass.data.get(f"{prefix}_reload_blocked"):  # a rollback left the new code running
+        blocked = HomeAssistantError(f"{who}'s last rollback left the new code running; restart Home Assistant")
+        fire(False, str(blocked))
         raise blocked
-    hass.data["sextant_reloading"] = True
+    hass.data[f"{prefix}_reloading"] = True
     try:
-        await _reload_code_once(hass)
+        await _reload_code_once(hass, addon)
     except Exception as err:
-        persistent_notification.async_create(hass, str(err), title="Sextant's code reload failed",
-                                             notification_id=RELOAD_NOTICE)
-        _fire_hot_reload(hass, context, False, str(err))
+        if addon:
+            fire = functools.partial(fire, version=getattr(err, "version", None))
+        persistent_notification.async_create(hass, str(err), title=f"{who}'s code reload failed",
+                                             notification_id=notice)
+        fire(False, str(err))
         raise
     else:
-        persistent_notification.async_dismiss(hass, RELOAD_NOTICE)
-        _fire_hot_reload(hass, context, True)
+        persistent_notification.async_dismiss(hass, notice)
+        if addon:
+            _note_waiting(hass, addon, notice)
+        fire(True)
     finally:
-        hass.data.pop("sextant_reloading", None)
+        hass.data.pop(f"{prefix}_reloading", None)
+        # An add-on's entry was removed meanwhile (_on_entry_change): its sensors may still need making.
+        if not addon and hass.data.pop(_RELOAD_OWED, None):
+            for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+                hass.config_entries.async_schedule_reload(entry.entry_id)
 
 
-async def _reload_code_once(hass) -> None:
+def _call_again(addon: str) -> str:
+    """How to call this action for an add-on: without the integration it reloads Sextant."""
+    return f"call sextant.reload_code again with integration: {addon}"
+
+
+def _note_waiting(hass, addon: str, notice: str) -> None:
+    """Say which of the add-on's entries were not ready yet: no failure, but nothing else would tell."""
+    if waiting := [f"{entry.title} was still waiting ({entry.reason or 'no reason given'})" for entry
+                   in hass.config_entries.async_entries(addon, include_ignore=False, include_disabled=False)
+                   if entry.state is ConfigEntryState.SETUP_RETRY]:
+        persistent_notification.async_create(
+            hass, f"The new code is loaded, but {'; '.join(waiting)}. Home Assistant tries again by itself",
+            title=f"{addon}'s code was reloaded", notification_id=notice)
+
+
+def _refuse_unsettled(hass, addon: str) -> None:
+    """Raise, with nothing touched, without an enabled entry, or while an entry is halfway through a setup or unload,
+    or cannot be reloaded at all. Disabled entries count for those: one that was just disabled is still unloading."""
+    if not hass.config_entries.async_entries(addon, include_ignore=False, include_disabled=False):
+        raise HomeAssistantError(f"{addon} has no enabled config entry, so there is nothing to reload", translation_domain=DOMAIN, translation_key="addon_no_entry", translation_placeholders={"integration": addon})
+    entries = hass.config_entries.async_entries(addon)
+    if stuck := [e.title for e in entries if e.state in (ConfigEntryState.MIGRATION_ERROR, ConfigEntryState.FAILED_UNLOAD)]:
+        titles = ", ".join(stuck)
+        raise HomeAssistantError(f"{addon} was not reloaded: {titles} failed to migrate or to unload earlier. Restart Home Assistant", translation_domain=DOMAIN, translation_key="addon_needs_restart", translation_placeholders={"integration": addon, "entries": titles})
+    if any(e.state in (ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS) for e in entries):
+        raise HomeAssistantError(f"{addon} is being set up or unloaded; try again in a moment", translation_domain=DOMAIN, translation_key="addon_busy", translation_placeholders={"integration": addon})
+
+
+async def _unload_platforms(hass, entry, platforms) -> bool:
+    """Unload what a failed setup had forwarded already: Home Assistant never does. False when one would not go."""
+    ok = True
+    for platform in platforms:
+        try:
+            cleaned = await hass.config_entries.async_forward_entry_unload(entry, platform)
+        except ValueError:  # that platform never got set up
+            continue
+        except Exception:  # noqa: BLE001
+            cleaned = False
+        ok = ok and cleaned
+    return ok
+
+
+async def _start_addon(hass, addon: str, entries, integration, platforms) -> None:
+    """Reload an add-on none of whose entries is running: there is no working code to keep or to go back to."""
+    package, domain, root = _package_of(addon)
+    dropped = _forget_code(hass, package, domain)   # before any await: the caller has just checked the entries' states
+    hass.data[DATA_INTEGRATIONS][domain] = integration   # as in _reload_code_once, but with no old one to put back
+    async_invalidate_translations(hass, {domain})
+    version = await hass.async_add_executor_job(requires.read_manifest_version, root / "manifest.json")
+
+    def failed(text: str) -> HomeAssistantError:
+        error = HomeAssistantError(f"{addon} is not running{text}")
+        error.version = version   # for the hot_reload event: no running module tells it
+        return error
+
+    from homeassistant.const import Platform  # noqa: PLC0415  (the test stubs have none)
+    had = {name.rpartition(".")[2] for _cache, name, _module in dropped}   # the failed version may have had one more
+    platforms = dict.fromkeys((*platforms, *(platform.value for platform in Platform if platform.value in had)))
+    stuck = [entry.title for entry in entries
+             if entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY)
+             and not await _unload_platforms(hass, entry, platforms)]
+    if stuck:
+        hass.data[f"{addon}_reload_blocked"] = True   # the old version's entities may still be there
+        raise failed(f": what the failed setup of {', '.join(stuck)} left behind did not unload. Restart Home Assistant")
+    try:
+        await hass.async_add_import_executor_job(_import_code, package)
+    except Exception as err:
+        _LOGGER.exception("%s's new code did not load", addon)
+        raise failed(f": its new code did not load ({err}; the log has the cause). Fix it and {_call_again(addon)}") from err
+    broken = []
+    for entry in entries:
+        if entry.state is ConfigEntryState.LOADED:   # its own retry, or the reload of another entry, came first
+            continue
+        reason = None
+        try:
+            await hass.config_entries.async_reload(entry.entry_id)
+        except Exception as err:  # noqa: BLE001 - the other entries still get their turn
+            _LOGGER.exception("%s: %s did not reload", addon, entry.title)
+            reason = str(err) or repr(err)   # its retry is cancelled by now, whatever its state says
+        if reason or entry.state not in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY):
+            broken.append((entry, reason or entry.reason or "no reason given"))
+    if broken:
+        text = " for " + ", ".join(f"{entry.title} ({reason}; see the log)" for entry, reason in broken)
+        if any(entry.state in (ConfigEntryState.MIGRATION_ERROR, ConfigEntryState.FAILED_UNLOAD) for entry, _ in broken):
+            raise failed(f"{text}. Fix it and restart Home Assistant")
+        raise failed(f"{text}. Fix it and {_call_again(addon)}. A version that adds a platform (a new file such as "
+                     "button.py) loads only when Home Assistant restarts")
+
+
+async def _reload_code_once(hass, addon: str | None = None) -> None:
+    package, domain, root = _package_of(addon)
+    who = addon or "Sextant"
+    blocked = f"{addon or 'sextant'}_reload_blocked"
+    if addon and not await hass.async_add_executor_job((root / "__init__.py").is_file):
+        raise HomeAssistantError(f"{addon} is not installed", translation_domain=DOMAIN, translation_key="addon_not_installed", translation_placeholders={"integration": addon})
     # Checked before anything is unloaded, so a typo costs nothing.
-    if problem := await hass.async_add_executor_job(_syntax_error):
-        raise HomeAssistantError(f"Sextant was not reloaded: {problem}. The running code is unchanged")
+    if problem := await hass.async_add_executor_job(_syntax_error, root):
+        if addon and not hass.config_entries.async_loaded_entries(domain):
+            raise HomeAssistantError(f"{addon} was not reloaded: {problem}. It was not running. Fix it and {_call_again(addon)}")
+        raise HomeAssistantError(f"{who} was not reloaded: {problem}. The running code is unchanged")
+    if addon:
+        _refuse_unsettled(hass, addon)   # before the rescan, so a refused call leaves Home Assistant's caches alone
+    # For a rollback, which must not fail on a file: read before anything is unloaded.
+    addon_platforms = await hass.async_add_executor_job(_entity_platforms, root) if addon else ()
+    hass.data.pop(DATA_CUSTOM_COMPONENTS, None)  # so the next line scans the folder again
+    integration = (await async_get_custom_components(hass)).get(domain)
+    if integration is None:
+        if addon and not hass.config_entries.async_loaded_entries(domain):
+            raise HomeAssistantError(f"{addon} was not reloaded: Home Assistant does not accept the files on disk; "
+                                     f"see the log. It was not running. Fix it and {_call_again(addon)}")
+        raise HomeAssistantError(f"{who} was not reloaded: Home Assistant does not accept the files on disk; "
+                                 "see the log. The running code is unchanged")
     # Disabled and ignored entries are never set up, so they are not ours to reload.
-    entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False, include_disabled=False)
-    if not hass.config_entries.async_loaded_entries(DOMAIN):
+    entries = hass.config_entries.async_entries(domain, include_ignore=False, include_disabled=False)
+    if addon:
+        _refuse_unsettled(hass, addon)   # again: the rescan took a while
+        if not hass.config_entries.async_loaded_entries(domain):
+            await _start_addon(hass, addon, entries, integration, addon_platforms)
+            return
+    if not (loaded := hass.config_entries.async_loaded_entries(domain)):
         # Nothing is running, so an earlier reload failed: Home Assistant
         # imports the package to unload it, and a half-imported module
         # left in the caches would fail that again after the file is fixed.
-        _forget_code(hass, __name__, DOMAIN)
+        _forget_code(hass, package, domain)
     unloaded = []
     try:
         for entry in entries:
             if not await hass.config_entries.async_unload(entry.entry_id):
                 # Its platforms are torn down one by one and some may be gone already:
                 # only a restart makes that entry whole again.
-                raise HomeAssistantError(f"Sextant: {entry.title} did not unload and may be partly torn down")
+                raise HomeAssistantError(f"{who}: {entry.title} did not unload and may be partly torn down")
             unloaded.append(entry)
     except Exception as err:
+        if addon and entry not in loaded and entry.state is not ConfigEntryState.FAILED_UNLOAD:
+            # It was only waiting (for Sextant, say), so nothing of it is torn down, and the old code is still in
+            # place: it began to set up, say, while another entry was unloaded. A later call may try again.
+            down = await _set_up_entries(hass, unloaded)
+            note = f"; {down} did not set up again either" if down else ""
+            again = _call_again(addon)
+            raise HomeAssistantError(f"{addon} was not reloaded ({err}){note}. {again[0].upper()}{again[1:]}") from err
         # That entry may be partly torn down with entities still on this code, so a later call
         # (which drops the modules first when nothing is loaded) must not run before a restart.
-        hass.data["sextant_reload_blocked"] = True
+        hass.data[blocked] = True
         # The old code is still in place: bring back what this call already unloaded.
         down = await _set_up_entries(hass, unloaded)
         note = f"; {down} did not set up again either" if down else ""
         raise HomeAssistantError(f"{err}{note}; restart Home Assistant") from err
-    previous = await _reset_runtime_state(hass, forget=True)
+    # An add-on's own state goes with its unload; Sextant's state and recording are not its to reset.
+    previous = _forget_code(hass, package, domain) if addon else await _reset_runtime_state(hass, forget=True)
+    # Home Assistant's record of the integration lists its files as they were at startup and its
+    # translations are cached: without this a platform file new in the update cannot load and new
+    # entities get names from missing translations. One assignment, as others look it up meanwhile.
+    records = hass.data[DATA_INTEGRATIONS]
+    old_record = records[domain]
+    records[domain] = integration
+    async_invalidate_translations(hass, {domain})
     # Importing config_flow registers the new flow class; a rollback puts this one back.
-    old_flow = config_entries.HANDLERS.get(DOMAIN)
+    old_flow = config_entries.HANDLERS.get(domain)
 
     async def roll_back() -> None:
         """Put the code that ran before back and set the entries up on it."""
         if not previous:
-            raise HomeAssistantError("Sextant's new code failed and there was no previous code to go back to; "
+            if addon:
+                raise HomeAssistantError(f"{addon}'s new code failed and there was no previous code to go back to; "
+                                         f"fix it and {_call_again(addon)}, or restart Home Assistant")
+            raise HomeAssistantError(f"{who}'s new code failed and there was no previous code to go back to; "
                                      "fix it and call sextant.reload_code again, or restart Home Assistant")
         # A retrying entry is cancelled and reset by its unload, so it needs setting up again.
         was_running = [e for e in entries if e.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)]
@@ -10750,17 +11402,13 @@ async def _reload_code_once(hass) -> None:
         for entry in entries:  # every entry, even after one that will not unload; the repair listener goes with it
             if entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY):
                 # Home Assistant never unloads a failed setup, but it may have forwarded platforms already.
-                # This module is the old code; the new code may have forwarded platforms the old one lacks.
-                new_platforms = getattr(sys.modules.get(__name__), "_PLATFORMS", ())
-                for platform in dict.fromkeys((*_PLATFORMS, *new_platforms)):
-                    try:
-                        cleaned = await hass.config_entries.async_forward_entry_unload(entry, platform)
-                    except ValueError:  # that platform never got set up
-                        continue
-                    except Exception:  # noqa: BLE001
-                        cleaned = False
-                    if not cleaned and entry.title not in stuck_platforms:
-                        stuck_platforms.append(entry.title)
+                platforms = addon_platforms
+                if not addon:
+                    # This module is the old code; the new code may have forwarded platforms the old one lacks.
+                    new_platforms = getattr(sys.modules.get(__name__), "_PLATFORMS", ())
+                    platforms = dict.fromkeys((*_PLATFORMS, *new_platforms))
+                if not await _unload_platforms(hass, entry, platforms) and entry.title not in stuck_platforms:
+                    stuck_platforms.append(entry.title)
             try:
                 ok = await hass.config_entries.async_unload(entry.entry_id)
             except Exception:  # noqa: BLE001 - e.g. OperationNotAllowed for FAILED_UNLOAD
@@ -10768,54 +11416,76 @@ async def _reload_code_once(hass) -> None:
             (unloaded if ok else stuck).append(entry if ok else entry.title)
         stuck += [t for t in stuck_platforms if t not in stuck]  # entities may outlive a module swap
         if stuck:
-            hass.data["sextant_reload_blocked"] = True  # a second call would swap modules under it
+            hass.data[blocked] = True  # a second call would swap modules under it
             # The new code is still partly running, so swapping modules under it is unsafe.
             # Keep it, and bring back the entries that had been running on it.
             down = await _set_up_entries(
                 hass, [e for e in unloaded if e in was_running and e.title not in stuck_platforms])
             note = f"; {down} did not set up again" if down else ""
-            raise HomeAssistantError(f"Sextant's new code failed and {stuck} did not unload, so the previous "
+            raise HomeAssistantError(f"{who}'s new code failed and {stuck} did not unload, so the previous "
                                      f"code was not put back and the new code is still running{note}; "
                                      "restart Home Assistant")
-        await _reset_runtime_state(hass)  # a setup that failed partway left its flags set
-        _restore_code(hass, previous)
+        if not addon:
+            await _reset_runtime_state(hass)  # a setup that failed partway left its flags set
+        _restore_code(hass, previous, package, domain)
+        records[domain] = old_record
+        async_invalidate_translations(hass, {domain})
         if old_flow is None:
-            config_entries.HANDLERS.pop(DOMAIN, None)
+            config_entries.HANDLERS.pop(domain, None)
         else:
-            config_entries.HANDLERS[DOMAIN] = old_flow
+            config_entries.HANDLERS[domain] = old_flow
         if failed := await _set_up_entries(hass, entries):
-            raise HomeAssistantError("Sextant's new code failed, and the previous code did not set up "
+            raise HomeAssistantError(f"{who}'s new code failed, and the previous code did not set up "
                                      f"{failed} again either; restart Home Assistant")
 
     try:
-        await hass.async_add_import_executor_job(_import_code, __name__)
+        await hass.async_add_import_executor_job(_import_code, package)
     except Exception as err:
+        if addon:
+            _LOGGER.exception("%s's new code did not load", addon)
         await roll_back()
-        raise HomeAssistantError(f"Sextant's new code did not load ({err}), so the previous code is running "
+        if addon:
+            raise HomeAssistantError(f"{addon}'s new code did not load ({err}; the log has the cause), so the previous code "
+                                     f"is running again. Fix it and {_call_again(addon)}") from err
+        raise HomeAssistantError(f"{who}'s new code did not load ({err}), so the previous code is running "
                                  "again. Fix it and call sextant.reload_code again") from err
     for entry in entries:
         await hass.config_entries.async_setup(entry.entry_id)
     # A setup error is the new code's fault; a retry (the device is offline) is not.
     if broken := [entry.title for entry in entries if entry.state is ConfigEntryState.SETUP_ERROR]:
         await roll_back()
-        raise HomeAssistantError(f"Sextant's new code did not set up {broken}, so the previous code is running "
+        raise HomeAssistantError(f"{who}'s new code did not set up {broken}, so the previous code is running "
                                  "again; see the log. A version that adds a platform (a new file such as "
                                  "button.py) loads only when Home Assistant restarts")
     if waiting := [entry.title for entry in entries if entry.state is not ConfigEntryState.LOADED]:
-        raise HomeAssistantError(f"Sextant is not set up yet for {waiting}; see the log")
+        raise HomeAssistantError(f"{who} is not set up yet for {waiting}; see the log")
 
 
 # The version this module's code is, read at import (which runs in the import executor).
 _CODE_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text())["version"]
+# In hass.data while an add-on's entry was removed during a reload_code: _on_entry_change sets it, reload_code acts on it last.
+_RELOAD_OWED = "sextant_reload_owed"
 
 
-def _fire_hot_reload(hass, context, ok, error=None):
+def _addon_version(hass, addon: str) -> str | None:
+    """The version of the add-on code running now, from its manifest: as _import_code read it, or, before
+    its first reload, as Home Assistant's record of it says. The file on disk may already be a newer version's."""
+    if (version := getattr(sys.modules.get(_package_of(addon)[0]), "_CODE_VERSION", None)) is None:
+        version = getattr(hass.data.get("integrations", {}).get(addon), "version", None)
+    return None if version is None else str(version)
+
+
+def _fire_hot_reload(hass, context, ok, error=None, addon=None, previous=None, version=None):
     """The hot_reload event every integration with ha-hot-reload fires, so one automation can
     notify about all of them. The version is the code running now: this module is the new one
     after a reload, the old one after a rollback. The previous version is this function's own
-    module: the code that was running when the action was called."""
-    running = getattr(sys.modules.get(__name__), "_CODE_VERSION", _CODE_VERSION)
-    data = {"domain": DOMAIN, "ok": ok, "version": running, "previous_version": _CODE_VERSION, "error": error}
+    module: the code that was running when the action was called. An add-on's is ``previous``,
+    and ``version`` is the one on disk when a failed reload left none of its code running."""
+    if addon:
+        running = version or _addon_version(hass, addon)
+    else:
+        running, previous = getattr(sys.modules.get(__name__), "_CODE_VERSION", _CODE_VERSION), _CODE_VERSION
+    data = {"domain": addon or DOMAIN, "ok": ok, "version": running, "previous_version": previous, "error": error}
     hass.bus.async_fire("hot_reload", data, context=context)
 
 
@@ -10852,8 +11522,14 @@ def _import_code(package: str) -> None:
     """
     from homeassistant.loader import BASE_PRELOAD_PLATFORMS  # noqa: PLC0415  (the test stubs have no loader)
     module = importlib.import_module(package)
+    if package == __name__:
+        platforms = module._PLATFORMS
+    else:
+        root = Path(module.__file__).parent
+        platforms = _entity_platforms(root)
+        module._CODE_VERSION = requires.read_manifest_version(root / "manifest.json")  # for _addon_version
     # The new module's list, plus what HA preloads with a package (diagnostics, ...).
-    for name in (*module._PLATFORMS, *BASE_PRELOAD_PLATFORMS):
+    for name in (*platforms, *BASE_PRELOAD_PLATFORMS):
         if importlib.util.find_spec(f"{package}.{name}") is not None:
             importlib.import_module(f"{package}.{name}")
 
@@ -10871,10 +11547,37 @@ def _forget_code(hass, package: str, domain: str) -> list:
     dropped = []
     for cache, root in ((sys.modules, package), (hass.data.get("components", {}), domain),
                         (hass.data.get("missing_platforms", {}), domain)):
-        for name in [n for n in cache if n == root or n.startswith(root + ".")]:
+        for name in [n for n in list(cache) if n == root or n.startswith(root + ".")]:
             dropped.append((cache, name, cache.pop(name)))
     importlib.invalidate_caches()  # or a file added since the last import may not be found
     return dropped
+
+
+@world.tick("start.layout")
+async def _start_layout(hass):
+    """Load the layout and what is read against it, before the loops start."""
+    await load_layout(hass)
+    # One-time (and thereafter incremental) migration: identify placed
+    # receivers by scanner address rather than by slug alone.
+    try:
+        await async_resolve_receiver_addresses(hass)
+    except Exception as e:
+        _LOGGER.debug("Receiver identity migration deferred: %s", e)
+    # Layout is loaded, so the history settings are readable: bring the
+    # retained window back before the tracking loop starts appending.
+    await restore_position_history(hass)
+
+
+@world.reads("entries.options", default={})
+def _entry_options(asked):
+    """Sextant's own options that are set, from the entry being set up, else from its first one."""
+    hass, config = asked
+    if hasattr(config, "options"):
+        options = config.options
+    else:
+        entries = hass.config_entries.async_entries(DOMAIN)
+        options = entries[0].options if entries else {}
+    return {key: options[key] for key in (OPTION_SHOW_SIDEBAR_PANEL, OPTION_UPDATE_INTERVAL) if key in options}
 
 
 async def async_setup(hass, config):
@@ -10886,6 +11589,8 @@ async def async_setup(hass, config):
         return True  # Abort if already running
 
     hass.data["sextant_initialized"] = True  # Set flag
+    # At a restart this runs before the entry is set up: the first point before either start step.
+    await cycle_recorder.async_open(hass, _CODE_VERSION)
 
     # A clean stop writes the state one last time, so a restart resumes from
     # the moment it went down rather than from the last periodic save. STOP
@@ -10946,16 +11651,9 @@ async def async_setup(hass, config):
             _LOGGER.error(f"Could not create the folder {thing_icons_dir}: {e}")
             return
 
-        show_sidebar_panel = True
-        update_interval = DEFAULT_UPDATE_INTERVAL
-        if hasattr(config, "options"):
-            show_sidebar_panel = config.options.get(OPTION_SHOW_SIDEBAR_PANEL, True)
-            update_interval = config.options.get(OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
-        else:
-            entries = hass.config_entries.async_entries(DOMAIN)
-            if entries:
-                show_sidebar_panel = entries[0].options.get(OPTION_SHOW_SIDEBAR_PANEL, True)
-                update_interval = entries[0].options.get(OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
+        options = _entry_options((hass, config))
+        show_sidebar_panel = options.get(OPTION_SHOW_SIDEBAR_PANEL, True)
+        update_interval = options.get(OPTION_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
         global secToUpdate
         secToUpdate = update_interval
         panels = hass.data.get("frontend_panels", {})
@@ -11014,16 +11712,7 @@ async def async_setup(hass, config):
         # a crash can no longer leave a 0-byte layout (issue #104).
         await migrate_from_bps(hass)
         await migrate_legacy(hass)
-        await load_layout(hass)
-        # One-time (and thereafter incremental) migration: identify placed
-        # receivers by scanner address rather than by slug alone.
-        try:
-            await async_resolve_receiver_addresses(hass)
-        except Exception as e:
-            _LOGGER.debug("Receiver identity migration deferred: %s", e)
-        # Layout is loaded, so the history settings are readable: bring the
-        # retained window back before the tracking loop starts appending.
-        await restore_position_history(hass)
+        await _start_layout(hass)
 
         old_task = hass.data.get("sextant_update_task")
         if old_task:
@@ -11050,8 +11739,13 @@ async def async_setup(hass, config):
         if first_setup:
             hass.bus.async_listen_once("homeassistant_stop", handle_homeassistant_stop)
 
-        await async_restore_calibration_state(hass)
-        await async_start_auto_if_enabled(hass)
+        if not api_mod.calibration_yielded(hass):
+            await async_restore_calibration_state(hass)
+        if not api_mod.calibration_yielded(hass):
+            await async_start_auto_if_enabled(hass)
+        else:
+            # The entry can have come during the restore: what was read is in the store, and is the add-on's.
+            hass.data.get(DOMAIN, {}).pop("calibration", None)
 
         _LOGGER.info("The Sextant integration is fully initialized")
 
@@ -11079,6 +11773,7 @@ async def async_remove_config_entry_device(hass: HomeAssistant, entry, device_en
 async def async_unload_entry(hass: HomeAssistant, entry):
     """Remove a configuration entry"""
     _LOGGER.info("Attempting to offload platforms for entry: %s", entry.entry_id)
+    hass.data.get(DOMAIN, {}).pop("api", None)   # first: an add-on must not read an engine being taken down
 
     # The robot timer first: a pass must not publish into platforms torn down below.
     if stop_robots := hass.data.get("sextant_robot_tick_stop"):
@@ -11104,6 +11799,7 @@ async def async_unload_entry(hass: HomeAssistant, entry):
         task = hass.data.pop(key, None)
         if task:
             task.cancel()
+    await cycle_recorder.async_close(hass)   # before anything below can return early
     await _save_runtime(hass, final=True)
     # The cancelled loop flushes the election log only at the end of a cycle.
     try:
@@ -11157,11 +11853,11 @@ async def async_unload_entry(hass: HomeAssistant, entry):
 
     # Remove Sextant states from the state machine when integration is unloaded.
     sextant_state_ids = [
-        state.entity_id
-        for state in hass.states.async_all()
-        if state.entity_id.startswith("sensor.")
-        and state.entity_id.endswith(
-            ("_sextant_room", "_sextant_floor", "_sextant_nearest_room", "_sextant_spot", "_sextant_location")
+        entity_id
+        for entity_id in world.entity_ids(hass, "sensor", "_sextant_")
+        if entity_id.endswith(
+            ("_sextant_room", "_sextant_floor", "_sextant_nearest_room", "_sextant_nearest_proxy", "_sextant_spot",
+             "_sextant_location")
         )
     ]
     for entity_id in sextant_state_ids:
@@ -11171,7 +11867,7 @@ async def async_unload_entry(hass: HomeAssistant, entry):
     hass.data.pop("sextant_initialized", None)
     hass.data.pop("sextant_sensors", None)
     hass.data.pop("sextant_add_entities", None)
-    for key in ("sextant_spot_sensors", "sextant_spot_keys", "sextant_class_sensors", "sextant_room_sensors", "sextant_room_people", "sextant_aggregate_sensors", "sextant_room_switches", "sextant_switch_add", "sextant_buttons", "sextant_button_add", "sextant_room_add", "sextant_room_keys", "sextant_room_unlinked",
+    for key in ("sextant_spot_sensors", "sextant_spot_keys", "sextant_class_sensors", "sextant_binary_sensors", "sextant_room_sensors", "sextant_room_people", "sextant_aggregate_sensors", "sextant_room_switches", "sextant_switch_add", "sextant_buttons", "sextant_button_add", "sextant_room_add", "sextant_room_keys", "sextant_room_unlinked",
                 # Kept, the person trackers were never added again after an options reload (2026-11-29).
                 "sextant_trackers", "sextant_tracker_add"):
         hass.data.pop(key, None)
@@ -11179,9 +11875,9 @@ async def async_unload_entry(hass: HomeAssistant, entry):
     return True
 
 
-async def async_setup_entry(hass, entry):
-    """Set the integration from a configuration entry"""
-    _LOGGER.info("async_setup_entry called")
+@world.tick("start")
+async def _start_engine(hass):
+    """Restore the saved state, before the platforms and the first cycle."""
     # Truth marks double as fingerprint references; load them before the first cycle.
     try:
         store = await load_truth(hass)
@@ -11189,6 +11885,8 @@ async def async_setup_entry(hass, entry):
         _restore_fp_gains(await load_fp_gains(hass))
     except Exception as e:  # noqa: BLE001
         _LOGGER.warning("Truth marks or learned gains not loaded: %s", e)
+    # Its own step: a failure above must not leave the saved references unread and overwritable.
+    _set_pending_fp_refs(await load_fp_refs(hass))
     global _wifi_heat
     _wifi_heat = heat_mod.clean(await load_wifi_heat(hass))
     global _habits, _local_tz
@@ -11199,6 +11897,104 @@ async def async_setup_entry(hass, entry):
     except Exception:  # noqa: BLE001
         _local_tz = None
     await _restore_runtime(hass)
+
+
+async def _check_bermuda(hass) -> None:
+    """Say in Repairs when Bermuda is missing, or is the fork without a feature Sextant reads."""
+    try:
+        # Only for the notice's text. Read first, so nothing changes between the verdict and the notice.
+        installed = await hass.async_add_executor_job(
+            requires.read_manifest_version, hass.config.path("custom_components/bermuda/manifest.json"))
+        if not hass.config_entries.async_entries("bermuda"):   # first: asking for the API imports it, on the event loop
+            state = "missing"
+        # Only the fork has the API module; the original Bermuda gets no notice. Judged by what the loaded
+        # code offers: the version on disk may not be loaded yet, or not be a release's.
+        elif (api := bermuda_source._bermuda_api()) is not None and not BERMUDA_FEATURES <= bermuda_source._features(api):
+            on_disk = requires.parse_version(installed)
+            # The update is there but the old code still runs: updating again would not help.
+            new_on_disk = on_disk is not None and on_disk >= requires.parse_version(MIN_BERMUDA_FORK)
+            state = "not_loaded" if new_on_disk else "too_old"
+        else:
+            state = "ok"
+        requires.report(hass, domain=DOMAIN, needs="bermuda", name="Bermuda", url=BERMUDA_URL,
+                        state=state, installed=installed, minimum=MIN_BERMUDA_FORK)
+    except Exception:  # only a notice: never fail setup over it
+        _LOGGER.exception("Could not check the installed Bermuda")
+
+
+async def _check_addon(hass, addon: str, started: bool = False) -> None:
+    """Say in Repairs when an add-on has an entry but is not running: nobody makes its sensors then."""
+    issue_id = f"addon_not_running_{addon}"
+    try:
+        entries = hass.config_entries.async_entries(addon)
+        if not entries or any(e.state is ConfigEntryState.LOADED for e in entries):
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
+            return
+        installed = addon in await async_get_custom_components(hass)
+        # Only what does not come right by itself. In between, at a start or a reload, the notice stays as it is.
+        # `started`: Home Assistant has just started, so one whose code is still not loaded could not be imported.
+        failed = not installed or (started and addon not in hass.config.components)
+        if all(e.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY, ConfigEntryState.MIGRATION_ERROR)
+               or (e.state is ConfigEntryState.NOT_LOADED and (e.disabled_by or failed)) for e in entries):
+            ir.async_create_issue(hass, DOMAIN, issue_id, is_fixable=False, severity=ir.IssueSeverity.WARNING,
+                                  translation_key="addon_not_running" if installed else "addon_files_missing",
+                                  translation_placeholders={"name": ADDON_NAMES[addon]})
+    except Exception:  # only a notice: never fail setup over it
+        _LOGGER.exception("Could not check whether %s is running", addon)
+
+
+async def async_setup_entry(hass, entry):
+    """Set the integration from a configuration entry"""
+    _LOGGER.info("async_setup_entry called")
+    # After an unload (reload_code, an options change) this runs first, and async_setup inside it.
+    await cycle_recorder.async_open(hass, _CODE_VERSION)
+    await _start_engine(hass)
+
+    waited = set()   # the add-on entries whose last setup had to wait
+
+    def _check_addon_soon(addon: str, started: bool = False) -> None:
+        entry.async_create_background_task(hass, _check_addon(hass, addon, started), f"sextant check {addon}")
+
+    async def _hand_over_calibration() -> None:
+        try:
+            await async_hand_over_calibration(hass)
+            # Its sensor too, as the add-on's release would take it: left loaded, its timer makes the core a state again.
+            await api_mod.SextantApi(hass).release_entities([CALIBRATING_ENTITY_ID])
+        except Exception as e:  # noqa: BLE001 - the run has ended; the add-on's release tries the save again
+            _LOGGER.warning("Sextant Calibration was added: %s", e)
+
+    @callback
+    def _on_entry_change(change, changed) -> None:
+        """Any integration's config entry was added, removed or changed state."""
+        if change is ConfigEntryChange.ADDED and changed.domain == ADDON_CALIBRATION:
+            # Not left to its setup, which may fail before it releases the sensor: from now on nothing here stops the run.
+            entry.async_create_background_task(hass, _hand_over_calibration(), "sextant hand over calibration")
+        if changed.domain in FAMILY[1:]:
+            if changed.state is ConfigEntryState.LOADED:
+                waited.discard(changed.entry_id)
+            # One wait is no failure yet: Home Assistant tries again after five seconds, or once it has started.
+            if changed.state is ConfigEntryState.SETUP_RETRY and changed.entry_id not in waited:
+                waited.add(changed.entry_id)
+            else:
+                _check_addon_soon(changed.domain)
+        if changed.domain == "bermuda":
+            # Not halfway through a load: that changes no verdict, and Bermuda's own code reload has dropped its
+            # modules there, so asking for its API would import them on the event loop.
+            if change is not ConfigEntryChange.UPDATED or changed.state not in (
+                    ConfigEntryState.NOT_LOADED, ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS):
+                entry.async_create_background_task(hass, _check_bermuda(hass), "sextant check bermuda")
+        elif change is ConfigEntryChange.REMOVED and changed.domain in FAMILY[1:]:
+            # Its sensors are the core's again, and a setup makes them. Home Assistant says this last, with the
+            # add-on's registry entries already gone, so their names are free. Its code may be gone too: it cannot ask.
+            if hass.data.get("sextant_reloading"):   # in the middle of reload_code, which would then fail: it does this last
+                hass.data[_RELOAD_OWED] = True
+            else:
+                hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    # Before the platforms: the sensor platform asks what the add-ons own, and must hear of one removed after that.
+    entry.async_on_unload(async_dispatcher_connect(hass, config_entries.SIGNAL_CONFIG_ENTRY_CHANGED, _on_entry_change))
+    if api_mod.calibration_yielded(hass):   # added before this listened: the first set-up may have started a run
+        await _hand_over_calibration()
     # (the sensor platform removes legacy duplicated-name entities as it sets up)
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_update_options))
@@ -11208,9 +12004,34 @@ async def async_setup_entry(hass, entry):
     if (stop := tag_battery.setup_frame_log(hass)) is not None:
         entry.async_on_unload(stop)
 
+    async def _on_hot_reload(event) -> None:
+        if event.data.get("domain") == "bermuda":
+            await _check_bermuda(hass)
+
+    entry.async_on_unload(hass.bus.async_listen("hot_reload", _on_hot_reload))
+    # In the background: neither setup nor Home Assistant's start waits for it.
+    entry.async_create_background_task(hass, _check_bermuda(hass), "sextant check bermuda")
+    for addon in FAMILY[1:]:
+        # One that is waiting may be waiting for this very setup: its next try decides.
+        if retrying := [e.entry_id for e in hass.config_entries.async_entries(addon) if e.state is ConfigEntryState.SETUP_RETRY]:
+            waited.update(retrying)
+        else:
+            _check_addon_soon(addon)
+
+    @callback
+    def _on_started(event) -> None:
+        for addon in FAMILY[1:]:
+            if not waited.intersection(e.entry_id for e in hass.config_entries.async_entries(addon)):   # those have their own next try
+                _check_addon_soon(addon, started=True)
+
+    entry.async_on_unload(hass.bus.async_listen("homeassistant_started", _on_started))
+
     """Set up Sextant from a config entry."""
     ok = await async_setup(hass, entry)
     if ok:
+        # After the layout is loaded, so a code reload never shows an add-on an empty one.
+        hass.data.setdefault(DOMAIN, {})["api"] = api_mod.SextantApi(hass)
+
         async def _on_robot_source_change(event):
             await _ecovacs_source_changed(hass, event)
 
@@ -11225,7 +12046,7 @@ async def async_setup_entry(hass, entry):
                 return
             _robot_tick_busy.append(asyncio.current_task())
             try:
-                await _robot_cycle(hass, get_layout(hass))
+                await _robot_once(hass)
                 # Against what the last pass saw, so a row the positioning loop pruned in between is pushed too.
                 rows = sorted((r["ent"], _robot_position_signature(r)) for r in apitricords if r.get("robot"))
                 if rows != _robot_rows_pushed[:]:
@@ -11622,6 +12443,17 @@ def _solver_weight(pt, scale) -> float:
     return round(w * (scale or 1.0) ** 2, 4)
 
 
+def _clip_point(point, lo, hi):
+    """np.clip for one (x, y) in plain floats, to the letter: a NaN coordinate
+    or bound gives NaN, and a value equal to a bound gives the bound (which
+    decides the sign of a zero)."""
+    out = []
+    for v, low, high in zip(point, lo, hi):
+        v = float(v)
+        out.append(min(high, max(low, v)) if v == v and low == low and high == high else math.nan)
+    return out
+
+
 def trilaterate(known_points, bounds=None, min_weight_radius=1e-3, stable_hint=None):
     """Weighted least-squares position fit.
 
@@ -11658,28 +12490,32 @@ def trilaterate(known_points, bounds=None, min_weight_radius=1e-3, stable_hint=N
         _LOGGER.error("At least three known points are required for trilateration.")
         return None
 
-    # The per-point arrays are built ONCE here, not rebuilt inside the
-    # objective: least_squares calls the objective (and the Jacobian) many
-    # times per solve, and at this problem size the Python loop that used to
-    # live in there cost far more than the arithmetic it performed.
-    px = np.fromiter((p[0] for p in known_points), dtype=float, count=num_points)
-    py = np.fromiter((p[1] for p in known_points), dtype=float, count=num_points)
-    pr = np.fromiter((p[2] for p in known_points), dtype=float, count=num_points)
-    rel = np.fromiter((p[3] if len(p) > 3 else 1.0 for p in known_points),
-                      dtype=float, count=num_points)
+    # The per-point lists are built ONCE here, not rebuilt inside the
+    # objective. Plain floats, not arrays: with a dozen points every numpy call
+    # in this set-up cost more than its arithmetic, a quarter of a solve in all.
+    px = [float(p[0]) for p in known_points]
+    py = [float(p[1]) for p in known_points]
+    pr = [float(p[2]) for p in known_points]
     # Weight radius: the MEASURED slant when supplied (5th element), else the
     # fit radius. Height correction can legitimately collapse the projected
     # radius to the minimum while the measured slant is ~dz (metres) —
     # weighting by the projection handed such a receiver ~100x influence and
     # the fit snapped onto it (1.7.0 regression).
-    wrad = np.fromiter((p[4] if len(p) > 4 else p[2] for p in known_points),
-                       dtype=float, count=num_points)
     # reliability x geometric (1/r^2) weight, pre-rooted: the residual is
     # sqrt(w) * (distance - r), so sqrt() belongs here rather than per call.
-    sqrt_w = np.sqrt(rel / np.maximum(wrad, min_weight_radius) ** 2)
+    sqrt_w = []
+    for p in known_points:
+        rel = float(p[3]) if len(p) > 3 else 1.0
+        wrad = float(p[4]) if len(p) > 4 else float(p[2])
+        if not wrad >= min_weight_radius:       # the larger of the two; a NaN on either side stays NaN
+            wrad = min_weight_radius if wrad == wrad else wrad
+        try:
+            sqrt_w.append(math.sqrt(rel / (wrad * wrad)))
+        except (ZeroDivisionError, ValueError):  # numpy's answers: x/0 is infinite, 0/0 and a negative root are NaN
+            with np.errstate(all="ignore"):
+                sqrt_w.append(float(np.sqrt(np.float64(rel) / np.float64(wrad) ** 2)))
 
-    # Plain lists for the fit: at a dozen receivers floats beat arrays.
-    fit_args = (px.tolist(), py.tolist(), pr.tolist(), sqrt_w.tolist())
+    fit_args = (px, py, pr, sqrt_w)
 
     # MULTI-START. The soft_l1 objective is multi-modal once gross outliers are
     # present, and a single descent from the centroid can settle in a basin
@@ -11710,7 +12546,7 @@ def trilaterate(known_points, bounds=None, min_weight_radius=1e-3, stable_hint=N
     # calibration solver still does, until it is reworked.
     result = None
     if stable_hint is not None:
-        hint = np.clip(np.asarray(stable_hint, dtype=float), lo, hi)
+        hint = _clip_point(stable_hint, lo, hi)
         r = fit_point(*fit_args, hint, (lo, hi), SOLVER_ROBUST_F_SCALE, xtol=SOLVER_XTOL)
         if r.success:
             result = r
@@ -11721,19 +12557,21 @@ def trilaterate(known_points, bounds=None, min_weight_radius=1e-3, stable_hint=N
 
     i_near = int(np.argmin(pr))
     wcen = 1.0 / np.maximum(pr, 1e-9) ** 2
+    # numpy for the means and sums: its summing order is part of the answer.
+    apx, apy = np.array(px), np.array(py)
     starts = [
-        np.array([float(px.mean()), float(py.mean())]),
-        np.array([float(px[i_near]), float(py[i_near])]),
-        np.array([float((px * wcen).sum() / wcen.sum()),
-                  float((py * wcen).sum() / wcen.sum())]),
+        (float(apx.mean()), float(apy.mean())),
+        (px[i_near], py[i_near]),
+        (float((apx * wcen).sum() / wcen.sum()),
+         float((apy * wcen).sum() / wcen.sum())),
     ]
-    starts = [np.clip(s, lo, hi) for s in starts]
+    starts = [_clip_point(s, lo, hi) for s in starts]
 
     # Skip a start that is effectively one already tried: with few receivers
     # the three candidates often coincide, and a duplicate solve buys nothing.
     unique_starts = []
     for s in starts:
-        if not any(np.allclose(s, u, rtol=0, atol=1e-6) for u in unique_starts):
+        if not any(all(a == b or abs(a - b) <= 1e-6 for a, b in zip(s, u)) for u in unique_starts):
             unique_starts.append(s)
 
     # One call solves every start and keeps the lowest robust cost (the cost
@@ -11893,6 +12731,14 @@ def _range_misfit_m(pts, x, y, scale):
     return float(np.median([abs(math.hypot(px - x, py - y) - pr) for px, py, pr, _slant in pts])) / scale
 
 
+def _range_samples(hass) -> dict[str, list[float]]:
+    """{"tx|rx": [metres, ...]}, the measured ranges between the proxies, as copies: Sextant Calibration's when it
+    has an entry (none while it is not running), else the core's own. Call it on the event loop."""
+    if api_mod.calibration_yielded(hass):
+        return api_mod.range_window(hass) or {}
+    return {k: list(v) for k, v in get_calibration_state(hass).get("samples", {}).items()}
+
+
 def run_selftest(hass, samples=None, corrections=None, floors=None):
     """Leave-one-out receiver self-localization accuracy against known positions.
 
@@ -11922,7 +12768,7 @@ def run_selftest(hass, samples=None, corrections=None, floors=None):
         wanted = {str(f) for f in floors}
         receivers = {slug: r for slug, r in receivers.items() if str(r["floor"]) in wanted}
     if samples is None:
-        samples = get_calibration_state(hass).get("samples", {})
+        samples = _range_samples(hass)
 
     def _measured_m(target, rx):
         # The live thing sees the beacon (target) transmit and a receiver hear
@@ -12105,7 +12951,7 @@ async def async_run_selftest(hass):
     """run_selftest on the current calibration samples, off the event loop.
     The sample deques are snapshotted HERE (on the loop) before handing to
     the executor, so iterating them off-thread can't race calibration's ingest."""
-    samples = {k: list(v) for k, v in get_calibration_state(hass).get("samples", {}).items()}
+    samples = _range_samples(hass)
     return await hass.async_add_executor_job(run_selftest, hass, samples)
 
 

@@ -337,3 +337,16 @@ def test_doors_come_back_after_a_short_gap_only():
     assert runtime.restore(snap, 1000.0 + runtime.DEFAULT_MAX_AGE_SECS + 1)["doors"] == {"seen": {}, "in": {}, "out": {}}
     snap["doors"] = {"seen": {"d": ["off", "soon", True], "e": 5}, "in": ["x"], "out": {"p": ["F", 3, 1.0]}}
     assert runtime.restore(snap, 1030.0)["doors"] == {"seen": {}, "in": {}, "out": {}}
+
+
+def test_a_store_written_with_the_cross_over_and_circle_exit_loads_and_its_keys_are_gone_after_the_next_save():
+    now = 1000.0
+    old = {"floor": "F", "zone": "Kitchen", "probs": {"Kitchen": 0.9}, "locked": True, "since": 900.0,
+           "stay_out": ["Kitchen", 950.0, 990.0, None], "stay_left": ["Den", 940.0], "unheard": [960.0, 990.0, 5.0], "circle_left": ["Den", 930.0],
+           "circle_out": ["Kitchen", 940.0, 990.0]}
+    snap = runtime.snapshot(now, zones={"phone": dict(old)}, rows=_rows())
+    snap["things"]["phone"]["zone"] = dict(old)   # as the old code wrote it
+    back = runtime.restore(snap, now + 30)
+    assert back["zone"]["phone"] == {"floor": "F", "zone": "Kitchen", "probs": {"Kitchen": 0.9}, "locked": True, "since": 900.0}
+    again = runtime.snapshot(now + 40, zones=back["zone"], rows=_rows())
+    assert not {"stay_out", "stay_left", "unheard", "circle_left", "circle_out"} & set(again["things"]["phone"]["zone"])

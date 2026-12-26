@@ -23,8 +23,18 @@ jobs:
         run: pip install -r requirements_test.txt
       - name: Byte-compile the integration
         run: python -m py_compile custom_components/sextant/*.py
+      - name: Byte-compile the add-ons
+        run: |
+          for f in addons/*/custom_components/*/*.py; do [ -e "$f" ] || continue; python -m py_compile "$f"; done
       - name: Run unit tests
-        run: pytest tests/ -q
+        run: pytest tests/ -q --ignore=tests/test_cycle_gate.py
+      - name: Run the gate's tests
+        # The gate itself needs a recorded day, and those are not in CI: this shows that it can still fail.
+        run: pytest tests/test_cycle_gate.py -q
+      - name: Run the add-on unit tests
+        # One process per add-on: each has its own conftest, and theirs must not meet the core's.
+        run: |
+          for d in addons/*/tests; do [ -d "$d" ] || continue; pytest "$d" -q; done
 
   javascript:
     name: Frontend syntax + unit tests
@@ -37,6 +47,12 @@ jobs:
       - name: node --check the frontend
         run: |
           for f in custom_components/sextant/frontend/sextant-*.js; do node --check "$f"; done
+      - name: node --check the add-on frontends
+        run: |
+          for f in addons/*/custom_components/*/frontend/*.js; do [ -e "$f" ] || continue; node --check "$f"; done
       - name: Frontend unit tests
         # Files, not the directory: Node 22 does not expand a directory for --test.
         run: node --test tests/frontend/*.test.mjs
+      - name: Add-on frontend unit tests
+        run: |
+          for f in addons/*/tests/frontend/*.test.mjs; do [ -e "$f" ] || continue; node --test "$f"; done

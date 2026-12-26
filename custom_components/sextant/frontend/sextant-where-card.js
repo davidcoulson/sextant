@@ -20,6 +20,7 @@
  *       pronouns: she                                     # optional (glance, faces): he | she | they; "Eilee's Room" is "Her Room" on her own tile
  *       christmas_picture: /local/leela-christmas-1.jpg   # optional: the photo on 24-26 December, or in a spot named "...Christmas..."
  *       new_year_picture: /local/leela-newyear-1.jpg      # optional: the photo on 31 December and 1 January; beats all the others
+ *       away_picture: /local/leela-away.jpg               # optional: the photo while away (not heard at home); beats all but the New Year one
  *       moving_picture: /local/leela-fast.jpg             # optional: the photo while a motion collar says fast
  *       resting_picture: /local/leela-sleepy.jpg          # optional: the photo while a motion collar says resting
  *       # either key may instead name a Life360 tracker (device_tracker.*): its driving flag, its place or address
@@ -53,6 +54,7 @@ import { classIcon } from "./sextant-ui.js";
 import { HOLIDAY, whereRows, groupRooms, roomMode, stripChips, fmtStay, normEntry, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, spotIn, joinNames, companyBadges, dropState, fmtDistance, balancedCols, floorColor, daySpans, dayTrips, tripLine } from "./sextant-where.js";
 import { forwardHaContext, loadHaEditors, entityOptions } from "./sextant-ha-editors.js";
 import { spotInRoom, trackedPeople, firstName, modeIcon, askStrimmer } from "./sextant-occupancy-data.js";
+import { pictureEntities } from "./sextant-addons.js";
 import "./sextant-history.js";
 
 const SOURCE_ICONS = { ble: "mdi:bluetooth", wifi: "mdi:wifi", gps: "mdi:map-marker-radius" };
@@ -106,14 +108,28 @@ class SextantWhereCard extends LitElement {
   }
 
   // Stays are drawn as "42m": redraw each minute even when no state changes.
-  connectedCallback() { super.connectedCallback(); this._timer = setInterval(() => { this._tick = Date.now(); }, 60000); }
-  disconnectedCallback() { super.disconnectedCallback(); clearInterval(this._timer); }
+  // An add-on may load after the card: redraw when one registers (updated() then asks for its entities).
+  _onAddons = () => this.requestUpdate();
+
+  connectedCallback() {
+    super.connectedCallback();
+    this._timer = setInterval(() => { this._tick = Date.now(); }, 60000);
+    window.addEventListener("sextant-addons", this._onAddons);
+  }
+
+  disconnectedCallback() {
+    super.disconnectedCallback();
+    clearInterval(this._timer);
+    window.removeEventListener("sextant-addons", this._onAddons);
+  }
   // Rings and faces: a room line too long for its cell shrinks from its own size in half-pixel steps, down
   // to 10px, before it ends in "…".
   // shortcut: refits on the next render (a state change or the minute tick), not on a resize.
   updated() {
-    // sensor.sextant_holiday, which dashboards do not name, only for a card with holiday pictures.
-    if (this._config.entities?.some((e) => e?.christmas_picture || e?.new_year_picture)) askStrimmer(this.hass?.connection, [HOLIDAY]);
+    // Entities dashboards do not name: sensor.sextant_holiday for a card with holiday pictures, and what add-ons read.
+    const want = new Set((this._config.entities || []).flatMap((e) => pictureEntities(normEntry(e))));
+    if (this._config.entities?.some((e) => e?.christmas_picture || e?.new_year_picture)) want.add(HOLIDAY);
+    if (want.size) askStrimmer(this.hass?.connection, [...want]);
     if (this._config.layout === "pets") this._fetchDays();
     for (const el of this.renderRoot.querySelectorAll(".cell .room, .fcell .room")) {
       if (!el.clientWidth) continue;  // hidden (another tab, a closed popup): the minute tick fits it once shown

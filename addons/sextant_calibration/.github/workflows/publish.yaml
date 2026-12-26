@@ -1,0 +1,145 @@
+# For the install repository, committed there by hand with validate.yaml: publishing never touches .github.
+# It takes the add-on from Sextant's public repository and publishes it here, with this repository's own built-in token,
+# so no secret is stored anywhere. The work is done by Sextant's tools/publish_addon.sh, as it is at the ref.
+name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The Sextant release to publish (empty for the newest); for a dry run also a branch or a full commit
+        type: string
+      dry_run:
+        description: Only build it, and keep the tree and the zip as an artifact
+        type: boolean
+        default: false
+  # A backstop. GitHub switches it off after 60 days without activity here.
+  schedule:
+    - cron: '17 4 * * *'
+
+permissions:
+  contents: read
+
+# One publish at a time; the next one waits. A dry run has a group of its own: as the newest in line it could take a
+# waiting publish's place.
+concurrency:
+  group: ${{ inputs.dry_run && github.run_id || 'publish' }}
+  cancel-in-progress: false
+
+jobs:
+  choose:
+    name: Choose the Sextant ref
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.choose.outputs.ref }}
+      commit: ${{ steps.choose.outputs.commit }}   # of a release; empty for a dry run
+    steps:
+      - name: Check the ref, or find the newest release
+        id: choose
+        env:   # as data: never pasted into the script
+          REF: ${{ inputs.ref }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}   # only to read Sextant's public releases
+        run: |
+          # The newest full release: GitHub leaves drafts and pre-releases out of this.
+          [ -n "$REF" ] || REF="$(gh api repos/davidcoulson/sextant/releases/latest --jq .tag_name)"
+          allowed='^20[0-9]{2}(\.(0|[1-9][0-9]?)){2}\.(0|[1-9][0-9]*)$'
+          [ "$DRY_RUN" != true ] || allowed='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+          [[ "$REF" =~ $allowed ]] || { echo "::error::Not a Sextant release tag; a branch or a commit needs a dry run"; exit 1; }
+          if [ "$DRY_RUN" != true ]; then
+            # The commit is what gets approved, as a tag can be moved. Found before the release is looked at, and the
+            # script checks that the tag still points at it.
+            commit="$(gh api "repos/davidcoulson/sextant/commits/tags/$REF" --jq .sha)"
+            [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Sextant has no tag $REF"; exit 1; }
+            # Here as well as in the script, which comes from the release itself.
+            [ "$(gh release view "$REF" -R davidcoulson/sextant --json isDraft,isPrerelease \
+              --jq '.isDraft or .isPrerelease')" = false ] || { echo "::error::$REF is not a full Sextant release"; exit 1; }
+            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+  # A job of its own, with a token that only reads: it runs the scripts of any ref, also of an unmerged branch.
+  dry-run:
+    name: Dry run
+    needs: choose
+    if: ${{ inputs.dry_run }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Sextant
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: davidcoulson/sextant
+          ref: ${{ needs.choose.outputs.ref }}
+          path: sextant
+          fetch-depth: 0   # the commits the add-on was published from
+          persist-credentials: false
+
+      - name: Checkout this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: install
+          fetch-depth: 0   # its tags
+          persist-credentials: false
+
+      - name: Build, and say what a publish would do
+        env:
+          REF: ${{ needs.choose.outputs.ref }}
+        run: |
+          [ -f sextant/tools/publish_addon.sh ] \
+            || { echo "::error::Sextant $REF predates add-on publishing: it has no tools/publish_addon.sh"; exit 1; }
+          sextant/tools/publish_addon.sh sextant_calibration "$REF" install --dry-run
+
+      - name: Keep the build as an artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: addon-build
+          path: build
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: choose
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # to push the add-on here and create its release
+    outputs:
+      commit: ${{ steps.publish.outputs.commit }}
+    steps:
+      - name: Checkout Sextant
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: davidcoulson/sextant
+          ref: ${{ needs.choose.outputs.commit }}   # the approved commit, never a name that can move
+          path: sextant
+          fetch-depth: 0   # the commits the add-on was published from
+          persist-credentials: false
+
+      - name: Checkout this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main   # as it is now: a run that waited would get the commit from before the wait
+          path: install
+          fetch-depth: 0   # its tags
+          persist-credentials: false
+
+      - name: Publish what has changed, or finish an earlier publish
+        id: publish
+        env:
+          REF: ${{ needs.choose.outputs.ref }}
+          COMMIT: ${{ needs.choose.outputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -f sextant/tools/publish_addon.sh ] \
+            || { echo "::error::Sextant $REF predates add-on publishing: it has no tools/publish_addon.sh"; exit 1; }
+          sextant/tools/publish_addon.sh sextant_calibration "$REF" install "$COMMIT"
+
+  # A push made with the built-in token starts no other workflow, so Validate is called. Also when the run found the
+  # add-on published already: the run that published it may have broken off before this.
+  validate:
+    name: Validate
+    needs: publish
+    uses: ./.github/workflows/validate.yaml
+    with:
+      ref: ${{ needs.publish.outputs.commit }}

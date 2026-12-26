@@ -1,7 +1,8 @@
 // The "where is everyone" card's model, on the shapes Sextant's sensors really have.
-import { test } from "node:test";
+import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { confLevel, fmtStay, whereRows, groupRooms, roomMode, stripChips, withPerson, preciseWhere, petCompany, roomCompany, ownRoom, spotIn, joinNames, companyBadges, dropState, fmtDistance, balancedCols, floorColor } from "../../custom_components/sextant/frontend/sextant-where.js";
+import { addons, pictureEntities } from "../../custom_components/sextant/frontend/sextant-addons.js";
 import { entityOptions } from "../../custom_components/sextant/frontend/sextant-ha-editors.js";
 
 const NOW = 1795775000;
@@ -419,6 +420,50 @@ test("holiday pictures: New Year beats everything, Christmas by the sensor or a 
   assert.notEqual(whereRows(stale, entry, T)[0].picture, "/local/p-xmas.jpg");
 });
 
+test("away pictures: shown while away, over Christmas and resting, under New Year; not while unavailable", async () => {
+  const { catBoard, holidayPicture } = await import("../../custom_components/sextant/frontend/sextant-where.js");
+  assert.equal(holidayPicture("christmas", "Couch", "/ny", "/xm", "/aw"), "/aw");
+  assert.equal(holidayPicture("new_year", null, "/ny", "/xm", "/aw"), "/ny");
+  assert.equal(holidayPicture("new_year", null, null, "/xm", "/aw"), "/aw");
+  assert.equal(holidayPicture("none", "Couch", "/ny", "/xm", null), null);
+
+  const T = 1_000_000, loc = "sensor.p_sextant_pet_location";
+  const pet = (state, attrs, holiday = "none") => ({ "sensor.sextant_holiday": { state: holiday }, [loc]: { state, attributes: attrs } });
+  const entry = [{ entity: loc, away_picture: "/local/p-away.jpg", christmas_picture: "/local/p-xmas.jpg", new_year_picture: "/local/p-ny.jpg", resting_picture: "/local/p-sleepy.jpg" }];
+  const gone = { kind: "zone", presence: "away", source: "none" };   // a collar nobody hears
+  assert.equal(whereRows(pet("away", gone), entry, T)[0].picture, "/local/p-away.jpg");
+  assert.equal(whereRows(pet("away", gone, "christmas"), entry, T)[0].picture, "/local/p-away.jpg");
+  assert.equal(whereRows(pet("away", gone, "new_year"), entry, T)[0].picture, "/local/p-ny.jpg");
+  assert.equal(whereRows(pet("Couch", { kind: "spot", spot: "Couch", activity: "still" }), entry, T)[0].picture, "/local/p-sleepy.jpg");   // home: never
+  assert.equal(whereRows(pet("Outside", { kind: "outside" }), entry, T)[0].picture, null);   // in the garden is not away
+  assert.notEqual(whereRows(pet("unavailable", gone), entry, T)[0].picture, "/local/p-away.jpg");   // a restart is not away
+  assert.notEqual(whereRows(pet("unknown", gone), entry, T)[0].picture, "/local/p-away.jpg");       // nor a sensor that kept its last attributes
+  assert.equal(whereRows(pet("away", { ...gone, activity: "still" }), entry, T)[0].picture, "/local/p-away.jpg");   // over the resting picture
+  assert.equal(whereRows(pet("away", { presence: "away" }), entry, T)[0].picture, "/local/p-away.jpg");   // either attribute alone
+  assert.equal(whereRows(pet("Work", { kind: "zone", zone: "work" }), entry, T)[0].picture, "/local/p-away.jpg");
+  // A person's entry works the same way, over the person's photo.
+  const human = { "person.q": { attributes: { entity_picture: "/q.jpg" } }, "sensor.q_sextant_person_location": { state: "away", attributes: gone } };
+  assert.equal(whereRows(human, [{ entity: "sensor.q_sextant_person_location", person: "person.q", away_picture: "/q-away.jpg" }], T)[0].picture, "/q-away.jpg");
+  assert.equal(whereRows(human, [{ entity: "sensor.q_sextant_person_location", person: "person.q" }], T)[0].picture, "/q.jpg");
+  assert.equal(whereRows(pet("away", gone), [{ entity: loc }], T)[0].picture, null);   // no away picture: as before
+
+  const board = (state, attrs, holiday = "none", pictures = { away: { p: "/pa.jpg" }, christmas: { p: "/px.jpg" }, new_year: { p: "/pn.jpg" } }) => catBoard({
+    "sensor.sextant_holiday": { state: holiday }, "person.p": { attributes: { entity_picture: "/p.jpg" } }, [loc]: { state, attributes: attrs },
+    "sensor.sextant_cat_activity": { attributes: { day: [{ entity: "p", points: 1 }] } },
+  }, "sensor.sextant_cat_activity", "day", pictures)[0].picture;
+  assert.equal(board("away", gone), "/pa.jpg");
+  assert.equal(board("away", gone, "christmas"), "/pa.jpg");
+  assert.equal(board("away", gone, "new_year"), "/pn.jpg");
+  assert.equal(board("Couch", { kind: "spot", spot: "Couch" }), "/p.jpg");
+  assert.equal(board("unavailable", gone), "/p.jpg");
+  assert.equal(board("unknown", gone), "/p.jpg");
+  assert.equal(board("Outside", { kind: "outside", presence: "away" }), "/p.jpg");   // outside is home, as on the where card
+  assert.equal(whereRows(pet("Outside", { kind: "outside", presence: "away" }), entry, T)[0].picture, null);
+  assert.equal(board("away", { presence: "away" }), "/pa.jpg");
+  assert.equal(board("Vet", { kind: "zone", zone: "vet" }), "/pa.jpg");
+  assert.equal(board("away", gone, "none", { away: {} }), "/p.jpg");   // no picture for this cat
+});
+
 test("daySpans: a dog's day by place, a dash indoors between trips out is one trip", async () => {
   const { daySpans, dayTrips, tripLine } = await import("../../custom_components/sextant/frontend/sextant-where.js");
   const T = 1_000_000, m = (x) => T + x * 60;
@@ -454,4 +499,108 @@ test("daySpans: a dash indoors across two floors between trips out is still one 
   const spans = daySpans(loc, floor, m(40), m(0));
   assert.deepEqual(spans.map((s) => s.kind), ["in", "out", "in"]);
   assert.equal(dayTrips(spans, m(0)).out.n, 1);
+});
+
+// Picture resolvers: what an add-on registers to answer a row's picture.
+afterEach(() => { delete globalThis.sextantAddons; });
+const addonCfg = [{ entity: "sensor.socks_sextant_pet_location", person: "person.socks" }];
+const addonStates = (state, attributes) => ({ "person.socks": loc("home", { entity_picture: "/person.jpg" }), "sensor.socks_sextant_pet_location": loc(state, attributes) });
+const atHome = addonStates("Couch", { kind: "spot", room: "Great Room", spot: "Couch" });
+const resolve = (...pictures) => { globalThis.sextantAddons = { interface: 1, pictures }; };
+const pictureOf = (states) => whereRows(states, addonCfg, NOW)[0].picture;
+
+test("a picture resolver is asked before the built-in pictures", () => {
+  const seen = [];
+  resolve({ id: "t", picture: (e, c) => { seen.push([e.entity, c.away, c.spot, c.st.state]); return c.away ? "/away.jpg" : null; } });
+  assert.equal(pictureOf(addonStates("away", { presence: "away" })), "/away.jpg");
+  assert.equal(pictureOf(atHome), "/person.jpg", "a resolver that answers null leaves today's choice");
+  assert.deepEqual(seen, [["sensor.socks_sextant_pet_location", true, null, "away"], ["sensor.socks_sextant_pet_location", false, "Couch", "Couch"]]);
+});
+
+test("a resolver that throws does not cost the row its picture", () => {
+  resolve({ id: "bad", picture: () => { throw new Error("x"); } }, { id: "none" }, { id: "number", picture: () => 7 });
+  assert.equal(pictureOf(atHome), "/person.jpg");
+  addons().pictures.push({ id: "good", picture: () => "/good.jpg" });
+  assert.equal(pictureOf(atHome), "/good.jpg", "the ones after a bad one are still asked");
+});
+
+test("resolvers name the extra entities Strimmer must send", () => {
+  resolve({ id: "bad", entities: () => { throw new Error("x"); } }, { id: "none" }, { id: "text", entities: () => "sensor.x" },
+    { id: "t", entities: () => ["sensor.sextant_holiday"] });
+  assert.deepEqual(pictureEntities({ entity: "sensor.x" }), ["sensor.sextant_holiday"]);
+});
+
+test("a resolver registered after the first call is used on the next one", () => {
+  assert.equal(pictureOf(atHome), "/person.jpg");
+  addons().pictures.push({ id: "late", picture: () => "/late.jpg" });
+  assert.equal(pictureOf(atHome), "/late.jpg");
+});
+
+test("an add-on's global made first is not replaced", () => {
+  const made = { interface: 1, pictures: [{ id: "first", picture: () => "/first.jpg" }] };
+  globalThis.sextantAddons = made;
+  assert.equal(pictureOf(atHome), "/first.jpg");
+  assert.equal(addons(), made);
+});
+
+test("a malformed add-ons global costs no card its rows", () => {
+  for (const made of [{ interface: 1 }, { interface: 1, pictures: {} }]) {
+    globalThis.sextantAddons = made;
+    assert.equal(pictureOf(atHome), "/person.jpg");
+    assert.deepEqual(pictureEntities({ entity: "sensor.x" }), []);
+    assert.equal(addons(), made);
+  }
+});
+
+// What console.warn is given while fn runs.
+const warnings = (fn) => {
+  const said = [], real = console.warn;
+  console.warn = (...args) => said.push(args);
+  try { fn(); } finally { console.warn = real; }
+  return said;
+};
+
+test("nothing the add-ons global does reaches the card", () => {
+  const none = () => {
+    assert.equal(pictureOf(atHome), "/person.jpg");
+    assert.deepEqual(pictureEntities({ entity: "sensor.x" }), []);
+  };
+  globalThis.sextantAddons = { get pictures() { throw new Error("x"); } };
+  none();
+  const broken = [];
+  broken[Symbol.iterator] = () => { throw new Error("x"); };
+  for (const made of [{ pictures: broken }, { pictures: [null, 5, "x"] }, 5]) {
+    globalThis.sextantAddons = made;
+    assert.deepEqual(warnings(none), []);
+  }
+  Object.defineProperty(globalThis, "sextantAddons", { get() { throw new Error("x"); }, configurable: true });
+  none();
+});
+
+test("a failing resolver whose id cannot be read is still only skipped", () => {
+  const fail = () => { throw new Error("x"); };
+  resolve({ id: Symbol("s"), picture: fail, entities: fail }, { get id() { throw new Error("y"); }, picture: fail, entities: fail },
+    { id: "good", picture: () => "/good.jpg", entities: () => ["sensor.good"] });
+  assert.equal(warnings(() => {
+    assert.equal(pictureOf(atHome), "/good.jpg");
+    assert.deepEqual(pictureEntities({ entity: "sensor.x" }), ["sensor.good"]);
+  }).length, 2);
+});
+
+test("a resolver that adds resolvers while it is asked does not keep the card busy", () => {
+  let calls = 0;
+  const again = { id: "again", picture: () => { if (++calls < 50) addons().pictures.push(again); return null; },
+    entities: () => { if (++calls < 50) addons().pictures.push(again); return []; } };
+  resolve(again);
+  assert.equal(pictureOf(atHome), "/person.jpg");
+  assert.equal(calls, 1);
+  pictureEntities({ entity: "sensor.x" });
+  assert.equal(calls, 3, "the two there were when it was asked");
+});
+
+test("a failing resolver is reported once, not on every render", () => {
+  const fail = () => { throw new Error("x"); };
+  resolve({ id: "bad", picture: fail, entities: fail }, { id: "worse", picture: fail });
+  const said = warnings(() => { for (let n = 0; n < 3; n++) { pictureOf(atHome); pictureEntities({ entity: "sensor.x" }); } });
+  assert.deepEqual(said.map(([text]) => text), ["sextant add-on bad: picture", "sextant add-on worse: picture"]);
 });

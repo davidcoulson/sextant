@@ -27,7 +27,7 @@ from importlib import import_module
 import voluptuous as vol
 from homeassistant.components import websocket_api
 
-from . import bermuda_source, kpi, layout_check
+from . import api, bermuda_source, kpi, layout_check, world
 from . import history as history_mod
 from .const import PROBE_BEACON_UUID
 from . import fingerprint as fingerprint_mod
@@ -129,6 +129,23 @@ def code_signature() -> str | None:
         return None
 
 
+@world.reads("registry.device_name")
+def _typed_device_name(hass, thing):
+    """The name a person gave a thing's device in Home Assistant, or None.
+
+    Only a name the user typed counts here: the registry's own name is Sextant's
+    "<slug>" device or Bermuda's, which the tracked list already gives in a nicer form."""
+    from homeassistant.helpers import device_registry as dr, entity_registry as er  # noqa: PLC0415
+
+    ent_reg, dev_reg = er.async_get(hass), dr.async_get(hass)
+    for entity_id in (f"sensor.{thing}_sextant_room", f"sensor.{thing}_area", f"device_tracker.{thing}"):
+        entry = ent_reg.async_get(entity_id)
+        device = dev_reg.async_get(entry.device_id) if entry and entry.device_id else None
+        if device is not None and device.name_by_user:
+            return device.name_by_user
+    return None
+
+
 def _thing_names(hass, entities, layout=None) -> dict:
     """{slug: display name} for the tracked entities.
 
@@ -142,21 +159,11 @@ def _thing_names(hass, entities, layout=None) -> dict:
         if slug and name:
             names[slug] = _tidy_device_name(name)
     try:
-        from homeassistant.helpers import device_registry as dr, entity_registry as er  # noqa: PLC0415
-
-        ent_reg, dev_reg = er.async_get(hass), dr.async_get(hass)
         for ent in entities:
-            # Only a name the user typed counts here: the registry's own name
-            # is Sextant's "<slug>" device or Bermuda's, which the
-            # tracked list already gave us in a nicer form.
-            for entity_id in (f"sensor.{ent}_sextant_room", f"sensor.{ent}_area", f"device_tracker.{ent}"):
-                entry = ent_reg.async_get(entity_id)
-                device = dev_reg.async_get(entry.device_id) if entry and entry.device_id else None
-                if device is not None and device.name_by_user:
-                    # A rename in HA wins, minus the integration prefix HA's
-                    # own rename dialog pre-fills ("Private BLE Device ...").
-                    names[ent] = _tidy_device_name(device.name_by_user)
-                    break
+            if typed := _typed_device_name(hass, ent):
+                # A rename in HA wins, minus the integration prefix HA's
+                # own rename dialog pre-fills ("Private BLE Device ...").
+                names[ent] = _tidy_device_name(typed)
     except Exception:  # noqa: BLE001 - no registries (tests), Bermuda's names stand
         pass
     overrides = layout.get("thing_names") if isinstance(layout, dict) else None
@@ -211,7 +218,10 @@ async def ws_layout_get(hass, connection, msg):
     names = {**robot_names, **(names if isinstance(names, dict) else {})}
     tracked = set(tracked) | set(robot_names)   # every robot, lined up or not, as the sweep has it
     connection.send_result(msg["id"], {
-        "layout": layout if isinstance(layout, dict) else None,
+        # Without thing_ids, which Bermuda device each thing is: a phone's or a watch's is the key that
+        # identifies it anywhere. No page reads it, and any signed-in user may ask for the layout. A save of
+        # this copy keeps the stored table (merge_editor_layout).
+        "layout": {k: v for k, v in layout.items() if k != "thing_ids"} if isinstance(layout, dict) else None,
         "version": version,
         "maps": sorted(maps),
         "icons": icons,
@@ -1043,10 +1053,28 @@ async def ws_history_clear(hass, connection, msg):
 # --- calibration, self-test, receivers ------------------------------------------
 
 
+async def _calibration_yielded(hass, connection, msg) -> bool:
+    """Whether this command was Sextant Calibration's to answer, and has been."""
+    if not api.calibration_yielded(hass):
+        return False
+    if (handler := api.command(hass, msg["type"])) is None:
+        _error(connection, msg, "Sextant Calibration is not running. See Repairs.")
+        return True
+    try:
+        payload = await handler(hass, msg)
+    except ValueError as e:   # a refusal, as from the core's own
+        _error(connection, msg, e)
+    else:
+        connection.send_result(msg["id"], payload)
+    return True
+
+
 @websocket_api.websocket_command({vol.Required("type"): "sextant/calibration/status"})
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_calibration_status(hass, connection, msg):
+    if await _calibration_yielded(hass, connection, msg):
+        return
     from .calibration import _status_payload, get_calibration_state  # noqa: PLC0415
 
     connection.send_result(msg["id"], _status_payload(get_calibration_state(hass)))
@@ -1062,6 +1090,8 @@ async def ws_calibration_status(hass, connection, msg):
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_calibration_action(hass, connection, msg):
+    if await _calibration_yielded(hass, connection, msg):
+        return
     from .calibration import async_calibration_action  # noqa: PLC0415
 
     try:
@@ -1855,14 +1885,14 @@ async def ws_advice(hass, connection, msg):
     and per floor the predicted-error map with its measured bad squares (sextant.error_map)."""
     from . import error_map, person_log  # noqa: PLC0415
     from .advice import advise, room_usage  # noqa: PLC0415
-    from .calibration import _build_receiver_map, _true_distance_m, get_calibration_state, solve_snapshot  # noqa: PLC0415
+    from .calibration import _build_receiver_map, _true_distance_m  # noqa: PLC0415
 
     core = _core()
     layout = get_layout(hass)
     if not isinstance(layout, dict) or not layout.get("floor"):
         return _error(connection, msg, "No floor plan yet: add a floor and place proxies first")
-    snap = solve_snapshot(get_calibration_state(hass))
-    selftest = await hass.async_add_executor_job(core.run_selftest, hass, snap["samples"])
+    samples = core._range_samples(hass)
+    selftest = await hass.async_add_executor_job(core.run_selftest, hass, samples)
     unplaced = _unplaced_scanners(hass, layout)
     # shortcut: every request reads the person log's whole window, in the executor with the rest: about 30,000 lines
     # (12 MB) a person for 48 hours at a six-second cycle, some 3 s for twelve; keep a sum per hour file if that gets slow.
@@ -1889,7 +1919,7 @@ async def ws_advice(hass, connection, msg):
         # empty after a restart with Auto off, and one floor after a manual run.
         fade, truth = core._close_fade_params(layout), {"receivers": _build_receiver_map(layout)}
         pairs = []
-        for key, vals in snap["samples"].items():
+        for key, vals in samples.items():
             tx, _, rx = key.partition("|")
             true_m = _true_distance_m(truth, tx, rx)
             if true_m:
@@ -1996,6 +2026,7 @@ async def ws_person_trackers_set(hass, connection, msg):
     vol.Required("type"): "sextant/person/wifi/set",
     vol.Required("person"): str,
     vol.Required("trackers"): [str],
+    vol.Optional("ignore"): [str],
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -2003,7 +2034,9 @@ async def ws_person_wifi_set(hass, connection, msg):
     """A person's Wi-Fi client trackers (their phone, their watch), the ones
     that say they are home when BLE has lost them (layout person_wifi; see
     wifi.py). An empty list clears the choice and Sextant's own suggestion
-    stands again."""
+    stands again. ``ignore`` names trackers to take off the person's saved
+    list (``trackers`` is not read then) and to stop matching to anyone by
+    itself (layout wifi_ignored); picking one for a person brings it back."""
     person = str(msg["person"])
     if not person.startswith("person."):
         return _error(connection, msg, "person must be a person.* entity")
@@ -2013,14 +2046,28 @@ async def ws_person_wifi_set(hass, connection, msg):
         if not isinstance(layout, dict):
             return _error(connection, msg, "No layout yet")
         table = layout.setdefault("person_wifi", {})
+        ignore = {t for t in msg.get("ignore") or [] if t.startswith("device_tracker.")}
+        if ignore:
+            # A removal works from the saved list: two quick clicks each carry
+            # the list from before the other, and the second would put the
+            # first tracker back.
+            saved = table.get(person)
+            trackers = [t for t in (saved if isinstance(saved, list) else [saved]) if isinstance(t, str) and t not in ignore]
         if trackers:
             table[person] = trackers
         else:
             table.pop(person, None)
         if not table:
             layout.pop("person_wifi", None)
+        chosen = {e for lst in table.values() for e in (lst if isinstance(lst, list) else [lst])}
+        old = layout.get("wifi_ignored") if isinstance(layout.get("wifi_ignored"), list) else []
+        ignored = sorted(({e for e in old if isinstance(e, str)} | ignore) - chosen)
+        if ignored:
+            layout["wifi_ignored"] = ignored
+        else:
+            layout.pop("wifi_ignored", None)
         await save_layout(hass, layout)
-    connection.send_result(msg["id"], {"person": person, "trackers": trackers})
+    connection.send_result(msg["id"], {"person": person, "trackers": trackers, "ignored": ignored})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "sextant/wifi/heat", vol.Optional("floor"): str,
@@ -2231,6 +2278,8 @@ def _robot_public(hass, vac, cfg):
         "fit": cfg.get("fit"),
         "dock_marked": bool(cfg.get("dock_plan")),
         "map_name": cfg.get("map_name"),
+        # A Roborock with another of its maps selected is not placed (robots.other_map).
+        "other_map": rs.get("other_map"),
         "map_id": cfg.get("map_id"),
         "rooms": [{"id": r.get("id"), "name": r.get("name")} for r in (cfg.get("map_rooms") or [])],
         "room_overrides": cfg.get("room_overrides") or {},
@@ -2350,6 +2399,7 @@ async def _robot_align(hass, vac, floor_name, dock_plan=None, map_entity=None, r
             "fit": result,
             "dock_map": dock_map,
             "map_name": data.get("map_name"),
+            "map_flag": data.get("map_flag"),  # names a map that has no name (robots.other_map)
             "unmatched": {
                 "robot": [r.get("name") or f"segment {r.get('segment_id')}" for r in data["rooms"] if r.get("name") not in matched],
                 "plan": [n for n, _a, _c in robots_mod.plan_rooms(floor) if n not in plan_matched],

@@ -9,9 +9,10 @@ Being under ``www/`` also made them readable unauthenticated via ``/local/``.
 Both now live in Home Assistant's ``Store`` (``config/.storage/``):
 ``Store.async_save`` writes atomically (temp file + ``os.replace`` — the live
 file is never truncated), and ``.storage`` is not web-served. This module is
-the single owner of that data and imports nothing from the rest of the package
-(so both ``__init__`` and ``calibration`` can import it without a cycle).
+the single owner of that data and imports only ``world`` and ``const`` from the
+package (so both ``__init__`` and ``calibration`` can import it without a cycle).
 """
+from . import world
 from .const import DOMAIN
 import asyncio
 import sys
@@ -35,6 +36,7 @@ STORAGE_KEY_CALIB = "sextant_calibration_state"      # -> config/.storage/sextan
 STORAGE_KEY_KPI = "sextant_kpi_baselines"            # -> config/.storage/sextant_kpi_baselines
 STORAGE_KEY_TRUTH = "sextant_truth"                  # -> config/.storage/sextant_truth (marks + their samples)
 STORAGE_KEY_FP_GAINS = "sextant_fingerprint_gains"   # -> the learned reference gains, so a restart starts warm
+STORAGE_KEY_FP_REFS = "sextant_fingerprint_refs"     # -> the proxy-to-proxy reference ranges (probes are forwarded only while calibrating)
 STORAGE_KEY_WIFI_HEAT = "sextant_wifi_heat"          # -> the Wi-Fi signal map's samples (heat.py)
 STORAGE_KEY_HABITS = "sextant_habits"              # -> where each thing usually is by hour (habits.py)
 STORAGE_KEY_RUNTIME = "sextant_runtime"              # -> each thing's elections and filter, to survive a restart
@@ -121,6 +123,11 @@ def _legacy_calib_path(hass) -> Path:
     return Path(hass.config.path("www/sextant_maps")) / "sextant_calibration_state.json"
 
 
+# Not inside hass.data["sextant"], which reload_code drops whole (this key is on _reset_runtime_state's keep list):
+# a version an add-on took before a reload must never come again for another layout.
+LAYOUT_VERSION = "sextant_layout_version"
+
+
 def _bucket(hass) -> dict:
     return hass.data.setdefault(DOMAIN, {})
 
@@ -161,11 +168,11 @@ def get_layout_version(hass) -> int:
     as long as this counter hasn't moved, with no need to hash or diff the
     layout content itself.
     """
-    return _bucket(hass).get("layout_version", 0)
+    return hass.data.get(LAYOUT_VERSION, 0)
 
 
 def _bump_layout_version(hass) -> None:
-    _bucket(hass)["layout_version"] = _bucket(hass).get("layout_version", 0) + 1
+    hass.data[LAYOUT_VERSION] = hass.data.get(LAYOUT_VERSION, 0) + 1
 
 
 def get_layout_for_edit(hass):
@@ -239,9 +246,14 @@ async def load_layout(hass):
         return await _load_layout_locked(hass)
 
 
+@world.reads("store.layout")
+async def _read_layout(hass):
+    return await _layout_store(hass).async_load()
+
+
 async def _load_layout_locked(hass):
     try:
-        data = await _layout_store(hass).async_load()
+        data = await _read_layout(hass)
     except Exception as e:
         _LOGGER.error("Could not load layout from storage; starting empty: %s", e)
         data = None
@@ -330,6 +342,13 @@ async def save_layout(hass, data, source: str = "sextant", also=()) -> list:
     from .snapshots import degraded, take  # noqa: PLC0415 - keeps storage importable on its own
 
     before = get_layout(hass)
+    tuning = data.get("tuning") if isinstance(data, dict) else None
+    if isinstance(tuning, dict):
+        from . import REMOVED_TUNING  # noqa: PLC0415 - beside TUNING_SPEC; loaded long before any save
+        if REMOVED_TUNING & set(tuning):   # a setting that no longer exists is not saved again, whoever saves
+            data["tuning"] = {k: v for k, v in tuning.items() if k not in REMOVED_TUNING}
+            if not data["tuning"]:
+                del data["tuning"]
 
     def stamp():
         _stamp_map_shas(maps_dir(hass), data)
@@ -402,12 +421,17 @@ def _truth_store(hass) -> Store:
     return store
 
 
+@world.reads("store.truth")
+async def _read_truth(hass):
+    return await _truth_store(hass).async_load()
+
+
 async def load_truth(hass, strict=False) -> dict:
     """``{"marks": [...], "next_id": int}``; empty when none. Marks carry their samples,
     so they stay re-evaluable after a restart (see truth.py). ``strict`` raises
     when the file cannot be read instead of answering empty."""
     try:
-        data = await _truth_store(hass).async_load()
+        data = await _read_truth(hass)
     except Exception as e:
         if strict:
             raise
@@ -435,10 +459,15 @@ def _fp_gain_store(hass) -> Store:
     return store
 
 
+@world.reads("store.fp_gains")
+async def _read_fp_gains(hass):
+    return await _fp_gain_store(hass).async_load()
+
+
 async def load_fp_gains(hass) -> dict:
     """``{"learned_gain": float, "thing_gain": {entity: float}, "range_scale": {entity: float}}``; empty when none."""
     try:
-        data = await _fp_gain_store(hass).async_load()
+        data = await _read_fp_gains(hass)
     except Exception as e:
         _LOGGER.warning("Could not load fingerprint gains: %s", e)
         return {}
@@ -447,6 +476,33 @@ async def load_fp_gains(hass) -> dict:
 
 async def save_fp_gains(hass, data: dict) -> None:
     await _fp_gain_store(hass).async_save(data)
+
+
+def _fp_ref_store(hass) -> Store:
+    bucket = _bucket(hass)
+    store = bucket.get("_fp_ref_store")
+    if store is None:
+        # ~1 MB of floats: serialised in the executor, not on the event loop.
+        store = bucket["_fp_ref_store"] = Store(hass, STORAGE_VERSION, STORAGE_KEY_FP_REFS, serialize_in_event_loop=False)
+    return store
+
+
+@world.reads("store.fp_refs")
+async def load_fp_refs(hass):
+    """The saved fingerprint reference samples (fingerprint.build_snapshot): ``{}`` when
+    there are none, None when the file could not be read (so nothing may overwrite it)."""
+    try:
+        data = await _fp_ref_store(hass).async_load()
+    except Exception as e:
+        _LOGGER.warning("Could not load fingerprint references: %s", e)
+        return None
+    if data is None:
+        return {}
+    return data if isinstance(data, dict) else None
+
+
+async def save_fp_refs(hass, data: dict) -> None:
+    await _fp_ref_store(hass).async_save(data)
 
 
 # --- Wi-Fi signal map (see heat.py) -------------------------------------------
@@ -459,6 +515,7 @@ def _wifi_heat_store(hass) -> Store:
     return store
 
 
+@world.reads("store.wifi_heat")
 async def load_wifi_heat(hass):
     """The stored signal map as written, or None when there is none or it
     cannot be read (heat.clean makes it safe to use)."""
@@ -481,6 +538,7 @@ def _habits_store(hass) -> Store:
     return store
 
 
+@world.reads("store.habits")
 async def load_habits(hass):
     """The stored habits table, or None (habits.clean makes it safe)."""
     try:
@@ -504,10 +562,15 @@ def _runtime_store(hass) -> Store:
     return store
 
 
+@world.reads("store.runtime")
+async def _read_runtime(hass):
+    return await _runtime_store(hass).async_load()
+
+
 async def load_runtime(hass) -> dict:
     """The last snapshot, or empty. A restart that cannot read it just starts cold."""
     try:
-        data = await _runtime_store(hass).async_load()
+        data = await _read_runtime(hass)
     except Exception as e:
         _LOGGER.warning("Could not load the saved runtime state: %s", e)
         return {}

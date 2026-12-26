@@ -209,46 +209,45 @@ def fit_point(px, py, pr, sqrt_w, x0, bounds, f_scale, extra_starts=(), max_iter
     suite holds the two together.
     """
     (lox, loy), (hix, hiy) = bounds
-    n = len(pr)
     fs2 = f_scale * f_scale
 
-    def cost_at(x, y):
-        c = 0.0
-        for i in range(n):
-            f = sqrt_w[i] * (math.hypot(x - px[i], y - py[i]) - pr[i])
-            c += math.sqrt(1.0 + f * f / fs2) - 1.0
-        return fs2 * c
+    pts = list(zip(px, py, pr, sqrt_w))
+    hypot, sqrt = math.hypot, math.sqrt
 
-    def gradient(x, y):
-        """J'WJ (a, b, d) and J'Wf (g0, g1) at one point."""
-        a = b = d = g0 = g1 = 0.0
-        for i in range(n):
-            dx = x - px[i]
-            dy = y - py[i]
-            dist = math.hypot(dx, dy)
-            f = sqrt_w[i] * (dist - pr[i])
-            w = 1.0 / math.sqrt(1.0 + f * f / fs2)
-            dist = max(dist, _JAC_MIN_DIST)
-            jx = sqrt_w[i] * dx / dist
-            jy = sqrt_w[i] * dy / dist
+    def evaluate(x, y):
+        """The cost, and J'WJ (a, b, d) with J'Wf (g0, g1), at one point. One pass over
+        the points: a step that is taken needs both, and they share the distance and its root."""
+        c = a = b = d = g0 = g1 = 0.0
+        for pxi, pyi, pri, swi in pts:
+            dx = x - pxi
+            dy = y - pyi
+            dist = hypot(dx, dy)
+            f = swi * (dist - pri)
+            root = sqrt(1.0 + f * f / fs2)
+            c += root - 1.0
+            w = 1.0 / root
+            if dist < _JAC_MIN_DIST:
+                dist = _JAC_MIN_DIST
+            jx = swi * dx / dist
+            jy = swi * dy / dist
             a += w * jx * jx
             b += w * jx * jy
             d += w * jy * jy
             g0 += w * jx * f
             g1 += w * jy * f
-        return a, b, d, g0, g1
+        return fs2 * c, (a, b, d, g0, g1)
 
     best = None
     for sx, sy in (x0, *extra_starts):
         x = min(max(float(sx), lox), hix)
         y = min(max(float(sy), loy), hiy)
-        cost = cost_at(x, y)
+        cost, grad = evaluate(x, y)
         nfev = 1
         lam = 1e-3
         success = False
 
         for _ in range(max_iter):
-            a, b, d, g0, g1 = gradient(x, y)
+            a, b, d, g0, g1 = grad
             if not math.isfinite(a + b + d + g0 + g1):
                 break
             if math.hypot(g0, g1) <= ftol * max(1.0, abs(cost)):
@@ -265,11 +264,11 @@ def fit_point(px, py, pr, sqrt_w, x0, bounds, f_scale, extra_starts=(), max_iter
                     continue
                 x_new = min(max(x + (b * g1 - dd * g0) / det, lox), hix)
                 y_new = min(max(y + (b * g0 - aa * g1) / det, loy), hiy)
-                cost_new = cost_at(x_new, y_new)
+                cost_new, grad_new = evaluate(x_new, y_new)
                 nfev += 1
                 if math.isfinite(cost_new) and cost_new < cost:
                     moved = math.hypot(x_new - x, y_new - y)
-                    x, y, cost = x_new, y_new, cost_new
+                    x, y, cost, grad = x_new, y_new, cost_new, grad_new
                     lam = max(lam * 0.3, 1e-12)
                     stepped = True
                     if moved <= xtol * (1.0 + math.hypot(x, y)):
@@ -285,7 +284,7 @@ def fit_point(px, py, pr, sqrt_w, x0, bounds, f_scale, extra_starts=(), max_iter
         else:
             # Budget exhausted: usable when the gradient, ignoring components
             # pushing into an active bound, is small (see `_solve_from`).
-            _, _, _, g0, g1 = gradient(x, y)
+            _, _, _, g0, g1 = grad
             near = lambda v, edge: math.isclose(v, edge, rel_tol=1e-5, abs_tol=1e-8)  # noqa: E731
             if (near(x, lox) and g0 > 0) or (near(x, hix) and g0 < 0):
                 g0 = 0.0

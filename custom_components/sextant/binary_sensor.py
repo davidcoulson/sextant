@@ -21,8 +21,11 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from . import world
+from .api import calibration_yielded
 from .assist import expose
 from .calibration import get_calibration_state
+from .const import CALIBRATING_ENTITY_ID
 from .rooms import (CLASS_PREFIX, CLASS_SENSORS, HOUSE_ID, class_ids, floor_ids, ids_for, people_aggregate_ids, people_ids,
                     room_keys, spot_ids, spot_keys)
 from .storage import get_layout
@@ -34,7 +37,6 @@ PEOPLE_PREFIX = "sextant_room_people_"
 SPOT_PREFIXES = ("sextant_spot_occupancy_", "sextant_spot_people_")
 RESTORE_GRACE_S = 600.0
 CALIBRATING_CHECK = timedelta(seconds=5)
-CALIBRATING_ENTITY_ID = "binary_sensor.sextant_calibrating"
 
 
 class SextantCalibrating(BinarySensorEntity):
@@ -103,7 +105,7 @@ class SextantRoomOccupancy(BinarySensorEntity, RestoreEntity):
         await super().async_added_to_hass()
         expose(self.hass, self.entity_id)
         # A restart finds nothing placed yet: a room that was on stays on for RESTORE_GRACE_S unless the cycle says it is occupied (carried over, not cleared).
-        last = await self.async_get_last_state()
+        last = await world.last_state(self)
         # One deadline per Home Assistant process: a reload or rename must not grant a fresh grace.
         until = self.hass.data.setdefault("sextant_restore_deadline", time.time() + RESTORE_GRACE_S)
         if last is not None and last.state in ("on", "off"):
@@ -309,7 +311,7 @@ def _follow_ids(ent_reg, sensor, ids):
         return
     changes = {}
     if sensor.entity_id != ids["entity_id"]:
-        if ent_reg.async_get(ids["entity_id"]) is not None:
+        if world.in_registry(ent_reg, ids["entity_id"]):
             ids = {**ids, "entity_id": sensor.entity_id}     # taken: keep ours, or we would write another entity's state
         else:
             changes["new_entity_id"] = ids["entity_id"]
@@ -424,6 +426,7 @@ def _device(hass, dev_reg, identifier):
     return dev_reg.async_get_device(identifiers={identifier})
 
 
+@world.tick("platform.binary_sensor")
 async def async_setup_entry(hass, config_entry, async_add_entities):
     hass.data.setdefault("sextant_room_sensors", {})
     hass.data.setdefault("sextant_room_people", {})
@@ -438,5 +441,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     prune_room_sensors(hass, layout)
     ensure_room_sensors(hass, layout)
     ensure_aggregate_sensors(hass, layout)
-    async_add_entities([SextantCalibrating(hass)])
+    # By entity id, for api.release_entities.
+    sensors = hass.data["sextant_binary_sensors"] = {} if calibration_yielded(hass) else {CALIBRATING_ENTITY_ID: SextantCalibrating(hass)}
+    async_add_entities(list(sensors.values()))
     return True

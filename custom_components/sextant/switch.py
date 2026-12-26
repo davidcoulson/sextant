@@ -11,6 +11,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from . import world
 from .assist import expose
 from .binary_sensor import UNIQUE_PREFIX
 from .rooms import ids_for, room_keys, switch_ids
@@ -36,7 +37,7 @@ class SextantForceOccupied(SwitchEntity, RestoreEntity):
 
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
-        last = await self.async_get_last_state()
+        last = await world.last_state(self)
         self._attr_is_on = last is not None and last.state == "on"
         if self._attr_is_on:      # a restart does not renew the time: the attribute first, last_changed for a switch from before it
             try:
@@ -106,6 +107,7 @@ def ensure_room_switches(hass, layout):
         add(new, update_before_add=False)
 
 
+@world.tick("platform.switch")
 async def async_setup_entry(hass, config_entry, async_add_entities):
     hass.data.setdefault("sextant_room_switches", {})
     hass.data["sextant_switch_add"] = async_add_entities

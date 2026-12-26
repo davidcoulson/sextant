@@ -180,6 +180,91 @@ def test_a_holy_iot_collar_is_marked_and_stays_marked(monkeypatch):
     assert leela in tb.HOLY   # kept: losing it for a cycle shows a Shake as plain moving
 
 
+def test_a_two_byte_minor_gives_the_battery_and_the_slot(monkeypatch):
+    """The nRF54 test tag, 2026-12-22: a standard (Apple-company) frame, UUID ca77a600..., major 10770,
+    minor 0x5000: battery 80 on top, the collars' slot number below (0: no motion to tell)."""
+    import homeassistant.components as comps
+    monkeypatch.setattr(tb, "SEEN", {})
+    monkeypatch.setattr(tb, "FRESH", {})
+    monkeypatch.setattr(tb, "PEAK", {})
+    monkeypatch.setattr(tb, "COLLARS", {})
+    monkeypatch.setattr(tb, "_SUBS", {})
+    def frame(minor, major=10770, uuid="ca77a60054154c159000000000000001", last=0xC5):
+        return bytes.fromhex("0215" + uuid) + major.to_bytes(2, "big") + minor.to_bytes(2, "big") + bytes([last])
+    assert tb.byte_frame({76: frame(0x5002)}) == (10770, 0x5002)
+    # Another iBeacon is left alone: its major, its UUID or its company is not this layout's.
+    assert tb.byte_frame({76: frame(0x5002, 2322)}) is None and tb.byte_frame({65535: frame(0x5002)}) is None
+    assert tb.byte_frame({76: frame(0x0103, uuid="decafbadfeedfacef00dda36ee887bda")}) is None
+    assert tb.byte_frame({76: b"\x02\x15"}) is None and tb.byte_frame(None) is None
+    assert tb.byte_level((10770, 0x5000)) == 80 and tb.byte_level((10770, 0xFF02)) == 100   # capped
+    assert tb.byte_level((10770, 2)) is None and tb.byte_level(None) is None
+    assert tb.byte_slot((10770, 0x5002)) == (10770, 2)
+    assert tb.byte_slot((10770, 0x5000)) is None and tb.byte_slot((10770, 0x5007)) is None and tb.byte_slot(None) is None
+    tag = "E3:92:35:B7:43:0A"
+    infos = {tag: NS(service_data={}, manufacturer_data={76: frame(0x5000)}, time=99.0)}
+    subs = {}
+    bluetooth = NS(async_last_service_info=lambda h, a, c: infos.get(a),
+                   async_register_advertisement_callback=lambda h, cb, a: subs.setdefault(a, cb) and (lambda: None))
+    monkeypatch.setitem(sys.modules, "homeassistant.components.bluetooth", bluetooth)
+    monkeypatch.setattr(comps, "bluetooth", bluetooth, raising=False)
+    devices = {tag.lower(): {"slug": "nrf"}}
+    tb.watch(devices)
+    assert tb.levels_now(None, devices) == {"nrf": 80}
+    assert tb.beacons_now(None, devices, now_mono=100.0) == {"nrf": {"minors": {"76": 0x5000}, "age": 1.0, "holy": True}}
+    infos[tag].manufacturer_data = {76: frame(0x4F02)}
+    assert tb.levels_now(None, devices) == {"nrf": 79}
+    shake = tb.beacons_now(None, devices, now_mono=100.0)["nrf"]
+    assert shake == {"minors": {"76": 0x4F02}, "age": 1.0, "seen": [2], "slots": [[10770, 2]], "holy": True}
+    assert sextant._activity("nrf", shake) == "shake"
+    # The same bytes from a tag with another UUID say nothing.
+    infos[tag].manufacturer_data = {76: frame(0x4F02, uuid="decafbadfeedfacef00dda36ee887bda")}
+    assert tb.levels_now(None, devices) == {}
+    assert tb.beacons_now(None, devices, now_mono=100.0) == {"nrf": {"minors": {"76": 0x4F02}, "age": 1.0, "holy": True}}
+    # This packet's own frame, from either company.
+    raw = lambda company, f: bytes([2, 1, 6, 3 + len(f), 0xFF]) + company.to_bytes(2, "little") + f
+    assert tb.packet_frame(NS(raw=raw(0x4C, frame(0x5003)), manufacturer_data={})) == (10770, 3)
+    assert tb.packet_frame(NS(raw=raw(0x4C, frame(0x5000)), manufacturer_data={})) is None
+    assert tb.packet_frame(NS(raw=raw(0x4C, frame(0x5003, 2322)), manufacturer_data={})) is None
+    assert tb.packet_frame(NS(raw=None, manufacturer_data={76: frame(0x5001)})) == (10770, 1)
+    # Heard from every proxy once seen, like a collar. A Fall, then a frame with no slot: the Fall
+    # shows for the cycle that heard it and is over at the next, though the kept advert still says it.
+    monkeypatch.setattr(tb, "_ON_ADVERT", [lambda info: tb.frame_row(info, last, 1.0)])
+    last = {}
+    infos[tag].manufacturer_data = {76: frame(0x5003)}
+    tb.beacons_now(None, devices, now_mono=100.0)
+    assert list(subs) == [tag]
+    adv = lambda minor, t: NS(address=tag, raw=raw(0x4C, frame(minor)), manufacturer_data={}, service_data={}, time=t,
+                              source="p", rssi=-60)
+    row = subs[tag](adv(0x5003, 100.5))
+    assert (row["major"], row["minor"]) == (10770, 3) and tb.FRESH[tag] == ((10770, 3), 100.5)
+    fall = tb.beacons_now(None, devices, now_mono=101.0)["nrf"]
+    assert fall["slots"] == [[10770, 3]] and fall["minors"] == {"76": 0x5003}   # no 0xFFFF minor made up for it
+    assert subs[tag](adv(0x4F00, 102.0)) is None and tb.FRESH[tag] == (None, 102.0)
+    assert subs[tag](adv(0x5003, 101.0)) is None and tb.FRESH[tag] == (None, 102.0)   # an older packet, heard late
+    assert tb.SEEN.pop(tag) == {(10770, 3)}   # ... which is motion heard since the last cycle all the same
+    assert tb.beacons_now(None, devices, now_mono=103.0)["nrf"] == {"minors": {"76": 0x5003}, "age": 1.0, "holy": True, "mg": 0xC5 * 8}
+    # The frame's last byte is the motion peak, 8 mg a step in layout version 1: the newest packet's, from any proxy, for the log.
+    assert tb.byte_peak({76: frame(0x5001, last=25)}) == 200 and tb.byte_peak({76: frame(0x5001, last=0)}) == 0
+    assert tb.byte_peak({76: frame(0x5001, 2322, last=25)}) is None and tb.byte_peak({65535: frame(0x5001)}) is None
+    # From layout version 2 (the UUID's last byte) a step is 32 mg, so the byte reaches about 8 g.
+    v2 = lambda last, v="02": tb.byte_peak({76: frame(0x5001, uuid="ca77a60054154c1590000000000000" + v, last=last)})
+    assert (v2(25), v2(255), v2(25, "03"), v2(25, "01"), v2(25, "00")) == (800, 8160, 800, 200, 200)
+    peak = lambda last, t: subs[tag](NS(address=tag, raw=raw(0x4C, frame(0x5000, last=last)), manufacturer_data={},
+                                        service_data={}, time=t, source="p", rssi=-60))
+    peak(25, 104.0)
+    peak(3, 103.5)   # an older packet, heard late
+    assert tb.PEAK[tag] == (200, 104.0)
+    assert tb.beacons_now(None, devices, now_mono=105.0)["nrf"]["mg"] == 200
+    subs[tag](NS(address=tag, raw=raw(0x4C, frame(0x5002, last=40)), manufacturer_data={}, service_data={}, time=104.5,
+                 source="p", rssi=-60))
+    assert tb.PEAK[tag] == (320, 104.5)   # a packet that tells a slot carries the peak too
+    peak(0, 104.8)
+    assert tb.beacons_now(None, devices, now_mono=105.0)["nrf"]["mg"] == 0   # no movement is a reading, not a gap
+    assert "mg" not in tb.beacons_now(None, devices, now_mono=104.0 + tb.SEEN_FRESH_S + 1)["nrf"]   # not heard lately
+    tb.watch({})
+    assert tb.PEAK == {}
+
+
 def test_a_collar_no_longer_tracked_stops_being_heard(monkeypatch):
     monkeypatch.setattr(tb, "FRESH", {"DA:36:EE:88:7B:DA": ((M, 1), 5.0)})
     cancelled = []

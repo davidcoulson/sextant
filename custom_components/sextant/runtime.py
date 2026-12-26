@@ -31,6 +31,8 @@ DEFAULT_MAX_AGE_SECS = 300.0
 # Room sensor clocks (rooms.sensor_problems) carry over a restart this long at most: past it
 # a sensor may have recovered and failed again unseen, and the old clock would raise a false repair.
 SENSOR_CLOCK_MAX_GAP_S = 3600.0
+# Room-state keys of rules that no longer exist: a store written before is read without them.
+GONE_ZONE_KEYS = frozenset({"stay_out", "stay_left", "unheard", "circle_left", "circle_out"})
 
 
 # "There is no value here", as distinct from a value of None. A state dict is
@@ -116,7 +118,8 @@ def snapshot(now, kf=None, zones=None, spots=None, arrivals=None, rows=None, flo
             continue
         slot(entity)["kf"] = {"x": x, "P": P, "ts": state.get("ts"), "floor": state.get("floor")}
     for entity, state in (zones or {}).items():
-        slot(entity)["zone"] = _json(state)
+        # Not the dot and phone-beside-watch window: seconds old at most, and in the frame of the day.
+        slot(entity)["zone"] = _json({k: v for k, v in state.items() if k not in ("dot", "with_watch")})
     for entity, state in (spots or {}).items():
         slot(entity)["spot"] = _json(state)
     for entity, state in (arrivals or {}).items():
@@ -329,7 +332,7 @@ def restore(data, now, max_age=DEFAULT_MAX_AGE_SECS):
                             ("floor", "floors")):
             value = state.get(key)
             if isinstance(value, dict) and value:
-                out[target][entity] = value
+                out[target][entity] = {k: v for k, v in value.items() if k not in GONE_ZONE_KEYS} if key == "zone" else value
         a = state.get("anchor")
         if (isinstance(a, dict) and isinstance(a.get("floor"), str) and isinstance(a.get("slug"), str)
                 and _vector([a.get("x"), a.get("y")], 2) is not None):

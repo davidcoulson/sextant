@@ -27,6 +27,26 @@
     }
   },
   "issues": {
+    "needs_missing": {
+      "title": "{name} is not set up",
+      "description": "Sextant needs {name}. Install it from [the Marketplace]({url}), then add it under Settings > Devices & services."
+    },
+    "needs_too_old": {
+      "title": "{name} is older than Sextant needs",
+      "description": "{name} {installed} is installed. Update to {minimum} or later from [the Marketplace]({url})."
+    },
+    "needs_not_loaded": {
+      "title": "{name} needs a restart",
+      "description": "{name} {installed} is downloaded but not running yet. Restart Home Assistant to load it."
+    },
+    "addon_files_missing": {
+      "title": "{name} is not running",
+      "description": "The files of {name} are missing. The sensors it makes are unavailable, and Sextant does not make them in its place.\n\nInstall {name} again and restart Home Assistant, also if you want to remove it. Then, to remove it, first remove its entry under Settings > Devices & services, which gives the sensors back to Sextant as they are, and its files after that. If you remove the entry while the files are missing, the sensors lose the name and area you gave them.\n\nThis repair clears itself when {name} runs again."
+    },
+    "addon_not_running": {
+      "title": "{name} is not running",
+      "description": "The sensors {name} makes are unavailable while it is not running, and Sextant does not make them in its place.\n\nUnder Settings > Devices & services, enable {name} if it is disabled. If it has a notice of its own in Repairs, do what that says; otherwise its entry there and the log say why it does not start. To give the sensors back to Sextant, remove its entry there.\n\nThis repair clears itself when {name} runs again."
+    },
     "dead_receiver": {
       "title": "Proxy {name} is offline",
       "description": "{name} ({where}) has been offline for {age}: it is not relaying Bluetooth to Home Assistant, so things near it are placed by the other proxies or not at all.\n\nCheck its power and Wi-Fi. This repair clears itself when it is heard again; ignore the proxy or take it off the plan in Sextant if it is gone for good."
@@ -249,7 +269,31 @@
     },
     "reload_code": {
       "name": "Reload the code",
-      "description": "For development. Unloads Sextant, imports its Python files from disk again and sets it up, so a code change takes effect in seconds without restarting Home Assistant. Reload open Sextant pages afterwards. The /api/sextant HTTP endpoints, the config flow and manifest changes (version, requirements) still need a restart."
+      "description": "For development. Unloads Sextant, imports its Python files from disk again and sets it up, so a code change takes effect in seconds without restarting Home Assistant. Reload open Sextant pages afterwards. The /api/sextant HTTP endpoints, the config flow and manifest changes (version, requirements) still need a restart.",
+      "fields": {
+        "integration": {
+          "name": "Integration",
+          "description": "Which one to reload. Leave it out for Sextant itself; an add-on reloads without touching Sextant."
+        }
+      }
+    },
+    "record_cycles": {
+      "name": "Record cycles",
+      "description": "Write down everything Sextant's positioning reads, for a set time, so a change can be tried on it later. Reloads Sextant's code from disk to start, so an installed update is loaded too. The files hold where people were: do not share them.",
+      "fields": {
+        "hours": {
+          "name": "Hours",
+          "description": "How long to record. It then stops by itself."
+        },
+        "max_mb": {
+          "name": "Size limit",
+          "description": "Stop early once one recording holds this many megabytes."
+        },
+        "stop": {
+          "name": "Stop",
+          "description": "End the recording now. The other fields are ignored."
+        }
+      }
     },
     "release": {
       "name": "Release a thing",
@@ -263,6 +307,24 @@
     }
   },
   "exceptions": {
+    "unknown_integration": {
+      "message": "{integration} is not a Sextant integration"
+    },
+    "addon_not_installed": {
+      "message": "{integration} is not installed"
+    },
+    "addon_no_entry": {
+      "message": "{integration} has no enabled config entry, so there is nothing to reload"
+    },
+    "addon_busy": {
+      "message": "{integration} is being set up or unloaded; try again in a moment"
+    },
+    "addon_needs_restart": {
+      "message": "{integration} was not reloaded: {entries} failed to migrate or to unload earlier. Restart Home Assistant"
+    },
+    "calibration_not_running": {
+      "message": "Sextant Calibration is not running. See Repairs."
+    },
     "unknown_tuning_key": {
       "message": "unknown tuning key {key}; known: {known}"
     },
@@ -310,6 +372,15 @@
     },
     "unknown_thing": {
       "message": "sextant.release: Sextant does not track a thing called {thing}"
+    },
+    "recordings_full": {
+      "message": "sextant.record_cycles: {folder} already holds {size} MB; delete old recordings first"
+    },
+    "already_recording": {
+      "message": "sextant.record_cycles: already recording, until {until}"
+    },
+    "recording_needs_reload": {
+      "message": "sextant.record_cycles: Sextant cannot reload now; try again in a minute, or restart Home Assistant"
     }
   }
 }

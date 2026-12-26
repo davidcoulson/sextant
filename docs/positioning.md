@@ -77,12 +77,24 @@ grows with the incumbent's tenure, or by any amount without a break for four tim
 spots) and the hold timers are per second of wall clock, tuned at the 15 s
 cycle, so a faster refresh gives more fixes rather than jumpier ones.
 
+A pet whose motion collar has said still for `floor_collar_still_secs` (two
+minutes) keeps its floor against a lead under the margin, however long that
+lead lasts: a cat seldom changes floor without its collar moving. Meg on the
+Catwalk bed was put in the Foyer below twice in an hour by a lead of 0.03,
+his collar still throughout. A lead over the margin still wins after the
+dwell, and one shake lets the election run as before until the collar has
+been still that long again. The cost: a pet put on the wrong floor while it
+moved is held there against a small lead too, until the collar moves again.
+
 A proxy mounted between storeys - a basement ceiling light a foot and a half
 under the floor above - hears the room overhead about as well as its own. Turn
 off *Use for floor choice* in its panel on the Edit page and it still helps
 place things on its own floor, but it no longer counts toward which floor wins:
 it is left out of the proximity term, of the nearest-proxy test that decides
-which floors are solved at all, and of the fit score's corroboration. A
+which floors are solved at all, and of the fit score's corroboration. The voting
+proxies it pushes out of the eight nearest are still counted in that fit score
+(not in the position), so a room full of such lights does not cost its floor
+the count. A
 floor whose proxies are all position-only is scored on them anyway.
 
 A wall tablet or phone panel used as a proxy often reads things across the
@@ -166,30 +178,6 @@ someone left it. It changes room only after another room has led for
 `unattended_move_secs` (two minutes) without a break, so a quiet night does
 not walk it into the next room.
 
-**Proxies first.** Off by default, and logged either way (`cross` in the
-election log) so it can be compared with the published room first. With
-`zone_cross_secs` set (4 s was tested), a phone or watch takes its room
-from the proxies before the position. Each room scores the sum of
-1/(metres + 0.3)² over the four nearest proxies heard, on any floor
-(a proxy with "Use for floor choice" off is left out: a row of ceiling
-lights next door otherwise outvotes the room's own proxies). A room
-whose score is 1.3 times the current room's challenges, but only while the
-distances show a walk: its nearest proxy reads under 0.6 of its own
-30-second average, or the current room's reads over 1/0.6 of its own. Held
-4 s, it wins, and takes the floor with it (`zone_cross_floor`). A lead of
-2 times held 30 s wins without the walk. While a proxy in the current room
-hears the thing, the fix does not move it out for two minutes
-(`zone_cross_stay_secs`): a proxy just through a wall hears a phone on
-the couch behind it. Replayed over 14 hours
-against Bermuda's area for two phones and two watches: median lag 8.5 s
-(17 s with the agree rule alone), 22 short bounces (28). The floor pull
-made stairs quicker and put the things on a different floor from Bermuda
-6.2% of the time instead of 5.4%. The share of time in the same room as
-Bermuda did not change (84%): it is quicker to follow a walk and no more
-often right. Where no proxy of the room is among the nearest it names the
-wrong room and the fix cannot correct it: a phone at the Kitchen peninsula
-read Morning Room. A proxy placed in the wrong room misleads it directly.
-
 **Agreed.** A phone or watch also moves at once when its fix is in another
 room and the nearest proxy it hears is in that room too, for
 `zone_agree_secs` (4 s). The fix wanders 2-3 m and the nearest proxy flips
@@ -209,7 +197,12 @@ its point has stayed `park_move_m` (3 m) from where it parked for
 kitchen's edge flipped to the foyer for hours this way; no creep that night
 held 3 m for 40 s. A proxy it sits on still moves it at once, and a room
 left with almost no evidence for five minutes lets it go, so a wrong first
-lock or a short move does not stay wrong for good. Replayed over that night,
+lock or a short move does not stay wrong for good. A tag with motion slots
+says more: once it reports movement it is no longer parked, and the usual room
+rules follow it (a knock on the table moves nothing, since another room still
+has to win). While it reports still, a point up to `motion_hold_release_m`
+(4 m) off does not let it go; further than that, the distance rule applies as
+usual. Replayed over that night,
 the laptop, backpack, purse and office AirPods kept their rooms while
 Michelle's AirPods still followed her upstairs. A parked thing keeps its
 floor too: a lead under the floor margin has to last 15 minutes, not 5. The

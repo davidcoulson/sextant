@@ -510,3 +510,130 @@ def test_a_trail_point_in_a_no_go_zone_takes_the_room_it_is_snapped_to(tmp_path)
                                1030.0)
     track = h.tracks[thing]
     assert {track.zones[z] for z in track.z} == {"Dining Room"}, [track.zones[z] for z in track.z]
+
+
+# --- a Roborock that has another of its maps selected ------------------------------
+
+def test_another_map_is_only_called_when_the_lined_up_one_is_still_known():
+    cfg = {"map_name": "Ground"}
+    both = ["Ground", "Upstairs"]
+    assert robots.other_map(cfg, "Upstairs", both) == "Upstairs"
+    assert robots.other_map(cfg, "Ground", both) is None
+    for unknown in (None, "", "unknown", "unavailable"):
+        assert robots.other_map(cfg, unknown, both) is None, "no selected map known: placed as before"
+    assert robots.other_map(cfg, "Main", ["Main", "Upstairs"]) is None, \
+        "a renamed map must not hide the robot: the lined-up name is no longer one of its maps"
+    assert robots.other_map({}, "Upstairs", both) is None, "lined up before the map was recorded"
+    assert robots.other_map({"map_name": "Basement "}, "Basement", ["Basement ", "Upstairs"]) is None, \
+        "a selected map that is not one of the robot's maps says nothing"
+    assert robots.other_map(cfg, "unavailable", ["Ground", "unavailable"]) is None, \
+        "an unavailable select is not a map, even beside a map of that name"
+    # Roborock shows a map without a name as "Map <number>".
+    assert robots.other_map({"map_name": None, "map_flag": 0}, "Map 1", ["Map 0", "Map 1"]) == "Map 1"
+    assert robots.other_map({"map_name": None, "map_flag": 0}, "Map 0", ["Map 0", "Map 1"]) is None
+
+
+def _select_map(hass, selected, lined_up="Ground"):
+    """Line vacuum.rocky up on ``lined_up`` and give it a Roborock map select showing ``selected``."""
+    from homeassistant.helpers import entity_registry as er
+    layout = st.get_layout(hass)
+    layout["robots"]["vacuum.rocky"]["map_name"] = lined_up
+    run(st.save_layout(hass, layout))
+    reg = er.async_get(hass)
+    reg.add("vacuum.rocky", platform="roborock", device_id="dev-a")
+    reg.add("select.rocky_selected_map", platform="roborock", unique_id="selected_map_abc", device_id="dev-a")
+    vacuum = hass.states.get
+    now = {"map": selected}
+    hass.states = types.SimpleNamespace(get=lambda e: (
+        types.SimpleNamespace(state=now["map"], attributes={"options": ["Ground", "Upstairs"]})
+        if e == "select.rocky_selected_map" else vacuum(e)))
+    return now
+
+
+def test_a_docked_robot_on_another_map_is_not_put_at_this_floor_s_dock(tmp_path):
+    from sextant import ws
+    hass, calls, tasks = _hass_with_robot(tmp_path, "docked")
+    _select_map(hass, "Upstairs")
+    layout = st.get_layout(hass)
+    run(sextant._robot_cycle(hass, layout))
+    assert _row() is None and calls == [] and tasks == []
+    assert ws._robot_public(hass, "vacuum.rocky", layout["robots"]["vacuum.rocky"])["other_map"] == "Upstairs"
+
+
+def test_a_robot_on_the_lined_up_map_is_placed_as_before(tmp_path):
+    from sextant import ws
+    hass, _calls, _tasks = _hass_with_robot(tmp_path, "docked")
+    _select_map(hass, "Ground")
+    layout = st.get_layout(hass)
+    run(sextant._robot_cycle(hass, layout))
+    assert _row()["cords"] == [100.0, 100.0]
+    assert ws._robot_public(hass, "vacuum.rocky", layout["robots"]["vacuum.rocky"])["other_map"] is None
+
+
+def test_a_cleaning_robot_on_another_map_is_not_asked_or_placed(tmp_path):
+    hass, calls, tasks = _hass_with_robot(tmp_path, "cleaning", position=(7000.0, 2000.0))
+    _select_map(hass, "Upstairs")
+    run(sextant._robot_cycle(hass, st.get_layout(hass)))
+    assert tasks == [] and calls == [] and _row() is None
+
+
+def test_a_read_that_lands_after_the_map_changed_is_dropped_whole(tmp_path):
+    hass, _calls, tasks = _hass_with_robot(tmp_path, "cleaning", position=(7000.0, 2000.0))
+    now = _select_map(hass, "Ground")
+    drawn = _trail_coordinator("DUID-A", _trail_map([(6000.0, 2000.0), (7000.0, 2000.0)], (7000.0, 2000.0)))
+    hass.config_entries = types.SimpleNamespace(async_entries=lambda domain: (
+        [types.SimpleNamespace(runtime_data={"a": drawn})] if domain == "roborock" else []))
+    layout = st.get_layout(hass)
+    run(sextant._robot_cycle(hass, layout))
+    now["map"] = "Upstairs"
+    run(tasks.pop())
+    assert _row() is None, "these millimetres may be the other map's"
+    assert not sextant._robot_state["vacuum.rocky"].get("trail_d"), "and so may the trail that came with them"
+    now["map"] = "Ground"
+    run(sextant._robot_cycle(hass, layout))
+    assert _row() is None, "back before a pass saw the other map: the dropped read is still not shown"
+
+
+def test_a_position_from_before_the_other_map_is_not_shown_again_on_return(tmp_path):
+    hass, _calls, tasks = _hass_with_robot(tmp_path, "cleaning", position=(7000.0, 2000.0))
+    now = _select_map(hass, "Ground")
+    layout = st.get_layout(hass)
+    run(sextant._robot_cycle(hass, layout))
+    run(tasks.pop())
+    assert _row()["cords"] == [700.0, 200.0]
+    now["map"] = "Upstairs"
+    run(sextant._robot_cycle(hass, layout))
+    assert _row() is None, "known to be on another floor: its row goes now, not at the position timeout"
+    now["map"] = "Ground"
+    run(sextant._robot_cycle(hass, layout))
+    assert _row() is None, "it is somewhere else by now: wait for a fresh read"
+
+
+def test_a_docked_robot_leaves_the_plan_when_its_map_changes(tmp_path):
+    hass, _calls, _tasks = _hass_with_robot(tmp_path, "docked")
+    now = _select_map(hass, "Ground")
+    layout = st.get_layout(hass)
+    run(sextant._robot_cycle(hass, layout))
+    assert _row()["cords"] == [100.0, 100.0]
+    now["map"] = "Upstairs"
+    run(sextant._robot_cycle(hass, layout))
+    assert _row() is None, "the dock it is on now is another floor's"
+
+
+def test_lining_up_records_which_map_it_was(tmp_path):
+    from sextant import ws
+    hass = make_hass(tmp_path)
+    run(st.save_layout(hass, {"floor": [{"name": "G", "scale": 100.0, "receivers": [], "subzones": [], "zones": [
+        box("Kitchen", 0, 0, 400, 400), box("Office", 600, 0, 1000, 400)]}]}))
+    rooms = [{"name": "Kitchen", "segment_id": 1, "x0": 0, "y0": -4000, "x1": 4000, "y1": 0},
+             {"name": "Office", "segment_id": 2, "x0": 6000, "y0": -4000, "x1": 10000, "y1": 0}]
+
+    async def async_call(domain, service, data, blocking=False, return_response=False):
+        return {"vacuum.rocky": {"map_flag": 1, "map_name": None, "charger": None, "vacuum": None, "rooms": rooms}}
+
+    hass.services = types.SimpleNamespace(async_call=async_call, has_service=lambda d, s: True)
+    hass.states = types.SimpleNamespace(get=lambda e: None)
+    conn = _Conn()
+    run(ws.ws_robot_align(hass, conn, {"id": 1, "type": "sextant/robot/align", "vacuum": "vacuum.rocky", "floor": "G"}))
+    assert not conn.errors, conn.errors
+    assert st.get_layout(hass)["robots"]["vacuum.rocky"]["map_flag"] == 1

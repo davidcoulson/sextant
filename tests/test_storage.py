@@ -330,3 +330,17 @@ def test_a_write_that_did_not_land_raises_before_the_cache_moves(tmp_path):
     path.write_text(json.dumps({"data": {"floor": [{"name": "New"}]}}))
     run(st.save_layout(hass, {"floor": [{"name": "New"}]}))
     assert st.get_layout(hass) == {"floor": [{"name": "New"}]}
+
+
+def test_any_layout_save_drops_a_setting_that_no_longer_exists(tmp_path):
+    """Codex review: a map edit saved the layout with the old key in it, so it stayed until a tuning save."""
+    import sextant
+    hass = make_hass(tmp_path)
+    run(st.load_layout(hass))
+    assert "zone_cross_secs" in sextant.REMOVED_TUNING
+    run(st.save_layout(hass, {"floor": [], "tuning": {"zone_cross_secs": 4, "zone_circle_exit_secs": 45, "zone_switch_secs": 12}}))
+    assert st.get_layout(hass)["tuning"] == {"zone_switch_secs": 12}
+    run(st.save_layout(hass, {"floor": [], "tuning": {"zone_cross_floor": False}}))
+    assert "tuning" not in st.get_layout(hass)
+    run(st.save_layout(hass, {"floor": [], "tuning": "hand-edited"}))   # not a map: left for async_apply_tuning to drop
+    assert st.get_layout(hass)["tuning"] == "hand-edited"

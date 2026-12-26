@@ -36,6 +36,8 @@ from __future__ import annotations
 import logging
 import time
 
+from . import world
+
 _LOGGER = logging.getLogger(__name__)
 
 # The positioning loop calls in once per tracked device per cycle, and building
@@ -64,6 +66,7 @@ _EMPTY_CACHE = {
     "snapshot_at": 0.0, "snapshot": None, "snapshot_history": False,
     "tracked_at": 0.0, "tracked": None,
     "readings_addr_at": 0.0, "readings_addr": None, "readings_addr_history": False,
+    "held": None,   # monotonic time from which a build stays fresh, while the cycle holds
 }
 
 
@@ -86,11 +89,32 @@ def _cache_for(hass) -> dict | None:
     return cache
 
 
+@world.reads("bermuda.hold")
+def hold(hass, on: bool) -> None:
+    """While on, what was built since the hold began (or within a TTL before) serves every caller whatever its age.
+
+    The positioning cycle holds from its first read to its end, so a cycle
+    builds one snapshot instead of one per half second of cycle (about
+    three). Each build is tens of thousands of objects that live just long
+    enough to reach the collector's oldest generation, and that churn set off
+    Home Assistant's full garbage collections: ~0.35 s stalls of the event
+    loop every ~11 s, 9 of 11 inside this module's builds (measured 2026-12-16).
+    """
+    cache = _cache_for(hass)
+    if cache is not None:
+        cache["held"] = time.monotonic() - _SNAPSHOT_TTL if on else None
+
+
+def _fresh(cache, at, ttl, now) -> bool:
+    held = cache["held"]
+    return now - at <= ttl or (held is not None and at >= held)
+
+
 def async_invalidate_cache(hass) -> None:
     """Drop cached lookups (call after entities are added or removed)."""
     cache = _cache_for(hass)
     if cache is not None:
-        cache.update(_EMPTY_CACHE)
+        cache.update({**_EMPTY_CACHE, "held": cache["held"]})   # a cycle's hold outlives its data
 
 _DISTANCE_TO = "_distance_to_"
 
@@ -128,6 +152,7 @@ def _features(api) -> frozenset:
         return frozenset()
 
 
+@world.reads("bermuda.async_api_available")
 def async_api_available(hass) -> bool:
     """Whether the direct Bermuda API can be used right now."""
     api = _bermuda_api()
@@ -153,6 +178,7 @@ def async_subscribe(hass, callback_) -> object | None:
     return coordinator.async_add_listener(callback_)
 
 
+@world.reads("bermuda.async_get_snapshot_distance_pairs")
 def async_get_snapshot_distance_pairs(hass) -> list[str] | None:
     """
     Synthetic ``sensor.<device>_distance_to_<scanner>`` id strings for every
@@ -186,6 +212,7 @@ def async_get_snapshot_distance_pairs(hass) -> list[str] | None:
     return ids
 
 
+@world.reads("bermuda.async_get_tracked_device_prefixes")
 def async_get_tracked_device_prefixes(hass) -> set[str] | None:
     """
     Current slugs of the devices Bermuda is configured to TRACK.
@@ -238,6 +265,7 @@ def async_get_tracked_device_prefixes(hass) -> set[str] | None:
     return prefixes
 
 
+@world.reads("bermuda.async_get_scanner_ages")
 def async_get_scanner_ages(hass) -> dict[str, float] | None:
     """
     Seconds since each scanner last relayed ANY advert, keyed by scanner slug.
@@ -294,7 +322,7 @@ def _snapshot(hass, include_history=False):
     if (
         cache is not None
         and cache["snapshot"] is not None
-        and now - cache["snapshot_at"] <= _SNAPSHOT_TTL
+        and _fresh(cache, cache["snapshot_at"], _SNAPSHOT_TTL, now)
         and (cache.get("snapshot_history") or not include_history)
     ):
         return cache["snapshot"]
@@ -308,6 +336,10 @@ def _snapshot(hass, include_history=False):
         kwargs["tracked_only"] = True
     if include_history and "rssi_history" in features:
         kwargs["include_history"] = True
+        if "rssi_history_columns" in features:
+            # Two flat tuples per advert, not a list per sample: the per-sample
+            # lists were most of the churn behind HA's full garbage collections.
+            kwargs["history_columns"] = True
     snapshot = api.async_get_advert_snapshot(hass, **kwargs)
     if snapshot is None:
         return None
@@ -322,6 +354,8 @@ def _snapshot(hass, include_history=False):
     if cache is not None:
         cache["snapshot"] = snapshot
         cache["snapshot_at"] = now
+        # What was derived from the old snapshot goes with it.
+        cache["readings"] = cache["readings_addr"] = None
         # A build without the history feature has no better snapshot to give:
         # counting its plain one as asked-for saves a rebuild on every request.
         cache["snapshot_history"] = bool(include_history)
@@ -416,6 +450,33 @@ def _index_snapshot(snapshot):
     return devices
 
 
+# Between the two parts of a readings key in a recording. The first part is a slug Bermuda made (a-z, 0-9 and _), so the
+# first one is where they meet; and JSON escapes it, so the scrubber takes no id to reach from one part into the other.
+_KEY_BREAK = "\n"
+
+
+def _plain_readings(readings):
+    """For a recording: megabytes, so only the keys are touched here and the rest is written off the loop. That needs
+    readings nobody changes once they are returned; the cache hands them out again, so nobody may."""
+    if readings is None:
+        return None
+    return world.Ready({f"{prefix}{_KEY_BREAK}{scanner}": reading for (prefix, scanner), reading in readings.items()}, readings)
+
+
+def _live_readings(_args, recorded):
+    """What _plain_readings was given. A format 1 recording kept the keys and the tuples as they were."""
+    if recorded is None:
+        return None
+    out = {}
+    for key, reading in recorded.items():
+        for column in ("hist_rssi", "hist_stamp"):   # tuples in Bermuda's answer; its older "history" is lists
+            if column in reading:
+                reading[column] = tuple(reading[column])
+        out[tuple(key.split(_KEY_BREAK, 1)) if isinstance(key, str) else key] = reading
+    return out
+
+
+@world.reads("bermuda.async_get_readings", plain=_plain_readings, back=_live_readings)
 def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dict] | None:
     """
     Current distances keyed by ``(device_prefix, scanner_slug)``.
@@ -424,7 +485,9 @@ def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dic
     when the Bermuda build provides them, the path-loss parameters it applied
     (``ref_power``, ``attenuation``, ``rssi_offset``) and - only with
     ``include_history`` - ``history``: the recent raw ``[rssi, stamp]`` samples,
-    newest first. Those let a caller run its own estimator on Bermuda's scale.
+    newest first, or on a Bermuda with ``rssi_history_columns`` the same samples
+    as two aligned tuples, ``hist_rssi`` and ``hist_stamp``. Those let a caller
+    run its own estimator on Bermuda's scale.
 
     ``distance`` is metres always - unlike the entities, which render feet or
     metres per the user's unit settings and which Sextant therefore had to convert.
@@ -440,7 +503,7 @@ def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dic
     if (
         cache is not None
         and cache["readings"] is not None
-        and now - cache["readings_at"] <= _READINGS_TTL
+        and _fresh(cache, cache["readings_at"], _READINGS_TTL, now)
         and (cache.get("readings_history") or not include_history)
     ):
         return cache["readings"]
@@ -465,12 +528,14 @@ def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dic
         for key in ("ref_power", "attenuation", "rssi_offset"):
             if key in scanner:
                 reading[key] = scanner[key]
-        if include_history and "history" in scanner:
-            reading["history"] = scanner["history"]
+        if include_history:
+            for key in ("history", "hist_rssi", "hist_stamp"):
+                if key in scanner:
+                    reading[key] = scanner[key]
         readings[(device_prefix, scanner_slug)] = reading
     if cache is not None:
         cache["readings"] = readings
-        cache["readings_at"] = now
+        cache["readings_at"] = cache["snapshot_at"]   # as old as what it came from
         cache["readings_history"] = bool(include_history)
     return readings
 
@@ -478,6 +543,7 @@ def async_get_readings(hass, include_history=False) -> dict[tuple[str, str], dic
 # --- scanner-to-scanner ranging (fingerprint references) ----------------------
 
 
+@world.reads("bermuda.async_get_scanner_ranging")
 def async_get_scanner_ranging(hass, max_age=None) -> dict | None:
     """
     How every scanner hears every other scanner's own advert (see fingerprint.py).
@@ -517,6 +583,7 @@ def async_get_device_candidates(hass, max_age=None) -> list | None:
     return api.async_get_device_candidates(hass, **kwargs)
 
 
+@world.reads("bermuda.async_get_tracked_devices")
 def async_get_tracked_devices(hass) -> dict | None:
     api = _bermuda_api()
     if api is None or "tracked_devices" not in _features(api):
@@ -607,6 +674,7 @@ async def async_set_tracked_devices(hass, add=(), remove=()) -> list | None:
     return result
 
 
+@world.reads("bermuda.async_get_findmy_accessories")
 def async_get_findmy_accessories(hass) -> list | None:
     api = _mgmt_api()
     return None if api is None else api.async_get_findmy_accessories(hass)
@@ -690,6 +758,7 @@ def async_get_scanner_addresses_by_slug(hass) -> dict[str, str] | None:
 # --- receivers identified by scanner ADDRESS --------------------------------
 
 
+@world.reads("bermuda.async_get_scanner_directory")
 def async_get_scanner_directory(hass) -> dict[str, dict] | None:
     """
     ``{scanner address: {"slug", "name", "unique_id", "address_wifi_mac",
@@ -723,6 +792,7 @@ def async_get_scanner_directory(hass) -> dict[str, dict] | None:
     return out
 
 
+@world.reads("bermuda.async_get_readings_by_address", plain=_plain_readings, back=_live_readings)
 def async_get_readings_by_address(hass, include_history=False) -> dict[tuple[str, str], dict] | None:
     """
     Current distances keyed by ``(device_prefix, scanner_address)``.
@@ -737,7 +807,7 @@ def async_get_readings_by_address(hass, include_history=False) -> dict[tuple[str
     if (
         cache is not None
         and cache.get("readings_addr") is not None
-        and now - cache.get("readings_addr_at", 0.0) <= _READINGS_TTL
+        and _fresh(cache, cache.get("readings_addr_at", 0.0), _READINGS_TTL, now)
         and (cache.get("readings_addr_history") or not include_history)
     ):
         return cache["readings_addr"]
@@ -759,12 +829,14 @@ def async_get_readings_by_address(hass, include_history=False) -> dict[tuple[str
             for key in ("ref_power", "attenuation", "rssi_offset"):
                 if key in scanner:
                     reading[key] = scanner[key]
-            if include_history and "history" in scanner:
-                reading["history"] = scanner["history"]
+            if include_history:
+                for key in ("history", "hist_rssi", "hist_stamp"):
+                    if key in scanner:
+                        reading[key] = scanner[key]
             readings[(prefix, str(address).lower())] = reading
     if cache is not None:
         cache["readings_addr"] = readings
-        cache["readings_addr_at"] = now
+        cache["readings_addr_at"] = cache["snapshot_at"]
         cache["readings_addr_history"] = bool(include_history)
     return readings
 

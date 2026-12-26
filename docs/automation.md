@@ -2,7 +2,7 @@
 
 # Sensors, card, services and API
 
-Each tracked device gets five sensors under its own `<device>`
+Each tracked device gets six sensors under its own `<device>`
 device, nested beneath its Bermuda device:
 
 | Sensor | State |
@@ -11,6 +11,7 @@ device, nested beneath its Bermuda device:
 | `sensor.<device>_sextant_floor` | the elected floor |
 | `sensor.<device>_sextant_room` | the elected room, with hysteresis and the stationary lock |
 | `sensor.<device>_sextant_nearest_room` | the nearest room on that floor, instantaneous |
+| `sensor.<device>_sextant_nearest_proxy` | the name of the placed proxy that reads the device closest (the name Bermuda's Nearest Scanner shows); `unknown` when none hears it. Another proxy takes over only after it has read 20% closer for `nearest_proxy_secs` (120 s) without a break, or at once when the held one is no longer heard |
 | `sensor.<device>_sextant_spot` | the spot inside the room, `unknown` when in none; attribute `room` |
 
 `_sextant_location` is the whole answer in one entity, at the finest
@@ -26,10 +27,10 @@ lookup:
 | `spot` | the spot, or `None` |
 | `floor` | the elected floor |
 | `area_id`, `floor_id` | the linked Home Assistant area and floor, or `None` where unlinked |
-| `presence` | `here` (heard within `stale_after_secs`, 2 min), `quiet` (until `away_after_secs`, 15 min), `away` — on every one of the five sensors |
+| `presence` | `here` (heard within `stale_after_secs`, 2 min), `quiet` (until `away_after_secs`, 15 min), `away` — on every one of the sensors but nearest proxy, which has no attributes |
 | `activity` | on the **room**, **location** and pet sensors of a thing whose collar has motion slots (a Holy-IoT tag set to send another minor while Shake or Fall fires): `still` or `moving` from its latest frames, so a cat at the window reads `still`. A Holy-IoT collar whose slots send major 10770 says which slot fired: minor 1 is `still`, 2 `shake` (Shake) and 3 `fall` (Fall, the fast one); the sensors show it from the last 2 minutes: `fall` once 10% of the collar's cycles heard Fall, `shake` once 25% heard Shake, else `still` (the room election still uses each cycle's own frame); a collar that numbers its slots differently uses another major and gets `still` / `moving`. What it has learned about the collar is kept through restarts; after a code reload a 10770 collar says nothing until its scan response is heard again. Absent for any other tag. Recorded, so it can trigger an automation |
 | `shut_in` | on the **location** sensor only, and only while it holds: `true` while Sextant holds the thing in its room and on that floor because the door shut with it inside, and that door still reads closed. The hold ends as [occupancy](occupancy.md) describes under `door_leave_secs`. Never while it is outside. Kept while it is quiet; dropped when its position is cleared. The cards show "Shut in" |
-| `last_heard` | on the **location** sensor only: when the thing was last heard, ISO 8601 UTC, to within five minutes. While it is the only thing changing it is written every five minutes rather than every cycle, and exactly whenever the state or another attribute changes. Not recorded. The other four sensors write only when what they say changes |
+| `last_heard` | on the **location** sensor only: when the thing was last heard, ISO 8601 UTC, to within five minutes. While it is the only thing changing it is written every five minutes rather than every cycle, and exactly whenever the state or another attribute changes. Not recorded. The other sensors write only when what they say changes |
 | `outside_m`, `rms_m`, `conf`, `n_prox`, `nearest_m` | on the **location** and person sensors: how far beyond the rooms the fix was, the fit's residual and confidence, how many proxies heard it and how near the nearest was. `settled_conf` is `conf` lifted by how long it has stayed in the room, spot moves included (at most half the way to 1, 63 % of that after ten minutes; none while it is only quiet, and none outside), what the Occupancy popup shows as Confidence. They wobble every cycle, so like `last_heard` they are written at once with any other change and otherwise every five minutes. Not recorded |
 
 When the state is a spot, `room` is the room that spot belongs to rather
@@ -392,6 +393,7 @@ file in `config/sextant_maps/`) overrides the floor's plan.
 | `sextant.set_floor_bias_field` | `floor`, `action` (`flat` / `paint` / `clear`), `value`, `area` or `points`, `mode`, `cell_m` | shape a floor's election bias by place; see [bias fields](positioning.md). Returns the field's shape |
 | `sextant.set_tuning` | `settings`, `reset` | any [tuning key](tuning.md#tuning-reference); an unknown key or out-of-range value is refused with the allowed range |
 | `sextant.release` | `thing` (the slug before `_sextant_room`) | let a thing go from a room or floor it is wrongly held in (a stationary lock, or shut in behind a door Sextant never saw open); the next update places it afresh. Each thing's device has a **Release** button (`button.<thing>_sextant_release`) that does the same |
+| `sextant.record_cycles` | `hours` (24), `max_mb` (4096), `stop` | write down what the positioning reads, for a set time; see [recording cycles](tuning.md#recording-cycles) |
 | `sextant.get_map` | `floor` (optional) | returns the plan in metres (rooms with outlines, areas, neighbours, spots and proxies; no-go areas; access points; mmWave) and who and what is where now: every person and pet, and every thing with its room, spot, position and confidence. A floor with no scale yet comes back in pixels. For scripts, templates and an LLM that wants the house as data |
 
 ```yaml

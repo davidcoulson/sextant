@@ -3010,6 +3010,54 @@ def test_a_position_only_proxy_does_not_vote_for_its_floor():
     assert voted[2] == everyone[2]                       # rms_m is still the whole solve's
 
 
+def test_voters_crowded_out_of_the_cap_still_score_the_floor():
+    """Position-only proxies fill the solve's cap; the next voters are scored with the fit, not solved with."""
+    def ring(names_d, vote=True):
+        out = []
+        for i, (name, d) in enumerate(names_d):
+            a = 0.7 * i + (0.0 if vote else 0.3)
+            out.append({"entity_id": name, "cords": {"x": d * SCALE * math.cos(a), "y": d * SCALE * math.sin(a), "r": d * SCALE},
+                        "distance": d, **({} if vote else {"floor_vote": False})})
+        return out
+    lights = ring([(f"light{i}", 3.1 + 0.05 * i) for i in range(7)], vote=False)
+    voters = ring([("near", 2.0), ("v1", 4.0), ("v2", 4.5), ("v3", 5.0), ("far", 20.0)])
+    floor = {"name": "Basement", "scale": SCALE, "receivers": lights + voters}
+    layout = {"floor": [floor], "tuning": {"solver_max_receivers": 8, "solver_max_range": 12.0, "solver_near_always": 3.0}}
+    (cand,) = sextant.extract_candidate_floors([{"entity": "e", "data": layout}], "e")
+    assert [n for n, _m in cand["heard"]] == ["near"] + [f"light{i}" for i in range(7)]   # the cap: one voter of eight
+    assert cand["vote_heard"] == [("v1", 4.0), ("v2", 4.5), ("v3", 5.0)]                 # not the one beyond max range
+    weighted = [(p[0], p[1], p[2], 1.0, p[3]) for p in cand["cords"]]
+    job = {"weighted": weighted, "bounds": None, "min_wr": 1e-3, "stable_hint": None, "scale": SCALE, "zone_polys": [],
+           "fingerprint": None, "no_vote": cand["no_vote"], "heard": cand["heard"], "vote_extra": cand["vote_extra"]}
+    topped = sextant._solve_floor_jobs([job])[0]
+    capped = sextant._solve_floor_jobs([{**job, "vote_extra": []}])[0]
+    assert topped[0] == capped[0] and topped[2] == capped[2]   # same fix, same rms: the solve never saw them
+    assert topped[1] > capped[1] + 0.25                        # four voters' coverage instead of one's
+    # Every kept proxy position-only and more voters than places: exactly the cap's worth, the fit scored on them alone.
+    lights8 = ring([(f"light{i}", 2.0 + 0.05 * i) for i in range(8)], vote=False)
+    nine = ring([(f"v{i}", 4.0 + 0.2 * i) for i in range(9)])
+    nine[2]["quality"] = 0.5
+    nine[2]["cords"]["r"] += 0.5 * SCALE          # a half-weight voter half a metre out
+    lay8 = {"floor": [{"name": "Basement", "scale": SCALE, "receivers": lights8 + nine}], "tuning": layout["tuning"]}
+    (c8,) = sextant.extract_candidate_floors([{"entity": "e", "data": lay8}], "e")
+    assert [n for n, _m in c8["vote_heard"]] == [f"v{i}" for i in range(8)]
+    assert c8["vote_extra"][2][3] == 0.5 and c8["vote_extra"][0][3] == 1.0
+    job8 = {**job, "weighted": [(p[0], p[1], p[2], 1.0, p[3]) for p in c8["cords"]], "no_vote": c8["no_vote"],
+            "heard": c8["heard"], "vote_extra": c8["vote_extra"]}
+    fix8, conf8, _rms, _fp = sextant._solve_floor_jobs([job8])[0]
+    assert conf8 == sextant._score_floor_fit(fix8, c8["vote_extra"], SCALE)[0]
+    # The same proxy listed twice is counted once among the extras, and kept voters are counted per point.
+    dup = [(1.0, (0, 0, 1, 1, 1.0), "l"), (2.0, (0, 0, 2, 2, 1.0), "a"), (2.0, (0, 0, 2, 2, 1.0), "a"),
+           (4.0, (0, 0, 4, 4, 1.0), "b"), (4.0, (0, 0, 4, 4, 1.0), "b"), (5.0, (0, 0, 5, 5, 1.0), "c")]
+    assert sextant._extra_voters(dup, [("l", 1.0), ("a", 2.0), ("a", 2.0)], {"l"}, 3, 12.0)[1] == [("b", 4.0)]
+    # A floor of voters only has nobody crowded out, and no cap means no top-up.
+    for r in floor["receivers"]:
+        r.pop("floor_vote", None)
+    (cand,) = sextant.extract_candidate_floors([{"entity": "e", "data": layout}], "e")
+    assert cand["vote_heard"] == [] and cand["vote_extra"] == []
+    assert sextant._extra_voters([(1.0, (0, 0, 1, 1, 1.0), "a"), (2.0, (0, 0, 2, 2, 1.0), "b")], [("a", 1.0)], {"a"}, 0, 12.0) == ([], [])
+
+
 def test_cross_floor_shadow_borrows_the_floor_below():
     """A basement ceiling light becomes a point on the ground floor's plan, its slant shortened by the storey."""
     frame = {"ok": True, "theta": 0.0, "tx": 0.0, "ty": 0.0, "scale": SCALE}
@@ -3249,6 +3297,158 @@ def test_a_thing_shut_in_leaves_when_the_room_outside_keeps_changing(monkeypatch
     assert _shut_room_walk(monkeypatch, plan) == ["Hall"] * 5   # a cycle back in the room restarts it
 
 
+def _cat_shut_in_walking(monkeypatch, activity, tuning=None):
+    """A cat shut in the Hall at t=10 whose fix is in the Office, back in the Hall one cycle in
+    every 25 (so door_leave_secs never runs out); its collar says ``activity`` throughout."""
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._away_since.clear(), sextant._let_out.clear()
+    sextant._door_out.clear()
+    monkeypatch.setitem(sextant._tag_activity, "socks", activity)
+    layout = {"thing_classes": {"socks": "cat"},
+              "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0, **(tuning or {})}}
+    out = []
+    for i in range(100):
+        t = 10.0 * i
+        here = "Hall" if i < 2 or i % 25 == 0 else "Office"
+        monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples, z=here: {z: 1.0})
+        out.append((t, sextant._elect_zone("socks", "F", here, Point(250, 50), None, _three_rooms(), 100.0, layout,
+                                           now=t, closed={"Hall"} if i else set())[0]))
+    sextant._tag_activity.pop("socks", None)
+    return out
+
+
+def test_a_cat_shut_in_that_walks_about_outside_its_room_is_let_out(monkeypatch):
+    """Socks, 2026-12-19 10:40: placed in Eilee's Room on a 0.03 floor lead three minutes before its
+    door shut, though he was in the Sewing Room below. For 58 minutes his collar shook on and off,
+    the fix read the Catwalk, Master Bedroom, Gillian's and Jack's Rooms by turns and now and then
+    Eilee's Room again, and the Ground Floor outvoted the shut room's floor; each return restarted
+    door_leave_secs. A cat walking about is not shut in a room the evidence keeps leaving."""
+    got = _cat_shut_in_walking(monkeypatch, "shake")
+    assert all(z == "Hall" for t, z in got if t < 600.0)              # not before door_pet_out_secs
+    assert "socks" not in sextant._shut_in
+    assert all(z == "Office" for t, z in got if t >= 700.0 and t % 250.0)   # let out: the Office, except its Hall cycles
+    # A still collar is a cat on Eilee's bed read through the floor: it stays shut in.
+    assert all(z == "Hall" for _t, z in _cat_shut_in_walking(monkeypatch, "still"))
+    assert all(z == "Hall" for _t, z in _cat_shut_in_walking(monkeypatch, None))    # no collar: no evidence
+    assert all(z == "Hall" for _t, z in _cat_shut_in_walking(monkeypatch, "shake", {"door_pet_out_secs": 0.0}))   # 0 is off
+    # Or read inside the room while another floor outvotes the room's floor by the floor margin.
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear(), sextant._door_out.clear()
+    monkeypatch.setitem(sextant._floor_probability, "socks", {"F": 0.35, "G": 0.5})
+    monkeypatch.setitem(sextant._tag_activity, "socks", "shake")
+    monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: {"Hall": 1.0})
+    layout = {"thing_classes": {"socks": "cat"}, "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0}}
+    for i in range(70):
+        sextant._elect_zone("socks", "F", "Hall", Point(250, 50), None, _three_rooms(), 100.0, layout, now=10.0 * i, closed={"Hall"} if i else set())
+        assert ("socks" in sextant._shut_in) == (0 < i < 62)   # first counted on the cycle after the shutting
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear(), sextant._door_out.clear()
+
+
+def test_the_walking_pet_window_must_be_covered_and_belongs_to_one_shutting():
+    """Codex review of PR 427: a window old enough is not a window covered, and a later unseen
+    shutting has the same key as an earlier one."""
+    sextant._door_out.clear()
+    shut = ("F", "Hall", None)
+    out = lambda t, o=True, m=True, secs=600.0, key=shut: sextant._pet_door_out("socks", key, t, o, m, secs)
+    assert not out(0.0, False, False) and not out(10.0, False, False)
+    assert not out(620.0)          # the readings stopped for ten minutes: one outside reading is not ten
+    for t in range(630, 1220, 10):
+        assert not out(float(t))   # covered again only from 620
+    assert out(1220.0)
+    sextant._door_out.clear()
+    for t in range(0, 600, 10):    # 79% outside: not enough
+        out(float(t), o=(t % 50 != 0))
+    assert not out(600.0, o=False)
+    sextant._door_out.clear()
+    for t in range(0, 600, 10):    # outside throughout, but the collar moved only before the window
+        out(float(t), m=(t == 0))
+    assert out(600.0, m=False)     # the move at 0 is still in the window [0, 600]
+    assert not out(610.0, m=False)  # and gone from it now
+    assert not out(620.0, secs=0.0) and "socks" not in sextant._door_out   # 0 is off
+    sextant._door_out.clear()
+
+
+def test_a_pet_in_no_room_or_tied_floors_is_not_outside(monkeypatch):
+    """Codex review of PR 427: a dot in no room ("unknown", a cat by an outside wall) and floors tied
+    under a zero margin are no evidence the pet left; nor is a window kept from a shutting that ended."""
+    for here, probs, tuning in (("unknown", {}, {}), ("Hall", {"F": 0.5, "G": 0.5}, {"floor_switch_margin": 0.0})):
+        sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear(), sextant._door_out.clear()
+        monkeypatch.setitem(sextant._floor_probability, "socks", probs)
+        monkeypatch.setitem(sextant._tag_activity, "socks", "shake")
+        monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: {"Hall": 1.0})
+        layout = {"thing_classes": {"socks": "cat"}, "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, **tuning}}
+        for i in range(80):
+            sextant._elect_zone("socks", "F", here, Point(250, 50), None, _three_rooms(), 100.0, layout, now=10.0 * i,
+                                closed={"Hall"} if i else set())
+        assert "socks" in sextant._shut_in
+    sextant._shut_in.clear()   # the door opened: its window goes with it
+    sextant._elect_zone("socks", "F", "Hall", Point(250, 50), None, _three_rooms(), 100.0, layout, now=900.0, closed=set())
+    assert "socks" not in sextant._door_out
+    sextant._zone_state.clear(), sextant._door_out.clear()
+
+
+def _phone_shut_in_watch_out(monkeypatch, worn=True, read_age=0.0, phone_x=200.0, watch_x=220.0, speed=50.0,
+                             tuning=None, cycles=25, step=10.0, phone_first=False):
+    """David's phone shut in the Office (from the second cycle), its dot at ``phone_x``, his watch's at
+    ``watch_x``, scale 100 px/m; the phone's filter says ``speed`` px/s. The person stage read the watch
+    ``worn`` ``read_age`` s before each cycle. The door's shutting is unseen. Returns the phone's rooms [(t, room)]."""
+    import numpy as np
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._away_since.clear(), sextant._let_out.clear()
+    worn_read = {}
+    monkeypatch.setattr(sextant, "_worn_read", worn_read)
+    layout = {"thing_classes": {"dphone": "phone", "dwatch": "watch"},
+              "thing_owners": {"dphone": "person.d", "dwatch": "person.d"},
+              "tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0,
+                         **(tuning or {})}}
+    room = lambda x: "Kitchen" if x < 100 else "Hall" if x < 400 else "Office"
+    kf = lambda x, v: {"floor": "F", "P": np.diag([1.0, 1.0, 1.0, 1.0]), "x": np.array([x, 50.0, v, 0.0])}
+    out = []
+    for i in range(cycles):
+        t = step * i
+        if worn is not None:
+            worn_read["dwatch"] = (worn, t - read_age)
+        closed = {"Office"} if i else set()
+        x = 450.0 if i == 0 else phone_x
+        watch = lambda: sextant._elect_zone("dwatch", "F", room(watch_x), Point(watch_x, 50), kf(watch_x, 50.0), _three_rooms(), 100.0,
+                                            layout, now=t, closed=closed)
+        if not phone_first:
+            watch()
+        out.append((t, sextant._elect_zone("dphone", "F", room(x), Point(x, 50), kf(x, speed), _three_rooms(), 100.0, layout,
+                                           now=t, closed=closed)[0]))
+        if phone_first:
+            watch()
+    return out
+
+
+def test_a_phone_shut_in_a_room_its_worn_watch_walked_out_of_beside_it_is_let_out(monkeypatch):
+    """David, 2026-12-19 23:42: he took his phone and watch out of the Office and shut its door
+    behind him. The watch was let out as it walked; the phone, read by Office
+    proxies a few times, was not, and with its fix wandering over the Foyer, Butler Pantry, Dining
+    Room and Kitchen no one room led for door_leave_secs. It was held in the Office for 12 minutes,
+    and speaking for the worn watch beside it, showed David there (Shut in) from the Butler Pantry.
+    Beside the worn watch, outside, for DOOR_WITH_WATCH_S: it was carried out."""
+    got = _phone_shut_in_watch_out(monkeypatch)
+    # Shut in from the second cycle (10 s), beside the watch from the third: let out 30 s later, into the Hall at once.
+    assert [z for _t, z in got[:5]] == ["Office"] * 5 and all(z == "Hall" for t, z in got if t >= 50.0)
+    assert "dphone" not in sextant._shut_in and ("F", "Office", None) == sextant._let_out.get("dphone")
+    # At the default 15 s cycle, with its overhead, whichever of the two is placed first.
+    for first in (False, True):
+        got = _phone_shut_in_watch_out(monkeypatch, step=15.1, phone_first=first)
+        assert got[-1][1] == "Hall" and all(z == "Office" for t, z in got if t < 15.1 * 4), first
+    # Left on the desk behind the shut door: its dot does not go with the watch.
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, phone_x=450.0))
+    # Nor does a still phone whose fix has drifted through the wall next to the watch.
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, speed=0.0))
+    # A watch read locked, unknown, or worn only long ago says nothing of where its owner is now.
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, worn=False))
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, worn=None))
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, read_age=600.0))
+    # The watch in the shut room too: both inside.
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, phone_x=390.0, watch_x=410.0))
+    # Apart by more than together_m: not beside it. together_m 0 is off.
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, watch_x=20.0, tuning={"together_m": 1.0}))
+    assert all(z == "Office" for _t, z in _phone_shut_in_watch_out(monkeypatch, tuning={"together_m": 0.0}))
+    sextant._zone_state.clear(), sextant._shut_in.clear(), sextant._let_out.clear()
+
+
 def test_a_thing_shut_in_leaves_when_the_room_outside_alternates_with_a_far_one(monkeypatch):
     """Socks, 2026-12-09 18:50: out of the shut Office, read the Foyer (next door) and the Kitchen
     (far) by turns; each change restarted the clock and she was held in."""
@@ -3285,23 +3485,6 @@ def test_a_thing_shut_in_moves_into_another_shut_room_on_a_long_clear_lead(monke
     got = _shut_room_walk(monkeypatch, [(0.0, hall, {"Hall"}), (10.0, office, both), (200.0, office, both),
                                         (309.0, office, both), (310.0, office, both)])
     assert got == ["Hall"] * 4 + ["Office"]   # door_leave_secs of clear lead, not a blip
-    proxied = lambda t, s, c, p={"Hall"}: (monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: dict(s)),
-                               sextant._elect_zone("meg", "F", None, Point(250, 50), None, _three_rooms(), 100.0,
-                                                   {"tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0,
-                                                               "stationary_secs": 99999.0}},
-                                                   now=t, closed=c, proxied=p)[0])[1]
-    sextant._zone_state.clear(), sextant._shut_in.clear()
-    got = [proxied(0.0, hall, {"Hall"})] + [proxied(10.0 * i, office, both) for i in range(1, 60)]
-    assert got[-1] == "Office"   # a proxy in the room it was shut in hearing it through the wall does not hold it for good
-    # Nor one heard every other cycle: a miss does not restart the lead (David's phone, 2026-12-05 04:07, 104 min).
-    sextant._zone_state.clear(), sextant._shut_in.clear()
-    got = [proxied(0.0, hall, {"Hall"})] + [proxied(10.0 * i, office, both, {"Hall"} if i % 2 else set()) for i in range(1, 60)]
-    assert got[-1] == "Office" and got[40] == "Hall"   # 120 s of the proxies' hold, then door_leave_secs
-    # Misses bridged for the shut Office give an open room's lead no head start (Codex review, PR 367).
-    sextant._zone_state.clear(), sextant._shut_in.clear()
-    got = [proxied(0.0, hall, {"Hall"})] + [proxied(10.0 * i, office, both, {"Hall"} if i % 2 else set()) for i in range(1, 13)]
-    got += [proxied(10.0 * i, {"Kitchen": 1.0}, both) for i in range(13, 51)]
-    assert got[-1] == "Hall"
     cat = {"tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0},
            "thing_classes": {"meg": "cat"}}
     got = _shut_room_walk(monkeypatch, [(0.0, hall, {"Hall"})] + [(10.0 * i, office, both) for i in range(1, 60)], cat)
@@ -3635,36 +3818,6 @@ def test_a_thing_on_a_proxy_outside_just_after_the_door_shut_was_not_shut_in(mon
         table.clear()
 
 
-def test_a_phone_claimed_away_by_the_proxies_just_after_the_door_shut_was_not_shut_in(monkeypatch):
-    """David's watch, 2026-12-05 23:36: shut the Office door from the hall and walked back to the
-    Kitchen; only Kitchen proxies heard it, and the shut-in held it in the Office for 8 minutes."""
-    layout = {"tuning": {"zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0}}
-    monkeypatch.setattr(sextant, "_zone_membership", lambda polys, samples: {"Hall": 1.0})
-    tables = (sextant._shut_in, sextant._let_out, sextant._zone_state)
-
-    def walk(claim_at, heard_until=10.0, dot="Office", inside_until=0.0):
-        for table in tables:
-            table.clear()
-        elect = lambda t, z=dot, **kw: sextant._elect_zone("w", "F", z, Point(250, 50), None, _three_rooms(), 100.0, layout,  # noqa: E731
-                                                           now=t, closed=set(), doors_shut={"Hall": 5.0}, **kw)[0]
-        elect(0.0, proxied={"Hall"})
-        assert elect(10.0, proxied={"Hall"}) == "Hall" and "w" in sextant._shut_in
-        t = 14.0
-        while t < claim_at:   # a cycle every 4 s: heard in the Hall until heard_until, its dot in it until inside_until
-            assert elect(t, "Hall" if t <= inside_until else dot, proxied={"Hall"} if t <= heard_until else set()) == "Hall"
-            t += 4.0
-        return elect(claim_at, claim="Office", proxied=set()), elect(claim_at + 4.0)
-
-    assert walk(42.0) == ("Office", "Office")                    # just shut, unheard in the Hall for 20 s+: let out
-    assert sextant._let_out["w"] == ("F", "Hall", 5.0) and "unheard" not in sextant._zone_state["w"]
-    assert walk(42.0, heard_until=30.0) == ("Hall", "Hall")      # a few missed cycles are a dropout, not a walk
-    assert walk(42.0, dot="Hall") == ("Hall", "Hall")            # its dot is still in the room
-    assert walk(42.0, inside_until=38.0) == ("Hall", "Hall")     # one noisy fix outside is not a walk
-    assert walk(200.0) == ("Hall", "Hall")                       # long after the shutting: a read through the wall
-    for table in tables:
-        table.clear()
-
-
 def test_the_floor_is_held_only_while_still_in_the_shut_room():
     """Codex review: one let out into the hall may take the stairs."""
     sextant._shut_in.clear()
@@ -3975,6 +4128,102 @@ def test_a_parked_thing_leaves_only_when_its_point_moves_well_away():
     assert 670 + sextant.PARK_OUTVOTED_SECS <= first <= 670 + sextant.PARK_OUTVOTED_SECS + 30   # from 670, 2 m over
 
 
+def test_a_tags_own_motion_ends_parking_and_its_stillness_keeps_it():
+    """A bag on a tag with motion slots: carried, it follows the usual rules at once; knocked, it stays;
+    still, no creep takes it out of its room, but a room with no evidence left lets it go."""
+    rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False),
+             ("Foyer", Polygon([(400, 0), (1200, 0), (1200, 400), (400, 400)]), 5.0, False)]
+    lay = {"tuning": {"zone_lock_warmup_secs": 0.0}}
+
+    def parked_bag():
+        sextant._zone_state.clear()
+
+        def elect(px, t, sigma=5.0, **tag):
+            return sextant._elect_zone("e", "F", "Kitchen" if px < 400 else "Foyer", Point(px, 200.0),
+                                       _kf(px, 200.0, sigma_px=sigma), rooms, 100.0, lay, now=float(t), parks=True, **tag)
+        for t in range(0, 65, 5):
+            zone, locked, _speed = elect(300, t)
+        assert (zone, locked) == ("Kitchen", True)
+        return elect
+
+    def left(elect, **tag):
+        return next((t - 65 for t in range(65, 665, 5) if elect(750, t, **tag)[0] == "Foyer"), None)
+    quiet, carried = left(parked_bag()), left(parked_bag(), slot="shake")
+    assert 60 <= quiet <= 70 and carried <= 25                            # no motion slots: as before
+
+    elect = parked_bag()                                                  # a knock, and one stray fix with it
+    assert elect(300, 65, slot="shake")[:2] == ("Kitchen", False)
+    assert elect(750, 70)[0] == "Kitchen"
+    assert all(elect(300, t)[0] == "Kitchen" for t in range(75, 120, 5))
+    assert elect(300, 120)[1]                                             # parked again
+
+    elect = parked_bag()                                                  # its point 3.5 m off, split between the rooms
+    assert {elect(650, t, sigma=400.0, still=True, slot="still")[0] for t in range(65, 665, 5)} == {"Kitchen"}
+    elect = parked_bag()
+    assert "Foyer" in {elect(650, t, sigma=400.0)[0] for t in range(65, 665, 5)}
+    assert sextant.PARK_OUTVOTED_SECS <= left(parked_bag(), still=True, slot="still") <= 600   # no evidence left: let go
+
+
+def _park_replay(beacon, far_px=650, moves=(), **tuning):
+    """The rooms the replay gives a bag parked at 300 px whose point then sits at ``far_px``, on a tag sending
+    ``beacon(moved)`` each cycle: it moved at the start and at ``moves``. Activity, still hold and election are the real ones."""
+    from sextant import replay
+    box = lambda a, b: [{"x": x, "y": y} for x, y in ((a, 0), (b, 0), (b, 400), (a, 400))]
+    lay = {"tuning": {"zone_lock_warmup_secs": 0.0, **tuning}, "thing_classes": {"bag": "bag"},
+           "floor": [{"name": "F", "scale": 100.0, "zones": [{"entity_id": "Kitchen", "cords": box(0, 400)}, {"entity_id": "Foyer", "cords": box(400, 1200)}]}]}
+    sextant._minor_counts.clear()
+    rows = []
+    for t in range(0, 500, 5):
+        px, b = (300 if t < 200 else far_px), beacon(t < 10 or t in moves)
+        rows.append({"t": float(t), "ent": "bag", "floor": "F", "cords": [px, 200], "zone_raw": "Kitchen" if px < 400 else "Foyer",
+                     "anchor": None, "rms_m": 0.1 if t < 200 else 8.0, "speed": 0.0, "beacon": b, "activity": sextant._activity("bag", b)})
+    return [(t, room) for t, _f, room in replay.run(sextant, lay, rows, habits={})["bag"]]
+
+
+def _slot_beacon(moved):
+    minor = 2 if moved else 1
+    return {"seen": [minor], "slots": [[10770, minor]], "holy": True}
+
+
+def _learned_beacon(moved):   # no motion slots: a tag merely heard on two minors, read as still on the usual one
+    minor = 8 if moved else 7
+    return {"seen": [minor], "slots": [[500, minor]]}
+
+
+def test_only_a_motion_slots_still_keeps_a_parked_thing_from_the_distance_release():
+    """Codex review of PR 435: still learned from a tag's changing minors held it too, so a parked
+    thing with no motion slots was no longer let go by park_move_m / park_move_secs."""
+    left = lambda beacon: next((t - 200 for t, room in _park_replay(beacon) if room == "Foyer"), None)
+    learned = left(_learned_beacon)
+    assert sextant._activity("bag", _learned_beacon(False)) == "still"   # it does read as still
+    assert learned is not None and learned >= 60
+    assert left(_slot_beacon) is None
+    assert sextant._slot_says("shake", _slot_beacon(True)) == "shake" and sextant._slot_says("moving", _learned_beacon(True)) is None
+    assert sextant._slot_says("still", None) is None
+
+
+def test_park_move_m_zero_turns_the_motion_unpark_off_too():
+    """Codex review of PR 435: a shake unlocked the room whatever park_move_m was."""
+    rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False)]
+    for park_m, locked in ((0.0, True), (3.0, False)):
+        sextant._zone_state.clear()
+        lay = {"tuning": {"zone_lock_warmup_secs": 0.0, "park_move_m": park_m}}
+        elect = lambda t, **tag: sextant._elect_zone("e", "F", "Kitchen", Point(300, 200), _kf(300, 200, sigma_px=5.0), rooms, 100.0, lay,
+                                                     now=float(t), parks=True, **tag)[1]
+        assert [elect(t) for t in range(0, 65, 5)][-1]
+        assert elect(65, slot="shake") is locked
+
+
+def test_the_nrf54_tags_frame_says_still_moving_and_fast():
+    """The advert rechargeable-tag's firmware sends (home-presence-guide), battery 80 %, any movement peak."""
+    from sextant import tag_battery
+    for slot, kind in ((1, "still"), (2, "shake"), (3, "fall")):
+        for peak in (0, 25, 255):
+            data = {0x4C: bytes.fromhex("0215ca77a60054154c1590000000000000012a12") + bytes([80, slot, peak])}
+            frame = tag_battery.byte_frame(data)
+            assert tag_battery.byte_level(frame) == 80 and tag_battery.SLOTS[tag_battery.byte_slot(frame)] == kind
+
+
 def test_a_thing_is_unattended_with_no_person_on_its_floor():
     from types import SimpleNamespace as NS
     hass = NS(states=NS(get={}.get))
@@ -3997,141 +4246,23 @@ def test_a_thing_is_unattended_with_no_person_on_its_floor():
     assert not alone(unattended_move_secs=0)             # off
 
 
-def test_the_proxies_name_the_room_once_the_distances_show_a_walk():
-    """David's phone, Kitchen peninsula to Butler Pantry: a proxy at 0.6 m in 8 s, the room 57 s later."""
-    K, D, U = ("F", "Kitchen"), ("F", "Den"), ("Up", "Bedroom")
-
-    def run(steps, cur=K, secs=4.0):
-        sextant._cross_state.clear()
-        for t in range(0, 60, 3):   # settled in the Kitchen: its proxy at 1 m, the Den's at 4 m
-            assert sextant._cross_over("e", [(1.0, K), (4.0, D)], cur, secs, float(t)) == (K, False)
-        return [sextant._cross_over("e", heard, cur, secs, 60.0 + 3 * i) for i, heard in enumerate(steps)]
-
-    walk = [(4.0, K), (0.6, D)]
-    assert run([walk] * 3) == [(K, False), (K, False), (D, True)]            # crossed over, held 4 s (two 3 s cycles)
-    assert run([walk, [(1.0, K), (4.0, D)], walk, walk])[-1] == (K, False)         # a lapse starts the clock again
-    # A lead with no walk behind it (both proxies read what they always do) waits out the slow path, and needs twice the score.
-    sextant._cross_state.clear()
-    near = [(1.0, K), (0.5, D)]
-    got = [sextant._cross_over("e", near, K, 4.0, float(t)) for t in range(0, 40, 3)]
-    assert [fired for _room, fired in got].index(True) == 10                 # 30 s
-    assert run([[(4.0, K), (0.6, U)]] * 3)[-1] == (U, True)                  # a room on another floor
-    assert run([walk] * 3, cur=None)[-1] == (D, True)                        # logged only: it follows its own answer
-    run([walk] * 2)
-    assert sextant._cross_over("e", walk, K, 4.0, 90.0) == (K, False)        # unheard for 27 s: the challenge starts again
-
-
-def test_a_claimed_room_moves_at_once_and_the_fix_does_not_take_it_back():
+def test_elect_zone_takes_no_claim():
+    """The cross-over elector is gone: nothing names a room for the election but the fix, the anchor and the doors."""
+    import inspect
+    assert not {"claim", "proxied"} & set(inspect.signature(sextant._elect_zone).parameters)
+    assert not [n for n in ("_cross_over", "_cross_still_hold", "_anchor_carry", "_cross_state", "_anchor_heard") if hasattr(sextant, n)]
+    sextant._zone_state.clear()
+    # Shut in the Kitchen with its dot in the Den, under a stored old setting: the walk-out clock (unheard) used to run here.
     rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False),
              ("Den", Polygon([(400, 0), (800, 0), (800, 400), (400, 400)]), 5.0, False)]
-    lay = {"tuning": {"zone_lock_warmup_secs": 0.0}}
-
-    def elect(px, t, **kw):
-        return sextant._elect_zone("e", "F", "Kitchen" if px < 400 else "Den", Point(px, 200.0), _kf(px, 200.0, sigma_px=20.0),
-                                   rooms, 100.0, lay, now=float(t), **kw)[0]
-    sextant._zone_state.clear()
-    for t in range(0, 65, 5):
-        assert elect(200, t) == "Kitchen"                                    # locked by now
-    assert elect(200, 70, claim="Den", closed={"Den"}) == "Kitchen"          # not through a shut door
-    assert elect(200, 75, claim="Den") == "Den"                              # the fix is still mid-Kitchen
-    for t in range(80, 195, 5):
-        assert elect(200, t, proxied={"Den"}) == "Den"                       # a Den proxy hears it: the fix alone moves nothing ...
-    assert "Kitchen" in [elect(200, t, proxied={"Den"}) for t in range(195, 240, 5)]   # ... for two minutes (a proxy through the wall)
-    assert elect(200, 245, claim="Den", proxied={"Den"}) == "Kitchen"        # the proxies through the wall may not claim it straight back
-    assert elect(200, 360, claim="Den") == "Den"                             # two minutes on, they may
-    # A lead from before a gap in the readings is not a lead held: one fix after it releases nothing.
-    elect(200, 365, proxied={"Den"})
-    assert elect(200, 600, proxied={"Den"}) == "Den"
-    lay["tuning"]["zone_cross_stay_secs"] = 0.0
-    for t in range(605, 800, 5):
-        assert elect(200, t, proxied={"Den"}) == "Den"                       # 0: the proxies hold for good
-    assert "Kitchen" in [elect(200, t) for t in range(400, 520, 5)]          # no proxy of its room heard: the fix decides again
-
-
-def test_a_dot_well_out_of_its_room_for_long_enough_takes_the_dots_room():
-    rooms = [("Kitchen", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False),
-             ("Den", Polygon([(400, 0), (800, 0), (800, 400), (400, 400)]), 5.0, False)]
-
-    def run(secs):
-        lay = {"tuning": {"zone_lock_warmup_secs": 0.0, "zone_circle_exit_secs": secs}, "thing_classes": {"e": "phone"}}
-
-        def elect(px, t, **kw):
-            return sextant._elect_zone("e", "F", "Kitchen" if px < 400 else "Den", Point(px, 200.0), _kf(px, 200.0, sigma_px=20.0),
-                                       rooms, 100.0, lay, now=float(t), proxied={"Den"}, **kw)[0]
-        sextant._zone_state.clear()
-        for t in range(0, 65, 5):
-            assert elect(600, t) == "Den"
-        for t in range(65, 110, 5):
-            assert elect(350, t) == "Den"                          # 0.5 m out: not clear of the wall
-        for t in range(110, 155, 5):
-            assert elect(150, t) == "Den"                          # 2.5 m out, the clock runs ...
-        return elect(150, 155), elect(150, 160, claim="Den")
-
-    assert run(45.0) == ("Kitchen", "Kitchen")                     # ... 45 s: out, and the Den proxy may not claim it back
-    assert run(0.0) == ("Den", "Den")                              # off: the proxies hold it
-    # The dot's room shut: no exit, and a proxy claim for a third room still goes through.
-    rooms.append(("Hall", Polygon([(0, 400), (800, 400), (800, 800), (0, 800)]), 5.0, False))
-    lay = {"tuning": {"zone_lock_warmup_secs": 0.0, "zone_circle_exit_secs": 45.0}, "thing_classes": {"e": "phone"}}
-    elect = lambda px, t, **kw: sextant._elect_zone("e", "F", "Kitchen" if px < 400 else "Den", Point(px, 200.0), _kf(px, 200.0, sigma_px=20.0),
-                                                    rooms, 100.0, lay, now=float(t), proxied={"Den"}, **kw)[0]
-    sextant._zone_state.clear()
-    for t in range(0, 65, 5):
-        elect(600, t)
-    for t in range(65, 115, 5):
-        assert elect(150, t, closed={"Kitchen"}) == "Den"
-    assert elect(150, 115, closed={"Kitchen"}, claim="Hall") == "Hall"
-
-
-def test_a_room_no_proxy_speaks_for_is_not_taken_by_a_steady_neighbour():
-    """Sitting in A, whose only proxy has no floor vote (so is never passed in): B's steady proxy is no walk and no lead."""
-    sextant._cross_state.clear()
-    for i in range(40):
-        got, fired = sextant._cross_over("p", [(3.0, ("F", "B"))], ("F", "A"), 4.0, 1000.0 + 3 * i)
-        assert got == ("F", "A") and not fired
-    # walking up to B's proxy still claims it
-    assert any(sextant._cross_over("p", [(0.5, ("F", "B"))], ("F", "A"), 4.0, 1120.0 + 3 * i)[1] for i in range(3))
-
-
-def test_the_anchor_proxys_last_reading_stands_in_while_it_drops_out():
-    """Michelle's watch on the Great Room lamp: the lamp missing from the readings is no walk to the Kitchen."""
-    rooms = [("Great", Polygon([(0, 0), (400, 0), (400, 400), (0, 400)]), 5.0, False),
-             ("Kitchen", Polygon([(400, 0), (800, 0), (800, 400), (400, 400)]), 5.0, False)]
-    lay = {"floor": [{"name": "F", "receivers": [{"entity_id": "lamp", "cords": {"x": 390.0, "y": 200.0}},
-                                                 {"entity_id": "xiao", "cords": {"x": 600.0, "y": 200.0}}]}]}
-    G, K = ("F", "Great"), ("F", "Kitchen")
-
-    def run(carry, slug="lamp", room="Great", t0=0.0):
-        sextant._cross_state.clear()
-        memo, got = {}, []
-        for i in range(25):
-            t = t0 + 3 * i
-            heard = [("lamp", 0.5), ("xiao", 3.0)] if i < 20 else [("xiao", 1.9)]   # the lamp drops out at 60 s
-            rooms_heard = [(m, G if n == "lamp" else K) for n, m in heard]
-            if carry:
-                rooms_heard += sextant._anchor_carry(memo, "w", slug, heard, "F", rooms, room, lay, t)
-            got.append(sextant._cross_over("w", rooms_heard, G, 4.0, t))
-        return got
-
-    assert any(fired for _r, fired in run(False)[20:])                      # without it: the Kitchen, in 6 s
-    held = run(True)
-    assert not any(fired for _r, fired in held[20:25])                      # 12 s on the lamp's last reading
-    memo = {"w": ("lamp", 0.0, 0.5)}
-    assert sextant._anchor_carry(memo, "w", "lamp", [("xiao", 1.9)], "F", rooms, "Great", lay, 15.0) == [(0.5, G)]
-    assert sextant._anchor_carry(memo, "w", "lamp", [("xiao", 1.9)], "F", rooms, "Great", lay, 16.0) == []      # over CROSS_GAP_S
-    assert sextant._anchor_carry(memo, "w", "lamp", [("xiao", 1.9)], "F", rooms, "Kitchen", lay, 5.0) == []     # not its published room
-    assert sextant._anchor_carry(memo, "w", "xiao", [("lamp", 1.9)], "F", rooms, "Great", lay, 5.0) == []       # another anchor
-    assert sextant._anchor_carry({}, "w", "lamp", [("xiao", 1.9)], "F", rooms, "Great", lay, 5.0, seed=(3.0, 0.4)) == [(0.4, G)]   # adopted last cycle
-    lamp = lay["floor"][0]["receivers"][0]
-    lamp["distance"] = 13.0
-    assert sextant._anchor_carry(memo, "w", "lamp", [("xiao", 1.9)], "F", rooms, "Great", lay, 5.0) == []       # heard, beyond the solve's range cap
-    del lamp["distance"]
-    lamp["cords"] = {}
-    assert sextant._anchor_carry(memo, "w", "lamp", [("xiao", 1.9)], "F", rooms, "Great", lay, 5.0) == []       # unplaced
-    lamp["cords"] = {"x": 390.0, "y": 200.0}
-    lay["floor"][0]["receivers"][0]["near_only_m"] = 1.0
-    assert sextant._anchor_carry(memo, "w", "lamp", [("xiao", 1.9)], "F", rooms, "Great", lay, 5.0) == []       # a near-only proxy: no say
-    sextant._anchor_carry(memo, "w", None, [], "F", rooms, "Great", lay, 5.0)
-    assert memo == {}                                                       # not anchored: forgotten
+    lay = {"tuning": {"zone_cross_secs": 4, "zone_circle_exit_secs": 45.0}, "thing_classes": {"e": "phone"}}
+    sextant._shut_in.clear(), sextant._let_out.clear()
+    for t in range(0, 120, 5):
+        px = 200.0 if t < 20 else 650.0
+        assert sextant._elect_zone("e", "F", "Kitchen" if px < 400 else "Den", Point(px, 200.0), None, rooms, 100.0, lay, now=float(t),
+                                   doors_shut={"Kitchen": 1.0})[0] == "Kitchen"
+    assert sextant._shut_in.pop("e") == ("F", "Kitchen", 1.0)
+    assert not {"stay_out", "stay_left", "unheard", "circle_left", "circle_out"} & set(sextant._zone_state.pop("e"))
 
 
 def test_slot_share_is_the_last_two_minutes_of_framed_cycles():
@@ -4193,6 +4324,43 @@ def test_a_still_watch_keeps_the_floor_its_owners_phone_is_on(monkeypatch):
     assert not holds()
 
 
+def test_a_pet_whose_collar_says_still_keeps_its_floor(monkeypatch):
+    # Meg on the Gingerbread House bed (Catwalk, Second Floor), 2026-12-19 03:14: his collar said still
+    # throughout, and a Ground Floor lead of 0.03 held five minutes put him in the Foyer for 14 minutes.
+    monkeypatch.setattr(sextant, "_collar_run", {})
+    layout = {"tuning": {}}
+    holds = lambda now: sextant._collar_holds_floor(layout, "meg", now)  # noqa: E731
+    assert not holds(0.0)   # a collar never heard says nothing
+    for t in range(0, 124, 4):
+        sextant._collar_seen("meg", "still", float(t))
+    assert not holds(116.0)   # still, but not yet long enough: a walk down the stairs is followed first
+    assert holds(120.0)
+    sextant._collar_seen("meg", None, 124.0)   # a cycle with no frame changes nothing
+    assert holds(124.0)
+    sextant._collar_seen("meg", "shake", 128.0)   # it moved: the floor is elected as before
+    assert not holds(132.0)
+    for t in range(132, 256, 4):
+        sextant._collar_seen("meg", "still", float(t))
+    assert not holds(250.0)
+    assert holds(252.0)
+    sextant._collar_seen("meg", "still", 300.0, age=48.0)   # the cached frame of a packet 48 s old is not a new hearing
+    assert holds(312.0)
+    assert not holds(252.0 + 61.0)   # a collar not heard for a minute says nothing
+    sextant._collar_seen("meg", "still", 400.0)   # heard again: the still run starts over
+    assert not holds(400.0)
+    sextant._collar_seen("meg", "still", 440.0)
+    sextant._collar_seen("meg", "still", 480.0)
+    sextant._collar_seen("meg", "still", 520.0)
+    assert holds(520.0)
+    layout["tuning"]["floor_collar_still_secs"] = 0.0
+    assert not holds(520.0)
+    # Held, a lead under the margin never wins, however long; one over it wins after the dwell.
+    assert sextant._elect_floor({"Ground": 0.53, "Second": 0.47}, "Second", {"Ground", "Second"}, {"floor": "Ground", "led": 0.0},
+                                now=900.0, margin=0.1, shut_in=True)[0] == "Second"
+    assert sextant._elect_floor({"Ground": 0.7, "Second": 0.3}, "Second", {"Ground", "Second"}, {"floor": "Ground", "led": 0.0, "since": 0.0},
+                                now=900.0, switch_secs=60.0, margin=0.1, shut_in=True)[0] == "Ground"
+
+
 def test_a_door_shut_just_before_a_floor_arrival_does_not_keep_the_thing_out(monkeypatch):
     monkeypatch.setitem(sextant._floor_arrived, "e", 1000.0)
     shut = {"Bed": 1000.0 - 242, "Long ago": 1000.0 - 400, "After": 1010.0, "Unseen": False}
@@ -4248,3 +4416,227 @@ def test_an_anchor_is_steady_only_after_anchor_secs_on_one_proxy_without_letting
     assert not sextant._anchor_steady("e", layout, 1000.0)
     assert sextant._anchor_steady("e", layout, 1000.0 + secs)
     sextant._anchor_state.clear()
+
+
+def _columns(history, **kw):
+    """The same reading as Bermuda's flat columns (feature rssi_history_columns)."""
+    r = _reading(None, **kw)
+    del r["history"]
+    r["hist_rssi"] = tuple(h[0] for h in history)
+    r["hist_stamp"] = tuple(h[1] for h in history)
+    return r
+
+
+def test_history_columns_read_as_the_pair_list():
+    hist = [[-65, 100.0], [-67, 99.0], [-63, 98.0], [-90, 97.0], [-65, 96.5], [127, 96.0]]
+    assert sextant._median_distance(_columns(hist), 15.0, 3) == sextant._median_distance(_reading(hist), 15.0, 3)
+    every_second = [[-60, 100.0 - i] for i in range(8)]
+    assert sextant._stale_limit(_columns(every_second), 45.0, 5.0) == sextant._stale_limit(_reading(every_second), 45.0, 5.0) == 10.0
+    assert sextant._median_distance(_columns([]), 15.0, 1) is None
+
+
+def test_history_pairs_tolerate_bad_samples_and_mixed_shapes():
+    bad = _reading([[-65, 100.0], [-66], None, ["x", 99.0], [-64, 98.0], [-65, 97.0]])
+    assert sextant._median_distance(bad, 15.0, 3) == sextant._median_distance(_reading([[-65, 100.0], [-64, 98.0], [-65, 97.0]]), 15.0, 3)
+    mixed = _reading([[-60, 100.0 - i] for i in range(8)])
+    mixed["hist_rssi"], mixed["hist_stamp"] = (), ()          # empty columns: the pair list still counts
+    assert sextant._stale_limit(mixed, 45.0, 5.0) == 10.0
+
+
+def test_trilaterate_results_are_pinned_to_the_bit():
+    """trilaterate's set-up (weights, starts, the hint) feeds the fit the same
+    numbers whatever it is written in: 300 seeded solves, to the last bit. If a
+    change is meant to move the answers, measure it in a replay and re-pin."""
+    import hashlib
+    import random
+
+    rng = random.Random(9)
+    out = []
+    for case in range(300):
+        n = rng.randint(3, 18)
+        tx, ty = rng.uniform(0, 1200), rng.uniform(0, 800)
+        points = []
+        for _ in range(n):
+            x, y = rng.uniform(0, 1200), rng.uniform(0, 800)
+            r = math.hypot(x - tx, y - ty) * rng.lognormvariate(0, 0.3) * (3 if rng.random() < 0.15 else 1)
+            if rng.random() < 0.05:
+                r = 0.0                                     # a slant used up by the mount height
+            point = (x, y, r, rng.choice([0.2, 0.6, 1.0]), r + rng.uniform(0, 80))
+            points.append(point[: 3 + case % 3])            # (x, y, r), with a weight, with a weight radius
+        bounds = (0.0, 0.0, 1200.0, 800.0) if case % 2 else None
+        hint = [None, (tx + 15.0, ty - 15.0), (5000.0, -5000.0)][case % 5 % 3]
+        fix = sextant.trilaterate(points, bounds=bounds, min_weight_radius=30.0 if case % 4 else 1e-3, stable_hint=hint)
+        out.append("None" if fix is None else f"{float(fix[0]).hex()} {float(fix[1]).hex()}")
+    assert hashlib.sha1("\n".join(out).encode()).hexdigest() == PINNED_SOLVES
+
+
+PINNED_SOLVES = "4f6cb520778be80df4ca07e4ee216d55fa5fa7f7"
+
+
+def test_trilaterate_keeps_its_answers_on_degenerate_input():
+    """Input no caller should send still gets the answer numpy's set-up gave it:
+    a division by zero, a negative root, NaN and infinity anywhere."""
+    nan, inf = math.nan, math.inf
+    base = [(0.0, 0.0, 5.0), (10.0, 0.0, 6.0), (5.0, 8.0, 5.5), (2.0, 7.0, 4.0)]
+
+    def swap(i, point):
+        return base[:i] + [point] + base[i + 1:]
+
+    plain = ("0x1.01c432f6f3c0bp+2", "0x1.853e184939be6p+1")
+    cases = [
+        (base, {}, plain),
+        (swap(0, (0.0, 0.0, 0.0)), {"min_weight_radius": 0.0}, None),                # x / 0
+        (swap(0, (0.0, 0.0, 5.0, 1.0, 0.0)), {"min_weight_radius": 0.0}, None),
+        (swap(0, (0.0, 0.0, 5.0, 0.0, 0.0)), {"min_weight_radius": 0.0}, None),      # 0 / 0
+        (swap(1, (10.0, 0.0, 6.0, -1.0)), {}, None),                                 # root of a negative weight
+        (swap(1, (10.0, 0.0, 6.0, nan)), {}, None),
+        (swap(2, (nan, 8.0, 5.5)), {}, None),
+        (swap(2, (5.0, 8.0, nan)), {}, None),
+        (swap(2, (5.0, 8.0, 5.5, 1.0, nan)), {}, None),
+        (swap(2, (inf, 8.0, 5.5)), {}, None),
+        (swap(2, (5.0, 8.0, inf)), {}, None),
+        (base, {"min_weight_radius": nan}, None),
+        (base, {"bounds": (nan, 0.0, 10.0, 10.0)}, None),
+        (base, {"bounds": (0.0, 0.0, nan, 10.0), "stable_hint": (4.0, 4.0)}, None),
+        (base, {"stable_hint": (nan, 4.0)}, plain),                                  # falls back to the usual starts
+        (base, {"stable_hint": (inf, 4.0)}, plain),
+        (base, {"stable_hint": (inf, -inf), "bounds": (0.0, 0.0, 10.0, 10.0)}, ("0x1.01c43f63abb12p+2", "0x1.853e011d931cbp+1")),
+        (base, {"stable_hint": [4, 4]}, ("0x1.01c42b25dab3bp+2", "0x1.853e27336c722p+1")),
+        # Clipped onto a bound, a start is the bound, its zero's sign included (a hint rounds to -0.0).
+        ([(1.0, 5.0, 1.0), (6.0, 5.0, 6.0), (11.0, 5.0, 11.0)], {"stable_hint": (-0.0, 5.0), "bounds": (0.0, 0.0, 12.0, 10.0)},
+         ("0x0.0p+0", "0x1.4000000000000p+2")),
+        ([(3.0, 3.0, 2.0)] * 4, {}, ("0x1.8000000000000p+1", "0x1.8000000000000p+1")),
+        ([(0, 0, 5), (10, 0, 6), (5, 8, 5.5), (2, 7, 4)], {"bounds": (0, 0, 10, 10)}, plain),
+        (base[:2], {}, None),
+    ]
+    import warnings
+
+    for points, kwargs, want in cases:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fix = sextant.trilaterate(points, **kwargs)
+        assert (None if fix is None else tuple(float(v).hex() for v in fix)) == want, (points, kwargs)
+
+
+def _random_history(rng, n):
+    """Newest first with stamps that never rise, as Bermuda keeps it, and a few bad
+    samples: an rssi that is no reading, a stamp that is no number."""
+    stamp, hist = 1000.0, []
+    for _ in range(n):
+        rssi = rng.choice([-rng.uniform(40, 95)] * 8 + [127, 0, None, "x", float("nan")])
+        hist.append([rssi, rng.choice([stamp] * 30 + [None, "x", float("nan")])])
+        stamp -= rng.choice([0.0, 0.25, 0.5, 1.0, 3.0, 12.0])
+    return hist
+
+
+def test_history_columns_match_the_pair_list_on_ordered_histories():
+    """The column shortcuts (stop at the window, gaps without a Python loop) change
+    no answer on a history in Bermuda's order (newest first, stamps never rise). The
+    pair list takes neither shortcut, so it is the yardstick."""
+    import random
+
+    rng = random.Random(11)
+    for n in (0, 1, 2, 3, 4, 16, 96) * 30:
+        hist = _random_history(rng, n)
+        age = rng.choice([0.0, 0.3, 4.0, 14.9, 20.0])
+        cols, pairs = _columns(hist, age=age), _reading(hist, age=age)
+        for window in (0.0, 1.0, 15.0, 60.0):
+            for least in (1, 3):
+                assert sextant._median_distance(cols, window, least) == sextant._median_distance(pairs, window, least)
+        for max_age, factor in ((45.0, 5.0), (45.0, 0.5), (8.0, 5.0), (0, 5.0), (45.0, 0)):
+            assert sextant._stale_limit(cols, max_age, factor) == sextant._stale_limit(pairs, max_age, factor)
+
+
+def test_median_distance_stops_at_the_window_on_columns():
+    """Bermuda keeps 96 samples a pair and a 15 s window holds a handful: the
+    rest are not read."""
+    read = []
+
+    class Counted(tuple):
+        def __iter__(self):
+            for value in tuple.__iter__(self):
+                read.append(value)
+                yield value
+
+    hist = [[-60 - i % 5, 100.0 - i] for i in range(96)]
+    cols = _columns(hist)
+    cols["hist_stamp"] = Counted(cols["hist_stamp"])
+    assert sextant._median_distance(cols, 15.0, 3) == sextant._median_distance(_reading(hist), 15.0, 3)
+    assert len(read) == 16      # age 1 s: the 15 samples inside the window, and the first one outside it
+
+
+def test_median_distance_columns_read_past_a_stamp_that_is_no_number():
+    """Only a sample really outside the window ends the walk: a NaN stamp is skipped, as before."""
+    for bad in (float("nan"), None, "x"):
+        hist = [[-60, 100.0], [-61, bad], [-62, 99.0], [-63, 98.0]]
+        assert sextant._median_distance(_columns(hist), 15.0, 3) == sextant._median_distance(_reading(hist), 15.0, 3) is not None
+
+
+def test_stale_limit_columns_fall_back_on_odd_stamps():
+    # Uneven gaps over the floor (5 x 2..5 s), so leaving a stamp out moves the median gap.
+    base = [[-60, stamp] for stamp in (100.0, 98.0, 95.0, 91.0, 86.0, 84.0, 81.0, 77.0)]
+    assert sextant._stale_limit(_columns(base), 45.0, 5.0) == 15.0
+    answers = set()
+    for bad in (None, "x", "97.0", float("nan"), float("inf"), True):
+        for at in (0, 3, 7):
+            hist = [list(h) for h in base]
+            hist[at][1] = bad
+            want = sextant._stale_limit(_reading(hist), 45.0, 5.0)
+            assert sextant._stale_limit(_columns(hist), 45.0, 5.0) == want
+            answers.add(want)
+    assert len(answers) > 2     # the bad stamps did move the answer
+    as_lists = _columns(base)
+    as_lists["hist_rssi"], as_lists["hist_stamp"] = list(as_lists["hist_rssi"]), list(as_lists["hist_stamp"])
+    assert sextant._stale_limit(as_lists, 45.0, 5.0) == sextant._stale_limit(_reading(base), 45.0, 5.0) == 15.0
+    for rssi_n, stamp_n in ((8, 5), (5, 8), (2, 8), (8, 2), (3, 3), (8, 0)):   # uneven columns: the shorter one counts
+        uneven = _columns(base)
+        uneven["hist_rssi"], uneven["hist_stamp"] = uneven["hist_rssi"][:rssi_n], uneven["hist_stamp"][:stamp_n]
+        want = sextant._stale_limit(_reading(base[: min(rssi_n, stamp_n)]), 45.0, 5.0)
+        assert sextant._stale_limit(uneven, 45.0, 5.0) == want
+    assert sextant._stale_limit(_columns([[-60, 100 - 3 * i] for i in range(6)]), 45.0, 5.0) == 15.0   # whole-number stamps
+
+
+def test_stale_limit_is_never_under_the_floor():
+    """update_receiver_radii does not ask for the limit of a reading younger than
+    min(max age, floor), because no limit is lower than that."""
+    import random
+
+    rng = random.Random(5)
+    for n in (0, 1, 2, 3, 5, 16, 96) * 20:
+        hist = _random_history(rng, n)
+        for max_age in (3.0, 10.0, 45.0):
+            for factor in (0.1, 1.0, 5.0, 50.0):
+                for reading in (_columns(hist), _reading(hist), None):
+                    assert sextant._stale_limit(reading, max_age, factor) >= min(max_age, sextant.STALE_FLOOR_SECS)
+
+
+def test_median_distance_matches_numpys_median_and_spread():
+    """The plain-Python median and MAD give numpy's answers to the last bit."""
+    import random
+
+    import numpy as np
+
+    rng = random.Random(7)
+    for n in (1, 2, 3, 6, 7, 20, 21):
+        hist = [[rng.choice([-1, 1]) * 0 - rng.uniform(40, 95), 100.0 - i] for i in range(n)]
+        got = sextant._median_distance(_reading(hist), 60.0, 1)
+        samples = [h[0] for h in hist]
+        med = float(np.median(samples))
+        want = 10.0 ** ((-55.0 - med) / 30.0)
+        quality = min(1.0, n / sextant.MEDIAN_TARGET_SAMPLES)
+        spread = 1.4826 * float(np.median(np.abs(np.asarray(samples) - med)))
+        if spread > sextant.MEDIAN_SPREAD_REF_DB:
+            quality *= sextant.MEDIAN_SPREAD_REF_DB / spread
+        assert got == (want, quality)
+
+
+def test_floor_bounds_use_the_cached_room_box():
+    from shapely.geometry import Polygon
+
+    zones = [("a", Polygon([(0, 0), (100, 0), (100, 50), (0, 50)]), 1.0, False),
+             ("b", Polygon([(120, -10), (200, -10), (200, 40), (120, 40)]), 1.0, True)]
+    weighted = [(50.0, 20.0, 1.0, 1.0, 0.0), (210.0, 60.0, 1.0, 1.0, 0.0)]
+    cached = sextant._FloorZones(zones)
+    assert cached.zone_box == (0.0, -10.0, 200.0, 50.0)
+    assert sextant._floor_bounds(weighted, cached) == sextant._floor_bounds(weighted, zones)
+    assert sextant._floor_bounds(weighted, []) == (34.0, 4.0, 226.0, 76.0)   # proxies only, 10 % margin

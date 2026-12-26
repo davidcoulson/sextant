@@ -24,7 +24,7 @@ person, child or pet they), who it belongs to (a Home Assistant person),
 a colour used everywhere it is drawn, a
 photo framed in a circle that replaces the icon, the height it is carried
 at, a reference-power trim (with Expert on), and its own position estimator. **Untrack** removes it from Bermuda and
-removes its five Sextant sensors and its device with it; a device untracked
+removes its six Sextant sensors and its device with it; a device untracked
 while Home Assistant was down is cleaned up on the next cycle.
 
 Sextant also learns that trim on its own. Every fix compares the ranges the
@@ -184,7 +184,10 @@ does the rest by itself:
   anyone else is matched to them (the card shows it as *learned*, with a
   tick to keep it); one whose name carries a person's first name - the
   controller's "Alex's Phone" - is matched at once (*by name*). Pick from
-  the list to decide for yourself; the choice wins over any match.
+  the list to decide for yourself; the choice wins over any match. The
+  cross removes a tracker, and Sextant stops matching it to anyone - a
+  laptop that is online says nothing about where you are. Pick it from the
+  list to bring it back.
 - **What each access point means.** Sextant learns each access point's
   footprint - the floors and rooms people are in, by BLE, while on it - so a
   wall unit under a bedroom learns to mean both floors. Until it has forty
@@ -230,6 +233,11 @@ dock and is not polled; while out it is asked where it is every
 Home Assistant's `ecovacs.raw_get_positions` action. A failed read keeps the
 last position; Ecovacs positions are accepted only when the response reports
 `invalid: 0`.
+
+A Roborock that keeps a map per floor is placed only while the map it was
+lined up on is the one it has selected. Carried to another floor, it reports
+positions on that floor's map, so Sextant stops placing it and the card says
+which map it is on, until it is back.
 
 This needs the `roborock.get_vacuum_map_rooms` action, which Home Assistant's
 built-in Roborock integration does not have yet; the

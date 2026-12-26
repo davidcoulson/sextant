@@ -1,5 +1,6 @@
 """Websocket commands behind the rebuilt panel (sextant/ws.py)."""
 import asyncio
+import json
 import sys
 import types
 
@@ -61,6 +62,51 @@ def test_layout_get_reports_layout_maps_and_tuning_spec(tmp_path):
     assert result["running_version"] == ws.RUNNING_VERSION
 
 
+# Stands in for a Bermuda device id; a phone's or a watch's is the key that identifies it anywhere.
+_DEVICE_ID = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+
+
+def _layout_with_ids():
+    return {**_layout(), "thing_ids": {"davids_iphone": _DEVICE_ID}, "thing_names": {"davids_iphone": "Phone"}}
+
+
+def test_layout_get_never_sends_the_device_ids(tmp_path):
+    """thing_ids remembers which Bermuda device each thing is. No page reads it, and any signed-in user may
+    ask for the layout, so it stays on the server."""
+    hass = _hass_with_layout(tmp_path, _layout_with_ids())
+    conn = _Conn()
+    run(ws.ws_layout_get(hass, conn, {"id": 1, "type": "sextant/layout/get"}))
+    sent = conn.results[0][1]
+    assert "thing_ids" not in sent["layout"] and _DEVICE_ID not in json.dumps(sent, default=str)
+    assert sent["layout"]["thing_names"] == {"davids_iphone": "Phone"}, "the other thing tables still go"
+    assert st.get_layout(hass)["thing_ids"] == {"davids_iphone": _DEVICE_ID}, "the stored layout keeps them"
+
+
+def test_saving_the_copy_the_panel_was_sent_keeps_the_device_ids(tmp_path):
+    hass = _hass_with_layout(tmp_path, _layout_with_ids())
+    conn = _Conn()
+    run(ws.ws_layout_get(hass, conn, {"id": 1, "type": "sextant/layout/get"}))
+    copy = json.loads(json.dumps(conn.results[0][1]["layout"]))
+    assert "thing_ids" not in copy
+    run(ws.ws_layout_save(hass, conn, {"id": 2, "type": "sextant/layout/save", "layout": copy}))
+    assert not conn.errors, conn.errors
+    assert st.get_layout(hass)["thing_ids"] == {"davids_iphone": _DEVICE_ID}
+
+
+def test_no_command_open_to_every_user_sends_a_device_id(tmp_path):
+    hass = _hass_with_layout(tmp_path, _layout_with_ids())
+    hass.config.components = set()   # the property view looks for the map_tiles integration
+    hass.states.get = lambda entity_id: None
+    fields = {"ws_thing_readings": {"entity": "davids_iphone"}, "ws_proxy_info": {"proxy": "r0"}}
+    open_ = [f for f in ws.COMMANDS if not getattr(f, "_ws_admin", False)]
+    assert len(open_) >= 5
+    for handler in open_:
+        conn = _Conn()
+        run(handler(hass, conn, {"id": 1, "type": "x", **fields.get(handler.__name__, {})}))
+        assert conn.results or conn.errors, handler.__name__
+        assert _DEVICE_ID not in json.dumps([conn.results, conn.errors], default=str), handler.__name__
+
+
 def test_layout_get_gives_each_proxy_its_wifi_mac(tmp_path, monkeypatch):
     """The Edit page's Find box matches a proxy by its Wi-Fi MAC as well as its Bluetooth address."""
     hass = _hass_with_layout(tmp_path, _layout())
@@ -93,6 +139,17 @@ def test_layout_save_clips_each_spot_to_its_one_room(tmp_path):
     assert conn.results[-1][1]["confined"] == ["Couch"]
     xs = {c["x"] for c in st.get_layout(hass)["floor"][0]["subzones"][0]["cords"]}
     assert xs == {300, 400}
+
+
+def test_the_panels_apply_with_a_stored_removed_setting_succeeds(tmp_path):
+    """The Tuning page sends every stored key back (sextant-health.js _saveTuning): one that is no longer a setting too."""
+    hass = _hass_with_layout(tmp_path, _layout())
+    hass.data["sextant"]["layout"]["tuning"] = {"zone_cross_secs": 4, "zone_circle_exit_secs": 45, "zone_switch_secs": 30}   # as an older store holds it
+    conn = _Conn()
+    run(ws.ws_tuning_set(hass, conn, {"id": 4, "type": "sextant/tuning/set", "settings": {"zone_cross_secs": 4, "zone_circle_exit_secs": 45, "zone_switch_secs": 30},
+                                      "reset": True, "keep_maps": True}))
+    assert not conn.errors and conn.results[-1][1]["tuning"] == {"zone_switch_secs": 30}
+    assert st.get_layout(hass)["tuning"] == {"zone_switch_secs": 30}
 
 
 def test_tuning_set_and_thing_tune_write_the_layout(tmp_path):

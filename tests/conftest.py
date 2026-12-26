@@ -8,10 +8,13 @@ unit tests never exercise. We install lightweight fakes for those in
 dependencies (numpy, scipy, shapely) load for real — the positioning and
 geometry maths under test run against the actual libraries.
 """
+import functools
 import json
 import os
 import sys
 import types
+from collections import namedtuple
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -91,7 +94,7 @@ async def _aiofiles_remove(path):
 # loads what was saved. Records save calls so tests can assert async_save is
 # used (never async_delay_save) and that only complete dicts are persisted.
 class _FakeStore:
-    def __init__(self, hass, version, key):
+    def __init__(self, hass, version, key, **_kw):
         self._hass = hass
         self._key = key
         if not hasattr(hass, "_store_backing"):
@@ -141,6 +144,7 @@ class FakeEntityEntry:
 class FakeEntityRegistry:
     def __init__(self):
         self.entities = {}
+        self.states = {}   # entity id -> its state's attributes, for a test that loads and unloads entities
 
     def add(self, entity_id, platform="sextant", unique_id=None, device_id=None):
         self.entities[entity_id] = FakeEntityEntry(entity_id, platform, unique_id, device_id)
@@ -159,6 +163,18 @@ class FakeEntityRegistry:
         if new_entity_id:
             entry.entity_id = new_entity_id
         self.entities[entry.entity_id] = entry
+        return entry
+
+    def async_get_entity_id(self, domain, platform, unique_id):
+        return next((e.entity_id for e in self.entities.values() if e.entity_id.startswith(f"{domain}.")
+                     and (e.platform, e.unique_id) == (platform, unique_id)), None)
+
+    def async_update_entity_platform(self, entity_id, new_platform, *, new_config_entry_id):
+        # A removed entity's state stays as "restored" while its registry entry is there; any other is a loaded one's.
+        if not self.states.get(entity_id, {"restored": True}).get("restored"):
+            raise ValueError("Only entities that haven't been loaded can be migrated")
+        entry = self.entities[entity_id]
+        entry.platform, entry.config_entry_id = new_platform, new_config_entry_id
         return entry
 
 
@@ -210,7 +226,8 @@ def _install_homeassistant_stubs():
     ))
     _module("homeassistant")
     components = _module("homeassistant.components")
-    _module("homeassistant.components.http", HomeAssistantView=object)
+    _module("homeassistant.components.http", HomeAssistantView=object,
+            StaticPathConfig=namedtuple("StaticPathConfig", "url_path path cache_headers", defaults=[True]))
 
     async def _async_register_panel(*a, **k):
         return None
@@ -226,17 +243,20 @@ def _install_homeassistant_stubs():
         "homeassistant.components.frontend",
         async_register_built_in_panel=lambda *a, **k: None,
         async_remove_panel=lambda *a, **k: None,
+        add_extra_js_url=lambda *a, **k: None,
+        remove_extra_js_url=lambda *a, **k: None,
     )
     helpers = _module("homeassistant.helpers")
     # `from homeassistant.helpers.storage import Store` — expose the submodule
     # on its parent (as done for panel_custom above).
     helpers.storage = sys.modules["homeassistant.helpers.storage"]
     _module("homeassistant.helpers.event", async_track_state_change_event=lambda *a, **k: None,
-            async_track_time_interval=lambda *a, **k: (lambda: None))
+            async_track_time_interval=lambda *a, **k: (lambda: None),
+            async_track_time_change=lambda *a, **k: (lambda: None))
     # The repairs registry: {(domain, issue_id): the create call's keywords} in hass.data.
     _module(
         "homeassistant.helpers.issue_registry",
-        IssueSeverity=types.SimpleNamespace(WARNING="warning"),
+        IssueSeverity=types.SimpleNamespace(ERROR="error", WARNING="warning"),
         async_get=lambda hass: types.SimpleNamespace(issues=hass.data.setdefault("issues", {})),
         async_create_issue=lambda hass, domain, issue_id, **k: hass.data.setdefault("issues", {}).__setitem__((domain, issue_id), k),
         async_delete_issue=lambda hass, domain, issue_id: hass.data.setdefault("issues", {}).pop((domain, issue_id), None),
@@ -267,9 +287,19 @@ def _install_homeassistant_stubs():
 
     # websocket_api: the decorators are pass-through, messages are plain dicts
     # a fake connection can record.
+    def _refuse_non_admin(user):
+        # Home Assistant's own check; a call no user is named for passes, as most tests make it.
+        if user is not None and not user.is_admin:
+            raise sys.modules["homeassistant.exceptions"].Unauthorized()
+
     def _require_admin(func):
-        func._ws_admin = True  # tests assert which commands carry the gate
-        return func
+        @functools.wraps(func)
+        def gated(hass, connection, msg):
+            _refuse_non_admin(getattr(connection, "user", None))
+            return func(hass, connection, msg)
+
+        gated._ws_admin = True  # tests assert which commands carry the gate
+        return gated
 
     def _websocket_command(schema):
         def deco(func):
@@ -291,14 +321,20 @@ def _install_homeassistant_stubs():
     def _register_admin_service(hass, domain, service, func, schema=None, supports_response=None, **_kw):
         # Recorded so tests can assert which services carry the admin gate.
         hass.data.setdefault("_admin_services", set()).add(service)
-        hass.services.async_register(domain, service, func, schema=schema)
+        @functools.wraps(func)
+        def gated(call):
+            _refuse_non_admin(getattr(call, "user", None))   # Home Assistant looks it up from call.context
+            return func(call)
+
+        hass.services.async_register(domain, service, gated, schema=schema)
 
     _module("homeassistant.helpers.service", async_register_admin_service=_register_admin_service)
     _module(
         "homeassistant.core", HomeAssistant=object, ServiceCall=object, callback=lambda f: f,
         ServiceResponse=dict, SupportsResponse=types.SimpleNamespace(NONE="none", ONLY="only", OPTIONAL="optional"),
     )
-    _module("homeassistant.exceptions", HomeAssistantError=_translated_error(), Unauthorized=type("Unauthorized", (Exception,), {"__init__": lambda self, **kw: Exception.__init__(self, kw)}))
+    error = _translated_error()
+    _module("homeassistant.exceptions", HomeAssistantError=error, ConfigEntryNotReady=type("ConfigEntryNotReady", (error,), {}), PlatformNotReady=type("PlatformNotReady", (error,), {}), Unauthorized=type("Unauthorized", (Exception,), {"__init__": lambda self, **kw: Exception.__init__(self, kw)}))
     # `from homeassistant.helpers import config_validation as cv` reads the
     # attribute off the parent package (like panel_custom above).
     helpers.config_validation = _module(
@@ -310,17 +346,25 @@ def _install_homeassistant_stubs():
     # the handful of methods the integration uses (entries are plain objects
     # with entity_id / platform / unique_id / device_id).
     _module("homeassistant.helpers.entity_registry",
-            async_get=lambda hass: hass.data.setdefault("_test_entity_registry", FakeEntityRegistry()))
+            async_get=lambda hass: hass.data.setdefault("_test_entity_registry", FakeEntityRegistry()),
+            async_entries_for_device=lambda reg, device_id: [e for e in reg.entities.values() if e.device_id == device_id])
     _module("homeassistant.helpers.device_registry",
             async_get=lambda hass: hass.data.setdefault("_test_device_registry", FakeDeviceRegistry()))
 
     async def _async_get_integration(hass, domain):
         return types.SimpleNamespace(domain=domain, version="9.9.9-test")
 
-    _module("homeassistant.loader", async_get_integration=_async_get_integration)
+    async def _async_get_custom_components(hass):
+        return {}
+
+    _module("homeassistant.loader", async_get_integration=_async_get_integration,
+            async_get_custom_components=_async_get_custom_components,
+            DATA_CUSTOM_COMPONENTS="custom_components", DATA_INTEGRATIONS="integrations")
+    _module("homeassistant.helpers.translation", async_invalidate_translations=lambda hass, integrations: None)
     # Enough of the sensor platform for sensor.py to import (sensor tests
     # exercise the cache/creation logic, never HA's entity machinery).
-    _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {}),  # a class, so RestoreEntity can follow it in an MRO
+    _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {
+                "unique_id": property(lambda self: getattr(self, "_attr_unique_id", None))}),  # a class, so RestoreEntity can follow it in an MRO
             SensorStateClass=types.SimpleNamespace(MEASUREMENT="measurement"),
             SensorDeviceClass=types.SimpleNamespace(BATTERY="battery"))
     _module("homeassistant.components.binary_sensor", BinarySensorEntity=type("BinarySensorEntity", (), {}),
@@ -369,14 +413,16 @@ def _install_homeassistant_stubs():
 
     import enum
     _module("homeassistant.config_entries", ConfigFlow=_FakeConfigFlow, OptionsFlow=_FakeOptionsFlow,
-            AbortFlow=_AbortFlow, HANDLERS={}, ConfigEntryState=enum.Enum("ConfigEntryState", "LOADED NOT_LOADED SETUP_ERROR SETUP_RETRY"))
+            AbortFlow=_AbortFlow, HANDLERS={}, ConfigEntryState=enum.Enum(
+                "ConfigEntryState", "LOADED NOT_LOADED SETUP_ERROR SETUP_RETRY FAILED_UNLOAD MIGRATION_ERROR SETUP_IN_PROGRESS UNLOAD_IN_PROGRESS"),
+            ConfigEntryChange=enum.Enum("ConfigEntryChange", "ADDED REMOVED UPDATED"), SIGNAL_CONFIG_ENTRY_CHANGED="config_entry_changed")
     sys.modules["homeassistant.helpers.event"].async_call_later = lambda *a, **k: None
     sys.modules["homeassistant.helpers.event"].async_track_time_interval = lambda *a, **k: (lambda: None)
     _module("homeassistant.const", UnitOfLength=types.SimpleNamespace(METERS="m"),
             PERCENTAGE="%", EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"),
             EVENT_HOMEASSISTANT_STOP="homeassistant_stop",
             EVENT_HOMEASSISTANT_FINAL_WRITE="homeassistant_final_write")
-    _module("homeassistant.util", slugify=lambda s: s)
+    _module("homeassistant.util", slugify=lambda s: s, dt=_module("homeassistant.util.dt", now=lambda: datetime.now().astimezone()))
     _module("homeassistant.util.unit_conversion", DistanceConverter=_FakeDistanceConverter)
     _module(
         "voluptuous",
@@ -425,3 +471,16 @@ def make_hass(config_dir=None):
 @pytest.fixture
 def hass(tmp_path):
     return make_hass(tmp_path)
+
+
+@pytest.fixture
+def layout_lock(monkeypatch):
+    """A layout lock of the test's own: asyncio ties one that was waited for to that test's event loop."""
+    import asyncio  # noqa: PLC0415
+
+    from sextant import api, calibration, storage  # noqa: PLC0415
+
+    lock = asyncio.Lock()
+    for module in (storage, calibration, api):
+        monkeypatch.setattr(module, "LAYOUT_LOCK", lock)
+    return lock

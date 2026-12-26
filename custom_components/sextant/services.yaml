@@ -425,6 +425,52 @@ reload_code:
     restarting Home Assistant. Reload open Sextant pages afterwards. The
     /api/sextant HTTP endpoints, the config flow and manifest changes
     (version, requirements) still need a restart.
+  fields:
+    integration:
+      name: Integration
+      description: Which one to reload. Leave it out for Sextant itself; an add-on reloads without touching Sextant.
+      required: false
+      selector:
+        select:
+          options:
+            - sextant
+            - sextant_pets_toybox
+            - sextant_calibration
+
+record_cycles:
+  name: Record cycles
+  description: >-
+    Write down everything Sextant's positioning reads, for a set time, so a
+    change can be tried on it later. Reloads Sextant's code from disk to start,
+    so an installed update is loaded too. The files hold where people were: do
+    not share them.
+  fields:
+    hours:
+      name: Hours
+      description: How long to record. It then stops by itself.
+      required: false
+      default: 24
+      selector:
+        number:
+          min: 1
+          max: 72
+          unit_of_measurement: h
+    max_mb:
+      name: Size limit
+      description: Stop early once one recording holds this many megabytes.
+      required: false
+      default: 4096
+      selector:
+        number:
+          min: 16
+          max: 8192
+          unit_of_measurement: MB
+    stop:
+      name: Stop
+      description: End the recording now. The other fields are ignored.
+      required: false
+      selector:
+        boolean:
 
 release:
   name: Release a thing

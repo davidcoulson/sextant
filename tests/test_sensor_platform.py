@@ -5,10 +5,13 @@ appear later through the state bus or Bermuda's coordinator."""
 import asyncio
 import types
 
+import pytest
+
 import sextant  # noqa: F401
 from sextant import sensor as sn
 from sextant import storage as st
-from sextant.const import ACCURACY_ENTITY_ID, GLOBAL_ENTITY_IDS, UNTRACKED_ENTITY_ID
+from sextant import world
+from sextant.const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, GLOBAL_ENTITY_IDS, HOLIDAY_ENTITY_ID, UNTRACKED_ENTITY_ID
 
 from conftest import make_hass
 from homeassistant.helpers import device_registry as dr
@@ -23,7 +26,7 @@ class _States:
     def __init__(self):
         self.states = {}
 
-    def async_all(self):
+    def async_all(self, domain=None):
         return [types.SimpleNamespace(entity_id=e) for e in self.states]
 
     def async_remove(self, entity_id):
@@ -314,6 +317,23 @@ def test_setup_brings_back_a_battery_sensor_made_before_and_drops_an_untracked_o
     assert "sensor.dog_sextant_battery" not in hass.data["sextant_sensors"]
 
 
+@pytest.mark.parametrize("live, replayed", [(True, False), (False, True)])
+def test_a_robot_has_sensors_while_home_assistant_has_the_vacuum_and_a_replay_does_as_recorded(tmp_path, monkeypatch, live, replayed):
+    def setup():
+        hass = _hass(tmp_path, tracked={"cat"})
+        _patch_bermuda(monkeypatch, hass)
+        run(st.save_layout(hass, {"robots": {"vacuum.robo": {"floor": "G", "fit": {"transform": {"scale": 1}}}}}))
+        if live:
+            er.async_get(hass).add("vacuum.robo", platform="roborock")
+        run(sn.async_setup_entry(hass, None, _added()[1]))
+        return "sensor.vacuum_robo_sextant_room" in hass.data["sextant_sensors"]
+    assert setup() is live
+    monkeypatch.setattr(world, "mode", "replay")
+    monkeypatch.setattr(world, "_source", types.SimpleNamespace(
+        answer=lambda i, name, args, default: replayed if (name, args) == ("registry.has", ("vacuum.robo",)) else default))
+    assert setup() is replayed
+
+
 def test_a_list_layout_and_a_deleted_vacuum_do_not_break_robot_sensors(tmp_path, monkeypatch):
     hass = _hass(tmp_path, tracked={"cat"})
     _patch_bermuda(monkeypatch, hass)
@@ -323,3 +343,89 @@ def test_a_list_layout_and_a_deleted_vacuum_do_not_break_robot_sensors(tmp_path,
     assert "sensor.vacuum_gone_sextant_room" not in hass.data["sextant_sensors"], "no sensors for a vacuum HA no longer has"
     st._bucket(hass)["layout"] = [{"floor": []}]            # a legacy list layout
     sn.ensure_sensors_for_entity(hass, "dog", {}, [])        # must not raise
+
+
+def test_the_battery_sensors_made_before_come_back_in_the_registrys_order_and_in_a_replay_as_recorded(tmp_path, monkeypatch):
+    def setup(*things):
+        hass = _hass(tmp_path, tracked={"ann", "cat", "dog"})
+        _patch_bermuda(monkeypatch, hass)
+        for thing in things:
+            er.async_get(hass).add(f"sensor.{thing}_sextant_battery", unique_id=f"sextant_battery_{thing}")
+        added, add = _added()
+        run(sn.async_setup_entry(hass, None, add))
+        return [e.entity_id for e in added if e.entity_id.endswith("_sextant_battery")]
+    made = ["sensor.dog_sextant_battery", "sensor.ann_sextant_battery"]
+    assert setup("dog", "ann") == made
+    asked = []
+    world.record(types.SimpleNamespace(tick=lambda *a: None, read=lambda i, name, args, answer: asked.append((name, args, answer))))
+    try:
+        assert setup("dog", "ann") == made
+        assert [a for a in asked if a[0] == "registry.battery"] == [
+            ("registry.battery", (thing,), entity_id) for thing, entity_id in (("ann", made[1]), ("cat", None), ("dog", made[0]))]
+        world.replay(types.SimpleNamespace(
+            answer=lambda i, name, args, default: "sensor.cat_sextant_battery" if (name, args) == ("registry.battery", ("cat",)) else default))
+        assert setup() == ["sensor.cat_sextant_battery"]
+    finally:
+        world.off()
+
+
+TOYBOX_IDS = {CAT_ACTIVITY_ENTITY_ID, HOLIDAY_ENTITY_ID}
+
+
+def _set_up_with_toybox(tmp_path, monkeypatch, *entries):
+    """The platform set up with these Pets Toybox entries: the ids it made that belong to no thing."""
+    hass = _hass(tmp_path, tracked=set())
+    hass.config_entries = types.SimpleNamespace(async_entries=lambda domain: list(entries) if domain == ADDON_TOYBOX else [])
+    _patch_bermuda(monkeypatch, hass)
+    reg = er.async_get(hass)
+    for entity_id in TOYBOX_IDS:
+        reg.add(entity_id, unique_id=entity_id.removeprefix("sensor."))
+    added, add = _added()
+    run(sn.async_setup_entry(hass, None, add))
+    assert {e.entity_id for e in added} == set(hass.data["sextant_sensors"])
+    assert TOYBOX_IDS <= set(reg.entities)   # the add-on moves these over itself, so the clean-up leaves them
+    return set(hass.data["sextant_sensors"])
+
+
+def test_with_a_toybox_entry_the_core_creates_neither_sensor(tmp_path, monkeypatch):
+    entry = types.SimpleNamespace(entry_id="toybox", disabled_by=None)
+    assert _set_up_with_toybox(tmp_path, monkeypatch, entry) == GLOBAL_ENTITY_IDS - TOYBOX_IDS
+
+
+def test_a_disabled_toybox_entry_still_keeps_the_core_from_making_copies(tmp_path, monkeypatch):
+    entry = types.SimpleNamespace(entry_id="toybox", disabled_by="user")
+    assert _set_up_with_toybox(tmp_path, monkeypatch, entry) == GLOBAL_ENTITY_IDS - TOYBOX_IDS
+
+
+def test_without_a_toybox_entry_the_core_creates_both_sensors(tmp_path, monkeypatch):
+    assert _set_up_with_toybox(tmp_path, monkeypatch) == GLOBAL_ENTITY_IDS
+
+
+@pytest.mark.parametrize("tracked", [set(), {"cat"}])
+def test_a_global_sensor_the_user_renamed_gets_its_id_back_and_keeps_its_registry_entry(tmp_path, monkeypatch, tracked):
+    """Swept instead, the user's name, icon and area for it were gone, and its history with them."""
+    hass = _hass(tmp_path, tracked=tracked)
+    _patch_bermuda(monkeypatch, hass)
+    reg = er.async_get(hass)
+    renamed = {}
+    for fixed in GLOBAL_ENTITY_IDS:
+        entry = reg.add(fixed.replace("sensor.sextant_", "sensor.my_"), unique_id=fixed.removeprefix("sensor."))
+        entry.name, entry.icon, entry.area_id = "Mine", "mdi:cat", "den"
+        renamed[fixed] = entry
+    legacy = reg.add("sensor.gone_sextant_room", unique_id="sextant_room_gone")
+    alike = reg.add("binary_sensor.old", unique_id="sextant_holiday")   # only a sensor is one of the seven
+    added, add = _added()
+    run(sn.async_setup_entry(hass, None, add))
+    for fixed, entry in renamed.items():
+        assert reg.async_get(fixed) is entry and (entry.name, entry.icon, entry.area_id) == ("Mine", "mdi:cat", "den")
+    if tracked:   # with nothing tracked the clean-up does not run
+        assert legacy not in reg.entities.values() and alike not in reg.entities.values()
+
+
+def test_every_global_sensors_unique_id_is_its_fixed_id(tmp_path, monkeypatch):
+    """The clean-up knows them by that."""
+    hass = _hass(tmp_path, tracked=set())
+    _patch_bermuda(monkeypatch, hass)
+    added, add = _added()
+    run(sn.async_setup_entry(hass, None, add))
+    assert {f"sensor.{e.unique_id}" for e in added} == GLOBAL_ENTITY_IDS

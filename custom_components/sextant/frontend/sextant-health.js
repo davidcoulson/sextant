@@ -41,7 +41,7 @@ function tuningHelpLine(key, help, def, imperial) {
 /** Plain labels for the tuning keys, with a one-line meaning; the key itself is shown under the field. */
 // The settings the room election reads (replay.ROOM_KEYS): the ones a replay can try.
 const REPLAY_KEYS = ["zone_switch_secs", "zone_switch_margin", "zone_prob_smoothing", "stationary_speed", "stationary_secs", "zone_lock_warmup_secs",
-  "zone_unlock_margin", "zone_unlock_secs", "far_move_margin", "far_move_secs", "zone_anchor_inset_m", "zone_clear_secs", "zone_clear_inset_m", "zone_agree_secs", "zone_cross_secs", "zone_cross_floor", "zone_cross_stay_secs", "zone_circle_exit_m", "zone_circle_exit_secs", "habit_margin_gain", "motion_settle_secs", "motion_hold_release_m", "motion_hold_release_secs"];
+  "zone_unlock_margin", "zone_unlock_secs", "far_move_margin", "far_move_secs", "zone_anchor_inset_m", "zone_clear_secs", "zone_clear_inset_m", "zone_agree_secs", "habit_margin_gain", "motion_settle_secs", "motion_hold_release_m", "motion_hold_release_secs"];
 const TUNING_LABELS = {
   position_estimator: ["Position estimator", "geometric = trilateration alone; fingerprint = proxy references alone; fused = a blend of both"],
   fingerprint_weight: ["Fingerprint share of the fix", "0 is the trilateration alone, 1 the fingerprint alone"],
@@ -81,12 +81,8 @@ const TUNING_LABELS = {
   zone_clear_secs: ["Clear move after (s)", "a fix wholly and well inside another room for this long moves the room at once, lock or not; 0 turns it off"],
   zone_clear_inset_m: ["Clear move depth (m)", "how far in from that room's walls the fix has to be"],
   park_move_m: ["Parked move distance (m)", "a bag, laptop or case whose room has locked leaves it only when its point stays this far from where it parked; a creep over the room line no longer moves it. 0 turns it off"],
-  zone_cross_secs: ["Proxies move the room after (s)", "a phone or watch takes the room its nearest proxies name once the distances show it walked there, for this long (4 was tested); while a proxy in its room hears it, only this moves it for a while (see the hold below). 0 is off: the answer is only logged"],
-  zone_cross_stay_secs: ["Proxies hold the room for (s)", "while a proxy in its room hears a phone or watch, the fix leading another room moves it only after this long (a proxy just through a wall hears the room next door); 0 holds for good"],
-  zone_circle_exit_m: ["Out of the room by (m)", "a phone or watch whose dot is this far clear of its room's walls for the time below takes the dot's room, past the proxies' hold"],
-  zone_circle_exit_secs: ["Out of the room for (s)", "how long the dot must stay that far out of its room before the room follows it; 0 is off"],
-  zone_cross_floor: ["Proxies move the floor too", "the room the proxies name may be on another floor, and takes the floor with it; off counts the elected floor's proxies only"],
   zone_agree_secs: ["Agreed move after (s)", "a phone or watch changes room once its fix and its nearest proxy have both been in the new room this long; 0 turns it off"],
+  nearest_proxy_secs: ["Nearest proxy sensor holds for (s)", "another proxy takes over the nearest-proxy sensor only after it has read 20% closer this long without a break; 0 turns the hold off"],
   park_move_secs: ["Parked move after (s)", "how long the point must stay that far away before a parked thing changes room"],
   unattended_move_secs: ["Put-down move after (s)", "a bag, laptop or case with no person's phone or watch on its floor changes room only after another room leads this long without a break; 0 turns it off"],
   subzone_switch_secs: ["Spot switch dwell (s)", "a spot change waits this long"],
@@ -100,6 +96,8 @@ const TUNING_LABELS = {
   floor_switch_secs: ["Floor switch dwell (s)", "a challenger floor must lead this long"],
   floor_switch_margin: ["Floor switch margin", "the lead a challenger floor needs before that dwell starts; 0.10 holds a still thing between two near-tied floors"],
   floor_tenure_bonus: ["Tenure bonus", "extra margin an incumbent floor earns at full tenure"],
+  floor_collar_still_secs: ["Still collar keeps its floor (s)", "a pet whose collar has said still this long keeps its floor against a small lead from the proxies of another floor; a clear lead still wins after the dwell; a collar unheard for a minute does not hold; 0 = off"],
+  door_pet_out_secs: ["Walking pet let out of a shut room (s)", "a pet shut in a room is let out once, over this long, its position was out of the room or another floor outvoted the room's on most cycles and its collar moved; a still collar never lets one out; 0 = off"],
   floor_companion_secs: ["Still beside the other device", "a phone or watch still this long keeps its floor against a small lead while its owner's other phone or watch stays there; 0 = off"],
   floor_tenure_full_secs: ["Full tenure after (s)", "tenure is counted up to this"],
   floor_proximity_weight: ["Proximity weight", "how much nearest-proxy proximity scales a floor's score; 0 judges the fit alone"],
@@ -115,7 +113,7 @@ const TUNING_LABELS = {
   gps_stale_secs: ["GPS source stale after (s)", "a person's GPS tracker that has not reported for this long is passed over for the next one"],
   exit_door_secs: ["Outside door opened within (s)", "where a room's outside door has a contact sensor (Edit page), someone quiet there has gone out only if an outside door was open within this long of when they were last heard; 0 = doors not asked"],
   watch_still_secs: ["Watch left behind after (s)", "a watch that had been still this long when its owner's phone went to another room was left behind, and the phone places them; 0 = off"],
-  together_m: ["Phone with watch within (m)", "a phone this close to its owner's worn watch places them instead of the watch, because more proxies hear it; 0 = the worn watch always places them"],
+  together_m: ["Phone with watch within (m)", "a phone this close to its owner's worn watch places them instead of the watch, because more proxies hear it; a phone shut in a room and this close to the worn watch outside it for 30 s is let out; 0 = the worn watch always places them"],
   together_wait_secs: ["Phone left behind after (s)", "a phone further than that from the worn watch for this long was left behind, and the watch places them"],
   together_hold: ["Watch holds the room", "while the phone and the worn watch name neighbouring rooms, the watch's room stands if they were already in it; they move once the two agree"],
   exit_quiet_secs: ["Gone out after (s)", "a person last heard in a room with an outside door reads Outside once quiet this long; 0 = off"],
@@ -1006,16 +1004,16 @@ class SextantHealth extends LitElement {
     const groups = [
       ["Estimator", ["position_estimator", "fingerprint_weight", "fingerprint_floor_weight", "fingerprint_k", "fingerprint_missing_m", "fingerprint_ref_gain", "fingerprint_auto_gain", "fingerprint_marks", "fingerprint_marks_scope", "distance_estimator", "median_window_secs", "median_min_samples", "stale_interval_factor", "range_auto_scale"]],
       ["Solver", ["solver_max_receivers", "solver_max_range", "solver_near_always"]],
-      ["Rooms", ["zone_hysteresis", "zone_prob_smoothing", "zone_switch_margin", "zone_switch_secs", "motion_hold", "motion_settle_secs", "motion_hold_release_m", "motion_hold_release_secs", "far_move_margin", "far_move_secs", "stationary_speed", "stationary_secs", "zone_unlock_margin", "zone_unlock_secs", "zone_lock_warmup_secs", "zone_clear_secs", "zone_clear_inset_m", "zone_agree_secs", "zone_cross_secs", "zone_cross_floor", "zone_cross_stay_secs", "zone_circle_exit_m", "zone_circle_exit_secs", "unattended_move_secs", "park_move_m", "park_move_secs", "outside_margin_m", "outside_secs", "outside_faint_prox", "outside_faint_m", "outside_near_m"]],
+      ["Rooms", ["zone_hysteresis", "zone_prob_smoothing", "zone_switch_margin", "zone_switch_secs", "motion_hold", "motion_settle_secs", "motion_hold_release_m", "motion_hold_release_secs", "far_move_margin", "far_move_secs", "stationary_speed", "stationary_secs", "zone_unlock_margin", "zone_unlock_secs", "zone_lock_warmup_secs", "zone_clear_secs", "zone_clear_inset_m", "zone_agree_secs", "unattended_move_secs", "park_move_m", "park_move_secs", "outside_margin_m", "outside_secs", "outside_faint_prox", "outside_faint_m", "outside_near_m"]],
       ["Spots", ["subzone_switch_secs", "subzone_enter_prob", "subzone_unlock_margin", "subzone_lock_release_m", "spot_proxy_near_m", "spot_proxy_far_m", "spot_proxy_ratio"]],
       ["Near-field anchor", ["anchor_max_m", "anchor_ratio", "anchor_secs", "anchor_release_m", "zone_anchor_inset_m"]],
-      ["Floors", ["floor_switch_secs", "floor_switch_margin", "floor_tenure_bonus", "floor_tenure_full_secs", "floor_companion_secs", "floor_proximity_weight", "floor_proximity_blend", "floor_proximity_k", "floor_proximity_near_m", "wifi_floor_weight", "habit_floor_weight", "habit_floor_min_share"]],
+      ["Floors", ["floor_switch_secs", "floor_switch_margin", "floor_tenure_bonus", "floor_tenure_full_secs", "floor_companion_secs", "floor_collar_still_secs", "floor_proximity_weight", "floor_proximity_blend", "floor_proximity_k", "floor_proximity_near_m", "wifi_floor_weight", "habit_floor_weight", "habit_floor_min_share"]],
       ["People", ["gps_stale_secs", "gps_leave_m", "exit_quiet_secs", "exit_door_secs", "watch_still_secs", "together_m", "together_wait_secs", "together_hold", "wifi_confirm_secs", "person_log_hours"]],
       ["Occupancy", ["room_hold_secs", "room_extended_secs", "room_sleep_hold_secs", "room_extended_hold_secs", "room_force_max_secs", "sleep_start_hour", "sleep_end_hour",
-        "door_hold_max_secs", "door_settle_secs", "door_entry_grace_secs", "door_arrival_secs", "door_leave_secs", "door_floor_margin", "sensor_gone_secs", "sensor_stuck_secs"]],
+        "door_hold_max_secs", "door_settle_secs", "door_entry_grace_secs", "door_arrival_secs", "door_leave_secs", "door_pet_out_secs", "door_floor_margin", "sensor_gone_secs", "sensor_stuck_secs"]],
       ["Robots and mmWave", ["robot_poll_secs", "mmwave_fusion", "mmwave_auto_pins", "mmwave_rooms", "mmwave_pair_m", "mmwave_merge_m", "mmwave_tick_s", "mmwave_verify_s", "mmwave_hold_s"]],
       ["Calibration", ["calibration_target", "correction_close_fade", "correction_fade_near_m", "correction_fade_far_m"]],
-      ["History and display", ["history_hours", "stale_after_secs", "away_after_secs", "restore_state_secs", "election_log_hours"]],
+      ["History and display", ["history_hours", "nearest_proxy_secs", "stale_after_secs", "away_after_secs", "restore_state_secs", "election_log_hours"]],
     ];
     const known = new Set(groups.flatMap((g) => g[1]));
     const rest = Object.keys(spec).filter((k) => !known.has(k));
@@ -1067,6 +1065,7 @@ class SextantHealth extends LitElement {
         ${uiSelect({ label: "Window", value: this._replayHours, options: [1, 3, 6, 12, 24, 48].map((h) => ({ value: h, label: `${h} h` })), onChange: (v) => { this._replayHours = Number(v); }, style: "min-width: 110px" })}
         ${uiButton({ label: this._busy === "replay" ? "Replaying…" : "Replay", kind: "primary", disabled: !!this._busy, onClick: () => this._runReplay() })}
       </div>
+      ${r?.note ? html`<p class="small">${r.note}</p>` : nothing}
       ${r ? html`<div class="wrap"><table>
         <tr><th></th><th class="num">Room switches</th><th class="num">Bounces</th></tr>
         <tr><td>As it is now</td><td class="num">${r.base.switches}</td><td class="num">${r.base.bounces}</td></tr>
