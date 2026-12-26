@@ -48,11 +48,13 @@ class SextantMapCard extends LitElement {
       if (!this._unsub && !retryWait(this._subFailedAt, now)) this._subscribe();
     }
     let fresh = false;
-    if (!this._map) {
+    if (!this._map && this.isConnected !== false) {   // an answer after the card was removed builds no map
       const canvas = this.renderRoot.querySelector("canvas");
       if (canvas) { this._map = new SextantMap(canvas, { fetch: (url) => this.hass.fetchWithAuth(url) }); fresh = true; }
     }
     if (!this._map) return;
+    const admin = this.hass?.user?.is_admin === true;
+    if (!fresh && this._map.isAdmin !== admin) { this._map.isAdmin = admin; this._map.invalidate(); }
     // hass changes many times a second and none of it is drawn but the area
     // icons: repaint the whole map only when something drawn has changed.
     if (fresh || ["_data", "_positions", "_floor", "_config"].some((k) => changed.has(k))) this._push();
@@ -83,6 +85,7 @@ class SextantMapCard extends LitElement {
     const layout = this._data?.layout;
     const floor = (layout?.floor || []).find((f) => f.name === this._floor) || null;
     const url = this._config?.image || this._config?.map_file ? (this._config.image || `/api/sextant/map/${encodeURIComponent(this._config.map_file)}`) : mapUrlFor(this._floor, this._data?.maps, floor?.map_sha);
+    this._map.isAdmin = this.hass?.user?.is_admin === true;
     this._map.setFloor(floor, url);
     this._map.setAreas(this._hass?.areas || this.hass?.areas);
     const stale = layout?.tuning?.stale_after_secs ?? this._data?.tuning_spec?.stale_after_secs?.default ?? 120;

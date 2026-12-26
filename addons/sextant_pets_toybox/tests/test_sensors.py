@@ -11,7 +11,6 @@ from homeassistant.exceptions import PlatformNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.util import dt as dt_util
 from sextant import api
-from sextant import sensor as core_sensor
 from sextant_pets_toybox import sensor
 from sextant_pets_toybox.const import CORE_DEVICE
 
@@ -42,17 +41,18 @@ def _cycle(hass):
         callback()
 
 
-@pytest.mark.parametrize("ours, cores", [(sensor.ToyboxCatActivitySensor, core_sensor.SextantCatActivitySensor),
-                                         (sensor.ToyboxHolidaySensor, core_sensor.SextantHolidaySensor)])
-def test_each_sensor_looks_like_the_core_s(ours, cores):
-    ours, cores = ours(), cores()
-    for field in ("entity_id", "_attr_unique_id", "_attr_name", "_attr_icon", "_attr_should_poll"):
-        assert getattr(ours, field) == getattr(cores, field), field
-    assert ours._attr_native_value is cores.native_value is None
-    assert getattr(ours, "_attr_extra_state_attributes", {}) == cores.extra_state_attributes
+@pytest.mark.parametrize("ours, was", [
+    (sensor.ToyboxCatActivitySensor, ("sensor.sextant_cat_activity", "sextant_cat_activity", "Cat Activity", "mdi:trophy", {"day": [], "week": []})),
+    (sensor.ToyboxHolidaySensor, ("sensor.sextant_holiday", "sextant_holiday", "Holiday", "mdi:party-popper", {}))])
+def test_each_sensor_looks_like_the_core_s_did(ours, was):
+    """The core's own two (removed since): the registry entries the add-on takes over were made for these."""
+    ours = ours()
+    assert (ours.entity_id, ours._attr_unique_id, ours._attr_name, ours._attr_icon) == was[:4]
+    assert ours._attr_should_poll is False and ours._attr_native_value is None
+    assert getattr(ours, "_attr_extra_state_attributes", {}) == was[4]
     # Its own device info would make a second device: the platform sets the core's as device_entry.
     assert getattr(ours, "_attr_device_info", None) is None
-    assert cores._attr_device_info["identifiers"] == {CORE_DEVICE}
+    assert CORE_DEVICE == ("sextant", "sextant_system")
 
 
 def test_the_platform_puts_both_on_the_core_s_device(tmp_path, monkeypatch):
@@ -82,7 +82,8 @@ def test_the_cat_sensor_is_unknown_until_the_first_cycle(tmp_path, monkeypatch):
     assert cats._attr_native_value is None and cats.writes == []
     _cycle(hass)
     assert cats.writes == ["socks"]
-    assert (cats._attr_native_value, cats._attr_extra_state_attributes) == sextant._cat_board(hass, CATS, 1000.0)
+    rows = [{"entity": "socks", "name": "socks", "points": 2.0, "person": None}, {"entity": "meg", "name": "meg", "points": 0, "person": None}]
+    assert (cats._attr_native_value, cats._attr_extra_state_attributes) == ("socks", {"day": rows, "week": rows, "fast_weight": 4})
 
 
 def test_the_cat_sensor_writes_only_when_the_board_changes(tmp_path, monkeypatch):

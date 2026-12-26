@@ -12,6 +12,7 @@ globalThis.requestAnimationFrame = () => 0;
 globalThis.cancelAnimationFrame = () => {};
 globalThis.window = globalThis.window || { devicePixelRatio: 1 };
 const { SextantMap } = await import("../../custom_components/sextant/frontend/sextant-map.js");
+const { radarRoomZone } = await import("../../custom_components/sextant/frontend/sextant-layer-radars.js");
 
 function fakeCanvas() {
   const ctx = new Proxy({}, { get: () => () => ({ addColorStop() {} }), set: () => true });
@@ -69,7 +70,7 @@ test("the wedge's room is the one the backend limits targets to", () => {
     { entity_id: "Hall", cords: rect(0, 500, 1000, 1000) },
     { entity_id: "Void", no_go: true, cords: rect(0, 1000, 1000, 1200) },
   ];
-  const at = (x, y, room) => map._radarRoomZone({ cords: { x, y }, room })?.entity_id ?? null;
+  const at = (x, y, room) => radarRoomZone(map.floor, { cords: { x, y }, room })?.entity_id ?? null;
   assert.equal(at(500, 900), "Hall");
   assert.equal(at(500, 1030), "Hall", "on the wall, 0.3 m outside");
   assert.equal(at(500, 1100), null, "a metre out, and a no-go area is never a room");

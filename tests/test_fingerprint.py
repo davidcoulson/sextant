@@ -140,7 +140,7 @@ def test_full_cycle_fused_mode_publishes_and_places_with_one_receiver(monkeypatc
             d = max(0.3, math.hypot(rx["cords"]["x"] / 100.0 - x_m, rx["cords"]["y"] / 100.0 - y_m))
             rx["distance"] = d
             rx["cords"]["r"] = d * 100.0
-        run(sextant.update_trilateration_and_zone(hass, [{"entity": "e", "data": data}], "e"))
+        run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "e", "data": data}], "e"))
         return next(i for i in sextant.apitricords if i["ent"] == "e")
 
     entry = cycle(2.0, 5.0)
@@ -163,7 +163,7 @@ def test_full_cycle_fused_mode_publishes_and_places_with_one_receiver(monkeypatc
     for other in data["floor"][0]["receivers"][1:]:
         other.pop("distance", None)
         other["cords"].pop("r", None)
-    run(sextant.update_trilateration_and_zone(hass, [{"entity": "e", "data": data}], "e"))
+    run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "e", "data": data}], "e"))
     assert not any(i["ent"] == "e" for i in sextant.apitricords)
 
 

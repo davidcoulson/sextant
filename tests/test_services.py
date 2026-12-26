@@ -1,6 +1,5 @@
 """The sextant.* services (registered by _register_calibration_services) edit
-the layout through the store and turn the calibration layer's refusals into
-service errors."""
+the layout through the store. The five calibration services are Sextant Calibration's (api.register_service)."""
 import asyncio
 import re
 import types
@@ -10,8 +9,10 @@ import pytest
 
 import sextant
 from sextant import storage as st
+from sextant.const import ADDON_SERVICES
 
 from conftest import make_hass
+from test_positioning import _reset_thing_state
 
 
 def run(coro):
@@ -39,10 +40,12 @@ def _receivers(hass):
     return {r["entity_id"]: r for r in st.get_layout(hass)["floor"][0]["receivers"]}
 
 
-def test_every_documented_service_is_registered(tmp_path):
+def test_every_registered_service_is_documented_and_the_calibration_five_wait_for_the_add_on(tmp_path):
     _hass_, handlers = _hass(tmp_path)
     documented = set(re.findall(r"^([a-z_]+):", (Path(sextant.__file__).parent / "services.yaml").read_text(), re.M))
-    assert set(handlers) == documented
+    assert set(handlers) <= documented
+    assert ADDON_SERVICES <= documented and not ADDON_SERVICES & set(handlers)
+    assert documented - set(handlers) == ADDON_SERVICES, "every other one is registered"
 
 
 def test_receiver_heights_are_written_with_a_default_and_range_checked(tmp_path):
@@ -85,16 +88,6 @@ def test_panel_save_keeps_class_windows(tmp_path):
     assert st.get_layout(hass)["tuning"] == {"median_window_class_secs": {"phone": 10.0, "paw": 30.0}, "zone_switch_secs": 45}
     run(sextant.async_apply_tuning(hass, {}, True))  # Restore defaults
     assert "tuning" not in st.get_layout(hass)
-
-
-def test_calibration_refusals_become_service_errors(tmp_path):
-    hass, h = _hass(tmp_path)
-    with pytest.raises(Exception, match="No floor named"):
-        run(h["start_calibration"](_Call(floor="Nope", duration=600)))
-    with pytest.raises(Exception, match="No calibration result"):
-        run(h["apply_corrections"](_Call(floor="F")))
-    run(h["cancel_calibration"](_Call()))  # nothing running: not an error
-    assert run(h["reset_corrections"](_Call(floor="F"))) is None  # nothing to remove: not an error either
 
 
 def _fielded(tmp_path):
@@ -160,6 +153,7 @@ def test_every_service_is_an_admin_service(tmp_path):
 
 
 def test_get_map_answers_with_the_plan_and_the_rows(tmp_path):
+    _reset_thing_state()   # when the phone was last heard is the engine's own, and a test before this one may have heard it
     hass, h = _hass(tmp_path)
     hass.states = types.SimpleNamespace(async_all=lambda domain=None: [], get=lambda _eid: None)
     hass.data["sextant"]["apitricords"] = [{"ent": "phone", "floor": "F", "zone": None, "cords": [10, 20]}]

@@ -17,7 +17,9 @@
 - **Three or more Bluetooth proxies per floor** you want positions on:
   ESPHome `bluetooth_proxy` boards or Shelly Plus/Gen2+ devices. More is
   better; a proxy every three to four metres gives room-level accuracy.
-- For calibration and fingerprint fusion, **each ESPHome proxy should
+- For calibration (the add-on
+  [Sextant Calibration](https://github.com/davidcoulson/sextant-calibration),
+  installed separately) and fingerprint fusion, **each ESPHome proxy should
   advertise an iBeacon** so its siblings can range it (Shelly proxies
   already advertise). One block per proxy, same UUID across the fleet,
   unique `minor`:
@@ -64,7 +66,7 @@ is, and which rooms are occupied. The map card shows the plan and the
 positions on it to anyone who can open the dashboard it is on.
 
 Changing anything needs an administrator. The Edit, Things, Bermuda,
-Proxies, Calibration, Tuning and Advice pages, the pin buttons on Live and
+Proxies, Tuning and Advice pages, the add-on's Calibration page, the pin buttons on Live and
 every `sextant.*` service are for administrators only, and Home Assistant
 refuses them for anyone else. The one exception is a room's
 [force occupied switch](occupancy.md), an ordinary Home Assistant switch

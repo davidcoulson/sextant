@@ -10,11 +10,15 @@ import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from importlib import import_module
 
+import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.service import async_register_admin_service
 
 from . import calibration, world
 from .activity import FAST_WEIGHT
-from .const import ADDON_CALIBRATION, ADDON_COMMANDS, ADDON_SERVICES, CALIBRATING_ENTITY_ID, DOMAIN
+from .const import ADDON_COMMANDS, ADDON_SERVICES, DOMAIN
 from .storage import LAYOUT_LOCK, get_layout, get_layout_for_edit, get_layout_version, load_truth, save_layout
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,6 +31,19 @@ REGISTERED = "sextant_registered"
 # What an add-on may put in a floor's stamp, which goes with the layout to every browser.
 REASON_MAX = 500     # characters of a revert's reason
 SELFTEST_MAX = 4096  # characters of a revert's verdict as JSON; the core's own is under 400
+# What a calibration command or service answers with no handler of Sextant Calibration's.
+NO_CALIBRATION = "Sextant Calibration is not installed, or not running"
+# The fields of each service an add-on may answer: fixed here, as its name is (const.ADDON_SERVICES).
+_SERVICE_SCHEMAS = {
+    "start_calibration": vol.Schema({
+        vol.Required("floor"): cv.string,
+        vol.Optional("duration", default=600): vol.All(vol.Coerce(int), vol.Range(min=60, max=3600)),
+    }),
+    "cancel_calibration": vol.Schema({}),
+    "apply_corrections": vol.Schema({vol.Optional("floor"): cv.string}),
+    "reset_corrections": vol.Schema({vol.Optional("floor"): cv.string}),
+    "set_auto_calibration": vol.Schema({vol.Required("enabled"): cv.boolean}),
+}
 # The keys of the callbacks that failed on their last call, each warned about already.
 _failing = set()
 
@@ -43,11 +60,6 @@ def addon_owns(hass, domain: str) -> bool:
     When that is removed the core reloads itself and makes the sensors again (async_setup_entry)."""
     entries = getattr(getattr(hass, "config_entries", None), "async_entries", None)
     return entries is not None and bool(entries(domain))
-
-
-def calibration_yielded(hass) -> bool:
-    """Whether calibration is Sextant Calibration's, running or not: the core then does none of it."""
-    return addon_owns(hass, ADDON_CALIBRATION)
 
 
 class SextantApi:
@@ -95,21 +107,51 @@ class SextantApi:
 
         ``handler(hass, msg)`` answers the result. A later registration of the name replaces this one, and like
         after_cycle's it stays across a reload of Sextant."""
-        return self._register("commands", ADDON_COMMANDS, name, handler)
+        forget = self._register("commands", ADDON_COMMANDS, name, handler)
+
+        def remove() -> None:   # nothing answered: Home Assistant refuses an unload callback that answers something true
+            forget()
+
+        return remove
 
     def register_service(self, name: str, handler: Callable[[ServiceCall], Awaitable[None]]) -> Callable[[], None]:
-        """The same for a ``sextant.<name>`` service (const.ADDON_SERVICES)."""
-        return self._register("services", ADDON_SERVICES, name, handler)
+        """Make the service ``sextant.<name>`` (const.ADDON_SERVICES) and answer it, until the returned remover is
+        called: the service goes with its last handler. It is for administrators and has the fields the core keeps
+        for it (services.yaml). Like a command's handler it stays across a reload of Sextant."""
+        hass = self._hass
+        before = _registered(hass, "services").get(name)
+        forget = self._register("services", ADDON_SERVICES, name, handler)
 
-    def _register(self, kind: str, allowed: frozenset, name: str, handler: Callable) -> Callable[[], None]:
+        async def answer(call: ServiceCall) -> None:
+            if (current := service(hass, name)) is None:   # taken out by a remover that could not remove the service
+                raise HomeAssistantError(NO_CALIBRATION, translation_domain=DOMAIN, translation_key="calibration_not_running")
+            await current(call)
+
+        try:
+            async_register_admin_service(hass, DOMAIN, name, answer, schema=_SERVICE_SCHEMAS[name])
+        except BaseException:
+            forget()   # no handler without its service
+            if before is not None:   # whose service is still the one there, and whose remover knows this entry
+                _registered(hass, "services")[name] = before
+            raise
+
+        def remove() -> None:
+            if forget():
+                hass.services.async_remove(DOMAIN, name)
+
+        return remove
+
+    def _register(self, kind: str, allowed: frozenset, name: str, handler: Callable) -> Callable[[], bool]:
         if name not in allowed:
             raise ValueError(f"{name} is not one of the {kind} an add-on may answer")
         handlers = _registered(self._hass, kind)
         handlers[name] = entry = (object(), handler)   # its own, as in after_cycle: the same function may come again
 
-        def remove() -> None:
-            if handlers.get(name) is entry:
+        def remove() -> bool:
+            """Whether it was still the one registered, and so was taken out."""
+            if mine := handlers.get(name) is entry:
                 del handlers[name]
+            return mine
 
         return remove
 
@@ -188,7 +230,8 @@ class SextantApi:
 
     async def revert_corrections(self, floor: str, *, reason: str, selftest: dict | None = None,
                                  if_version: int | None = None) -> dict[str, float]:
-        """Take out the factors an automatic run stored on this floor, and keep why with it: what was removed.
+        """Take out the factors of a floor an automatic run last stored on, and keep why with it: what was removed.
+        That is every factor on the floor, one set by hand before that run too: the stamp is the floor's.
 
         A proxy left out of calibration keeps its own. Nothing is removed or written, and the answer is {}, when the
         floor's corrections are not an automatic run's (set by hand since, or taken out already) or the layout is no
@@ -210,7 +253,7 @@ class SextantApi:
 
     async def reset_corrections(self, floor: str) -> int:
         """Remove every correction on this floor, the offsets Sextant wrote into Bermuda too: how many."""
-        return await calibration.reset_corrections(self._hass, None, floor)
+        return await calibration.reset_corrections(self._hass, floor)
 
     async def set_auto_flag(self, enabled: bool) -> None:
         """Store whether calibration runs by itself. It starts and stops nothing."""
@@ -240,31 +283,20 @@ class SextantApi:
     async def release_entities(self, entity_ids) -> None:
         """Unload these of the core's sensors, so an add-on can take them over. Their registry entries stay.
 
-        With the calibrating sensor goes the core's calibration: before it is unloaded the run is ended and its
-        window of samples saved, in the store the add-on reads. A window that was not saved is an error like the rest.
-        Only Sextant Calibration gets it, by having a config entry: without one it is a ValueError, and nothing changes.
+        One the core does not make is nothing to do: the calibrating sensor, which Sextant Calibration asks for.
 
         Each is tried; then the first error is raised. A second call tries the ones that failed again, but Home
         Assistant raises a failed removal's first error on every later call, so that may take a restart."""
-        plain = self._hass.data.get("sextant_sensors") or {}
-        binary = self._hass.data.get("sextant_binary_sensors") or {}
+        sensors = self._hass.data.get("sextant_sensors") or {}
         error = None
         for entity_id in entity_ids:
-            if entity_id == CALIBRATING_ENTITY_ID and not calibration_yielded(self._hass):
-                error = error or ValueError("Sextant Calibration has no config entry: the calibrating sensor and "
-                                            "calibration stay Sextant's, and nothing was changed")
-                continue
-            sensors = binary if entity_id in binary else plain
             entity = sensors.pop(entity_id, None)
             try:
-                if entity_id == CALIBRATING_ENTITY_ID:
-                    await calibration.async_hand_over_calibration(self._hass)
                 # One disabled in the registry was never added to Home Assistant: there is nothing to unload.
                 if getattr(entity, "hass", None) is not None:
                     await entity.async_remove()
             except Exception as err:  # noqa: BLE001 - raised below, once the others have gone
-                if entity is not None:
-                    sensors[entity_id] = entity
+                sensors[entity_id] = entity
                 error = error or err
         if error is not None:
             raise error
@@ -326,7 +358,12 @@ def range_window(hass) -> dict[str, list[float]] | None:
         for pair, ranges in samples.items():
             if not isinstance(pair, str) or isinstance(ranges, str) or not isinstance(ranges, Sequence):
                 raise TypeError("not a text to a sequence")
-            checked[pair] = [_finite(metres, "a range") for metres in ranges]
+            values = list(ranges)
+            # All floats and finite, the usual case, is told in two passes in C: a call for each value held the
+            # event loop for 0.4 s on a house-size window (3000 pairs of 720).
+            if set(map(type, values)) - {float} or not all(map(math.isfinite, values)):
+                values = [_finite(metres, "a range") for metres in values]
+            checked[pair] = values
         _failing.discard(key)
         return checked
     except (Exception, asyncio.CancelledError):  # noqa: BLE001 - as in run_after_cycle

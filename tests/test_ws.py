@@ -4,6 +4,8 @@ import json
 import sys
 import types
 
+import pytest
+
 import sextant
 from sextant import ws
 from sextant import storage as st
@@ -425,6 +427,94 @@ def test_truth_marks_are_recorded_evaluated_listed_applied_and_deleted(tmp_path,
     assert conn.results[-1][1]["removed"] == 1 and sextant._truth_marks == []
 
 
+def test_a_pin_reload_walks_the_samples_off_the_event_loop(tmp_path, monkeypatch):
+    """Reading the pins back and rebuilding their references took most of a second on the loop."""
+    import threading
+    from sextant import storage, truth
+    layout = {"floor": [{"name": "F", "scale": 100.0, "receivers": [{"entity_id": "r0", "address": "aa", "cords": {"x": 0, "y": 0}}]}]}
+    hass = _hass_with_layout(tmp_path, layout)
+    sample = {"t": 1.0, "gain": 1.0, "thing_vec": {"aa": 2.0, "bb": 3.0}, "floors": {}}
+    mark = {"id": 1, "entity": "phone", "floor": "F", "x": 1.0, "y": 1.0, "samples": [sample, sample]}
+    run(storage.save_truth(hass, {"marks": [mark], "next_id": 2}))
+    hass.async_add_executor_job = asyncio.to_thread
+    on_loop = []
+    for mod, name in ((truth, "rebase"), (storage, "rename_thing_keys")):
+        real = getattr(mod, name)
+
+        def spy(*a, _real=real, _name=name):
+            if threading.current_thread() is threading.main_thread():
+                on_loop.append(_name)
+            return _real(*a)
+
+        monkeypatch.setattr(mod, name, spy)
+    conn = _Conn()
+    try:
+        run(ws.ws_truth_keep(hass, conn, {"id": 1, "type": "sextant/truth/keep", "mark_id": 1, "keep": True}))
+        assert not conn.errors, conn.errors
+        refs = sextant._all_mark_refs(sextant.get_layout(hass))   # the next cycle
+        assert [r["slug"] for r in refs] == ["mark:1"] and refs[0]["vector"] == {"aa": 2.0, "bb": 3.0}
+    finally:
+        sextant._set_truth_marks([])
+    assert on_loop == []
+
+
+@pytest.mark.parametrize("error", [ValueError("a bad pin"), asyncio.CancelledError()], ids=["fails", "cancelled"])
+def test_pins_that_were_saved_are_the_ones_used_when_their_rebuild_stops(tmp_path, monkeypatch, error):
+    """The file has the new pins by then: the matcher must not go on with the old ones."""
+    hass = _hass_with_layout(tmp_path, {"floor": [{"name": "F", "scale": 100.0, "receivers": []}]})
+
+    def stop(*_a):
+        raise error
+
+    monkeypatch.setattr(sextant, "_build_mark_refs", stop)
+    try:
+        sextant._set_truth_marks([{"id": 1}, {"id": 2}])
+        with pytest.raises(type(error)):
+            run(sextant._replace_truth_marks(hass, [{"id": 2}]))
+        assert sextant._truth_marks == [{"id": 2}] and sextant._mark_ref_cache["key"] is None
+    finally:
+        sextant._set_truth_marks([])
+
+
+def test_two_reads_of_the_pins_at_once_do_not_share_them(tmp_path, monkeypatch):
+    """Home Assistant's Store hands overlapping loads one object, and the rename and the callers change it."""
+    from sextant import storage
+    hass = _hass_with_layout(tmp_path, {"floor": []})
+    run(storage.save_truth(hass, {"marks": [{"id": 1}], "next_id": 2}))
+    store = storage._truth_store(hass)
+    real, loading = store.async_load, []
+
+    async def shared():
+        if not loading:
+            loading.append(asyncio.ensure_future(real()))
+        data = await loading[0]
+        await asyncio.sleep(0)
+        loading.clear()
+        return data
+
+    monkeypatch.setattr(store, "async_load", shared)
+
+    async def both():
+        return await asyncio.gather(storage.load_truth(hass), storage.load_truth(hass))
+
+    a, b = run(both())
+    assert a == b and a is not b
+
+
+def test_a_start_waits_for_a_pin_change_in_progress(tmp_path, monkeypatch):
+    """Read without the lock, the older pins could replace the ones just saved."""
+    hass = _hass_with_layout(tmp_path, {"floor": []})
+    held = []
+
+    async def load(_hass):
+        held.append(sextant.TRUTH_LOCK.locked())
+        raise ValueError("enough")
+
+    monkeypatch.setattr(sextant, "load_truth", load)
+    run(sextant._start_engine(hass))
+    assert held == [True]
+
+
 def test_every_websocket_handler_is_registered():
     handlers = {name for name in dir(ws) if name.startswith("ws_")}
     registered = {fn.__name__ for fn in ws.COMMANDS}
@@ -530,21 +620,19 @@ def test_advice_reports_rooms_and_unplaced_scanners(tmp_path, monkeypatch):
 
 
 def test_advice_fits_the_noise_from_samples_without_a_calibration_run(tmp_path, monkeypatch):
-    """After a restart with Auto calibration off the samples come back from
-    disk but no run has built its receiver map: the true distances come from
-    the plan, so the noise is still fitted."""
+    """The samples are Sextant Calibration's window, pairs by slug: the true distances come from
+    the plan, so the noise is fitted."""
     import math
     from sextant import bermuda_source
-    from sextant.calibration import get_calibration_state
+    from sextant import api
     pts = {"a": (20, 20), "b": (380, 20), "c": (200, 380), "d": (380, 380)}
     layout = {"floor": [{"name": "F", "scale": 100.0, "subzones": [],
                          "zones": [{"zone_id": "z1", "entity_id": "Hall", "poly": True, "cords": [{"x": 0, "y": 0}, {"x": 400, "y": 0}, {"x": 400, "y": 400}, {"x": 0, "y": 400}]}],
                          "receivers": [{"entity_id": s, "cords": {"x": x, "y": y}} for s, (x, y) in pts.items()]}]}
     hass = _hass_with_layout(tmp_path, layout)
     monkeypatch.setattr(bermuda_source, "async_get_scanner_directory", lambda _h: {})
-    cal = get_calibration_state(hass)
-    assert not cal.get("receivers")
-    cal["samples"] = {f"{t}|{r}": [math.dist(pts[t], pts[r]) / 100 * 1.2] * 10 for t in pts for r in pts if t != r}
+    samples = {f"{t}|{r}": [math.dist(pts[t], pts[r]) / 100 * 1.2] * 10 for t in pts for r in pts if t != r}
+    api._registered(hass, "window")[object()] = lambda: samples
     conn = _Conn()
     run(ws.ws_advice(hass, conn, {"id": 32, "type": "sextant/advice"}))
     assert not conn.errors, conn.errors

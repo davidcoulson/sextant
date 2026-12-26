@@ -9,12 +9,13 @@ import logging
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import ACCURACY_ENTITY_ID, ADDON_TOYBOX, CAT_ACTIVITY_ENTITY_ID, FIT_ATTRIBUTES, GLOBAL_ENTITY_IDS, HABIT_PAUSES_ENTITY_ID, HOLIDAY_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, UNTRACKED_ENTITY_ID  # single source of truth (shared with __init__)
+from .const import ACCURACY_ENTITY_ID, FIT_ATTRIBUTES, GLOBAL_ENTITY_IDS, HABIT_PAUSES_ENTITY_ID, HOUSEHOLD_FLOOR_ENTITY_ID, PEOPLE_HOME_ENTITY_ID, TOYBOX_ENTITY_IDS, UNTRACKED_ENTITY_ID  # single source of truth (shared with __init__)
 from . import bermuda_source, world
-from .api import addon_owns
 from .storage import get_layout
 
 _LOGGER = logging.getLogger(__name__)
+# Never swept from the registry: the core's own global sensors, and the two it once made that are Pets Toybox's to take over.
+_KEPT_ENTITY_IDS = GLOBAL_ENTITY_IDS | TOYBOX_ENTITY_IDS
 
 DOMAIN = "sextant_sensors"
 
@@ -527,36 +528,6 @@ class SextantHabitPausesSensor(SextantPeopleHomeSensor):
         self._attrs = {"pauses": [], "until": None}
 
 
-class SextantCatActivitySensor(SextantPeopleHomeSensor):
-    """The cat that moved most over the last day (sextant/activity.py); ``day`` and ``week`` rank
-    every cat by points: minutes of moving, fast minutes counting ``fast_weight``."""
-
-    _attr_state_class = None
-    _attr_icon = "mdi:trophy"
-
-    def __init__(self):
-        super().__init__()
-        self._attr_name = "Cat Activity"
-        self._attr_unique_id = "sextant_cat_activity"
-        self.entity_id = CAT_ACTIVITY_ENTITY_ID
-        self._attrs = {"day": [], "week": []}
-
-
-class SextantHolidaySensor(SextantPeopleHomeSensor):
-    """new_year (31 December, 1 January), christmas (24-26 December) or none, by the house's day: the
-    cards show their holiday pictures by it."""
-
-    _attr_state_class = None
-    _attr_icon = "mdi:party-popper"
-
-    def __init__(self):
-        super().__init__()
-        self._attr_name = "Holiday"
-        self._attr_unique_id = "sextant_holiday"
-        self.entity_id = HOLIDAY_ENTITY_ID
-        self._attrs = {}
-
-
 class SextantAccuracySensor(SensorEntity):
     # Pushed by the positioning cycle; there is nothing for Home Assistant to poll.
     _attr_should_poll = False
@@ -698,7 +669,9 @@ def cleanup_legacy_sextant_entities(hass):
     stale_entities = [
         entry.entity_id
         for entry in entity_registry.entities.values()
-        if is_legacy_sextant_entity_id(entry.entity_id)
+        # By its id alone it also took another integration's entity, and a kept sensor the user had renamed so.
+        if is_legacy_sextant_entity_id(entry.entity_id) and entry.platform == "sextant"
+        and f"sensor.{entry.unique_id}" not in _KEPT_ENTITY_IDS
     ]
 
     for entity_id in stale_entities:
@@ -713,7 +686,8 @@ def cleanup_legacy_sextant_states(hass):
     legacy_state_ids = [
         entity_id
         for entity_id in world.entity_ids(hass, "sensor", "_sextant_")
-        if is_legacy_sextant_entity_id(entity_id)
+        # One still in the registry is an entry the clean-up above keeps: its state is not ours to remove.
+        if is_legacy_sextant_entity_id(entity_id) and er.async_get(hass).async_get(entity_id) is None
     ]
     for entity_id in legacy_state_ids:
         _LOGGER.info("Removing legacy Sextant state: %s", entity_id)
@@ -736,6 +710,21 @@ def _rename_registry_entities(hass, expected_by_uid, what):
             except ValueError:
                 _LOGGER.info("Removing conflicting Sextant registry entity: %s", entry.entity_id)
                 entity_registry.async_remove(entry.entity_id)
+
+
+def restore_toybox_entity_ids(hass):
+    """Give a renamed registry entry the core once made for one of Pets Toybox's sensors its fixed id back, as every
+    setup did while the core made them: the add-on takes the entry over as it is, and its cards read the fixed ids.
+    Never at another entry's cost: with the fixed id taken it stays renamed."""
+    entity_registry = er.async_get(hass)
+    for fixed in TOYBOX_ENTITY_IDS:
+        entity_id = entity_registry.async_get_entity_id("sensor", "sextant", fixed.removeprefix("sensor."))
+        if entity_id and entity_id != fixed and entity_registry.async_get(fixed) is None:
+            try:
+                entity_registry.async_update_entity(entity_id, new_entity_id=fixed)
+                _LOGGER.info("Sextant entity_id %s is %s again, for Sextant Pets Toybox", entity_id, fixed)
+            except ValueError as err:   # a state of that id without a registry entry
+                _LOGGER.info("%s keeps its id, %s is not free: %s", entity_id, fixed, err)
 
 
 def normalize_sextant_registry_entity_ids(hass, entities):
@@ -788,6 +777,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         hass.data["sextant_sensors"] = {}
 
     cleanup_legacy_sextant_entities(hass)
+    restore_toybox_entity_ids(hass)
     migrate_renamed_sensor_kinds(hass)
 
     from . import robot_vacuums  # noqa: PLC0415 - sensor.py imports this package
@@ -817,14 +807,16 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
             entry.entity_id
             for entry in entity_registry.entities.values()
             if entry.platform == "sextant" and entry.entity_id not in expected_entity_ids
-            and entry.entity_id not in GLOBAL_ENTITY_IDS  # keep the global sensors
-            # One the user renamed: it gets its fixed id back below, with everything set on its registry entry.
-            and not (entry.entity_id.startswith("sensor.") and f"sensor.{entry.unique_id}" in GLOBAL_ENTITY_IDS)
+            and entry.entity_id not in _KEPT_ENTITY_IDS  # keep the global sensors
+            # One the user renamed: a global one gets its fixed id back below, with everything set on its registry entry.
+            and not (entry.entity_id.startswith("sensor.") and f"sensor.{entry.unique_id}" in _KEPT_ENTITY_IDS)
             and not (isinstance(entry.unique_id, str) and (
                 entry.unique_id.startswith(person_prefixes)
                 or (entry.unique_id.startswith(room_prefixes) and entry.entity_id.startswith("binary_sensor."))
                 or (entry.unique_id.startswith(force_prefix) and entry.entity_id.startswith("switch."))
-                or (entry.unique_id.startswith(release_prefix) and entry.entity_id.startswith("button."))))
+                or (entry.unique_id.startswith(release_prefix) and entry.entity_id.startswith("button."))
+                # Once the core's own: Sextant Calibration takes the entry over, with what the user set on it.
+                or (entry.unique_id == "sextant_calibrating" and entry.entity_id.startswith("binary_sensor."))))
         ]
         for entity_id in stale_sextant_ids:
             _LOGGER.info("Removing stale Sextant registry entity: %s", entity_id)
@@ -859,15 +851,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         pauses = SextantHabitPausesSensor()
         hass.data["sextant_sensors"][HABIT_PAUSES_ENTITY_ID] = pauses
         new_sensors.append(pauses)
-    toybox = addon_owns(hass, ADDON_TOYBOX)   # then these two are its to make
-    if not toybox and CAT_ACTIVITY_ENTITY_ID not in hass.data["sextant_sensors"]:
-        cats = SextantCatActivitySensor()
-        hass.data["sextant_sensors"][CAT_ACTIVITY_ENTITY_ID] = cats
-        new_sensors.append(cats)
-    if not toybox and HOLIDAY_ENTITY_ID not in hass.data["sextant_sensors"]:
-        holiday = SextantHolidaySensor()
-        hass.data["sextant_sensors"][HOLIDAY_ENTITY_ID] = holiday
-        new_sensors.append(holiday)
     for entity in entities:
         ensure_sensors_for_entity(hass, entity, hass.data["sextant_sensors"], new_sensors)
     # A battery sensor already made comes back now, with its last level, not at the tag's next advert:

@@ -157,6 +157,9 @@ class FakeEntityRegistry:
         self.entities.pop(entity_id, None)
 
     def async_update_entity(self, entity_id, new_unique_id=None, new_entity_id=None, **_kw):
+        # Taken by an entry, or by a state without one: Home Assistant refuses either.
+        if new_entity_id and new_entity_id != entity_id and (new_entity_id in self.entities or new_entity_id in self.states):
+            raise ValueError("Entity with this ID is already registered")
         entry = self.entities.pop(entity_id)
         if new_unique_id:
             entry.unique_id = new_unique_id
@@ -331,6 +334,7 @@ def _install_homeassistant_stubs():
     _module("homeassistant.helpers.service", async_register_admin_service=_register_admin_service)
     _module(
         "homeassistant.core", HomeAssistant=object, ServiceCall=object, callback=lambda f: f,
+        CoreState=types.SimpleNamespace(starting="STARTING", running="RUNNING"),
         ServiceResponse=dict, SupportsResponse=types.SimpleNamespace(NONE="none", ONLY="only", OPTIONAL="optional"),
     )
     error = _translated_error()
@@ -465,6 +469,11 @@ def make_hass(config_dir=None):
         return func(*args)
 
     hass.async_add_executor_job = _executor
+    # The services made after setup (api.register_service): {(domain, name): handler}. A test with its own replaces it.
+    made = {}
+    hass.services = types.SimpleNamespace(
+        made=made, async_register=lambda domain, name, handler, schema=None, **_kw: made.__setitem__((domain, name), handler),
+        async_remove=lambda domain, name: made.pop((domain, name), None), has_service=lambda domain, name: (domain, name) in made)
     return hass
 
 

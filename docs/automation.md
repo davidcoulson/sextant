@@ -11,7 +11,7 @@ device, nested beneath its Bermuda device:
 | `sensor.<device>_sextant_floor` | the elected floor |
 | `sensor.<device>_sextant_room` | the elected room, with hysteresis and the stationary lock |
 | `sensor.<device>_sextant_nearest_room` | the nearest room on that floor, instantaneous |
-| `sensor.<device>_sextant_nearest_proxy` | the name of the placed proxy that reads the device closest (the name Bermuda's Nearest Scanner shows); `unknown` when none hears it. Another proxy takes over only after it has read 20% closer for `nearest_proxy_secs` (120 s) without a break, or at once when the held one is no longer heard |
+| `sensor.<device>_sextant_nearest_proxy` | the name of the placed proxy that reads the device closest (the name Bermuda's Nearest Scanner shows); `unknown` when none hears it. Another proxy takes over only after it has been the closest for `nearest_proxy_secs` (120 s) without a break, by 20% whenever the held one is heard too; or once the held one has not been heard for that long, or is no longer placed |
 | `sensor.<device>_sextant_spot` | the spot inside the room, `unknown` when in none; attribute `room` |
 
 `_sextant_location` is the whole answer in one entity, at the finest
@@ -290,17 +290,10 @@ held for `room_hold_secs` and are not restored over a restart.
 and `pets_home` the pets, kept apart (a cat may be a person to Home
 Assistant, but not to this count).
 
-`sensor.sextant_cat_activity` names the cat that moved most over the last
-day (`none` before any has), with `day` and `week` ranking every cat (each
-by its person's name) by points: a minute of moving is one point, a minute
-of running about (the collar's fast slot) `fast_weight` (4). Only collars
-that send the motion slots earn points; a cat on an older collar shows 0.
-The points are kept by the hour for a week and survive a restart. Each
-row's `person` is the cat's person entity.
-
-`sensor.sextant_holiday` is `new_year` on 31 December and 1 January,
-`christmas` on 24, 25 and 26 December and `none` otherwise, by the house's
-day. The cat board and where card show their holiday pictures by it.
+`sensor.sextant_cat_activity` (the cat that moved most) and
+`sensor.sextant_holiday` are made by the add-on
+[Sextant Pets Toybox](https://github.com/davidcoulson/sextant-pets-toybox), not by Sextant itself: its README describes
+them.
 
 `sensor.sextant_habit_pauses` counts the habit pauses running
 (`sextant.pause_habits`, for a holiday: see [positioning](positioning.md)),
@@ -364,7 +357,8 @@ file in `config/sextant_maps/`) overrides the floor's plan.
   a few kilobytes a cycle instead of tens.
 - Websocket commands, all request/response: `layout/get`, `layout/save`,
   `receivers`, `scanner_linking`, `beacon_links`, `adjust_zones`,
-  `calibration/status`, `calibration/action`, `history/index`,
+  `calibration/status` and `calibration/action` (answered by the add-on
+  Sextant Calibration; an error without it), `history/index`,
   `history/get`, `history/clear`, `kpi`, `kpi/baselines`,
   `kpi/baseline/save`, `kpi/baseline/delete`, `tuning/set`,
   `thing/tune`, `selftest`, `truth/mark`, `truth/list`,
@@ -379,13 +373,18 @@ file in `config/sextant_maps/`) overrides the floor's plan.
 
 ## Services
 
+The first five exist only while the add-on
+[Sextant Calibration](https://github.com/davidcoulson/sextant-calibration) is installed and
+running: it answers them, under these names. Without it Home Assistant says
+the service is not found.
+
 | Service | Fields | Does |
 |---|---|---|
-| `sextant.start_calibration` | `floor`, `duration` (600) | sample one floor and solve |
-| `sextant.cancel_calibration` | | stop a run or turn auto calibration off |
-| `sextant.apply_corrections` | `floor` | apply the last solve |
-| `sextant.reset_corrections` | `floor` | remove a floor's corrections |
-| `sextant.set_auto_calibration` | `enabled` | continuous calibration on or off |
+| `sextant.start_calibration` | `floor`, `duration` (600) | sample one floor and solve (add-on) |
+| `sextant.cancel_calibration` | | stop a run or turn auto calibration off (add-on) |
+| `sextant.apply_corrections` | `floor` | apply the last solve (add-on) |
+| `sextant.reset_corrections` | `floor` | remove a floor's corrections (add-on) |
+| `sextant.set_auto_calibration` | `enabled` | continuous calibration on or off (add-on) |
 | `sextant.set_receiver_heights` | `heights` (slug → m), `default` | proxy mount heights |
 | `sextant.update_layout` | `floor`, `kind` (`floor` or a list: `receivers`, `zones`, `subzones`, `pins`, `remarks`, `radars`, `access_points`), `item`, `changes` (key → value, null removes) | change a floor or one item on it without the editor, for scripts and MCP clients; same checks and room clipping as an editor save. Ids and keys Sextant writes itself are refused. Returns what changed |
 | `sextant.import_layout` | `source` (a slug), `floors` (each: `id`, `name`, `floor_id`, `level`, `elevation`, `scale`, `image` (a `/local/` path), `adopt`, `transform`, and lists `rooms` (`id`, `name`, `area_id`, `cords`), `pins` (`id`, `name`, `x`, `y`), `proxies` (`address`, `x`, `y`, `height`)), `dry_run` | create or update floors from another integration that has the house drawn already. Every item it creates is marked with `source`; a later import updates or removes only its own, and a floor or item drawn in Sextant is only taken over with `adopt: true`. A list left out is untouched; a list sent replaces the source's own items in it. Proxies moved less than 2 cm keep their place, so calibration is not reset by rounding. A floor drawn on another picture can be adopted with `transform` `{a, b, c, d, tx, ty}` (old plan pixels to new: x' = a·x + b·y + tx, y' = c·x + d·y + ty; a turn, a scale and a shift only, no mirror or squash): everything already on the floor moves with it first (rooms, spots, no-go areas, pins, proxies, radars and their heading, access points, notes, robot alignments and dock marks, truth marks with their samples), then the sent lists apply. Without `scale`, a resizing transform scales the floor's scale with it. The floor's bias field moves too when the turn is under half a degree and is dropped otherwise; its Wi-Fi map cells are dropped and measured again; history from before stays in the old frame, and the last few minutes of cycles kept for new truth marks on it are dropped. Restoring a snapshot from before the import does not move the marks back (nor the plan, #387). Reload any Sextant page that was open on that floor: a page still showing the old plan places pins in the old frame. `moved` in the report counts each. Returns per floor what was created, updated, removed and skipped (with why), spots clipped (`confined`) or left without their room (`orphaned_spots`), and the new `version` |

@@ -65,6 +65,20 @@ For end-to-end testing in a running Home Assistant, the
 [integration_blueprint template](https://github.com/custom-components/integration_blueprint)
 provides a VS Code dev-container with a standalone HA instance.
 
+## What add-ons put on the pages
+
+The panel, its pages and the where card draw lists that a built-in or an
+add-on registers into: map layers, editor tools, Things sections and options,
+room options, Live badges and details, card badges, tabs and pictures. The
+header of `custom_components/sextant/frontend/sextant-addons.js` is the
+contract: each list's fields, when they are called and what they are handed.
+A feature of the core's own registers with `builtin()`, as
+`sextant-layer-wifi.js` does.
+
+`tests/frontend/fixtures/every-slot-addon.js` has a good and a failing
+registration in every list, and `every-slot.test.mjs` runs the pages with
+them. A new list, or a new function in one, gets a line in both.
+
 ## License
 
 By contributing, you agree that your contributions will be licensed under its MIT License.

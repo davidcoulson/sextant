@@ -18,6 +18,7 @@ The engine saves its state once a minute. When the runs end less than a minute a
 only what is published by then can show that something was lost: choose an N well before the end.
 
 A recording whose last file is cut short, as a crash leaves it, is compared up to there, and that is said with the verdict.
+There is no verdict when its files change, in size or time, while the runs read it: they need not have read the same.
 When anything before that is lost there is none, also if --ticks ends the runs earlier. A last file that is gone altogether
 cannot be seen (cycle_run.py).
 
@@ -52,12 +53,13 @@ holds none of their names, for the gate replaces and deletes nothing there.
 Exit 0: nothing differs. 1: something published differs, an engine error or an absent tick on either side, or (when nothing
 else is wrong) a pattern is unused. 2: this checkout has questions the base does not, and all else is well. 4: no
 verdict, because a run was refused, failed, was killed or stopped before the recording's end, nothing was published, the recording is damaged before
-its end, or the command is wrong.
+its end or changed while the runs read it, or the command is wrong.
 Run it as the tests are run: Python 3.14, with requirements_test.txt.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import heapq
 import itertools
 import json
@@ -384,14 +386,18 @@ def _export(paths, folder: str) -> None:
         try:
             fd = os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
-                with os.fdopen(fd, "wb") as to, open(path, "rb") as f:
+                with os.fdopen(fd, "wb", closefd=False) as to, open(path, "rb") as f:
                     shutil.copyfileobj(f, to)
             except BaseException:   # also when stopped: part of a file would pass for one
-                os.unlink(kept)
+                with contextlib.suppress(OSError):   # the stop or failure is what has to go on
+                    if os.path.samestat(os.fstat(fd), os.lstat(kept)):   # not what someone has put at its name since
+                        os.unlink(kept)
                 raise
+            finally:   # not before that look: a file made once this one is closed may get its inode number
+                os.close(fd)
         except OSError as err:
             print(f"cycle_gate: --out: {os.path.basename(path)} could not be written ({type(err).__name__}); "
-                  "what is there by that name is not of this run", file=sys.stderr)
+                  "do not use what is there by that name: it is part of the output, or another's", file=sys.stderr)
 
 
 def _outputs(recording: str, folder: str) -> list:
@@ -408,6 +414,22 @@ def _run_both(recording: str, codes, options, work: str) -> list:
     if len({ticks for ticks, _code in played}) > 1:
         raise Refused("the two runs played different numbers of ticks")
     return outputs
+
+
+def _files(recording: str) -> list:
+    """What tells of a change in what the runs read of it (cycle_log.py): its header and its rows."""
+    found = []
+    for path in sorted(Path(recording).glob("*")):
+        if path.name == "header.json" or path.name.endswith((".jsonl.gz", ".jsonl.zst")):
+            try:
+                stat = path.stat()
+                found.append((path.name, stat.st_size, stat.st_mtime_ns))
+            except OSError as err:   # gone since it was listed, or a link to nothing: also something to tell by
+                found.append((path.name, type(err).__name__))
+    return found
+
+
+CHANGED = "the recording changed while it was compared: stop the recording, or compare a copy of it"
 
 
 def gate(args, work: str) -> int:
@@ -430,14 +452,22 @@ def gate(args, work: str) -> int:
     for recording in args.recordings:
         print(f"== {recording}", flush=True)
         restart, saved, damage = [], [], []
-        if args.restart_at is not None:
-            stores, saved, damage = _saved_by(recording, codes[0], args.restart_at, work)
-            restart = ["--stores", stores, "--from", str(args.restart_at)]
+        then = _files(recording)
         try:
-            outputs = _run_both(recording, codes, [*options, *restart], work)
-        finally:   # also with no verdict, or when stopped: they are what one looks at then
-            if args.out:
-                _export([path for out in _outputs(recording, work) for path in (out, f"{out}.screen")], args.out)
+            if args.restart_at is not None:
+                stores, saved, damage = _saved_by(recording, codes[0], args.restart_at, work)
+                restart = ["--stores", stores, "--from", str(args.restart_at)]
+            try:
+                outputs = _run_both(recording, codes, [*options, *restart], work)
+            finally:   # also with no verdict, or when stopped: they are what one looks at then
+                if args.out:
+                    _export([path for out in _outputs(recording, work) for path in (out, f"{out}.screen")], args.out)
+        except Refused as why:
+            if _files(recording) != then:   # it may be why, and may not
+                raise Refused(f"{why}. Also, {CHANGED}") from None
+            raise
+        if _files(recording) != then:   # each run reads it for itself: they need not have read the same
+            raise Refused(CHANGED)
         found = Comparison(outputs, args.allow, strict=args.self)
         found.damage.update((line["what"], line) for line in damage)
         if lost := _lost(found.damage.values()):

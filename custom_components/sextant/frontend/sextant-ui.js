@@ -56,7 +56,7 @@ export const sharedStyles = css`
   details.menu .menu-item ha-icon { --mdc-icon-size: 20px; }
   details.menu hr { width: 100%; border: 0; border-top: 1px solid var(--divider-color); margin: 4px 0; }
   button.iconbtn { padding: 6px; line-height: 0; border-radius: 50%; border: 0; background: transparent; color: var(--secondary-text-color); cursor: pointer; }
-  button.iconbtn:hover:not([disabled]) { background: var(--secondary-background-color, rgba(0,0,0,0.06)); color: var(--primary-text-color); }
+  button.iconbtn:hover:not([disabled], .on) { background: var(--secondary-background-color, rgba(0,0,0,0.06)); color: var(--primary-text-color); }
   button.iconbtn.on { background: var(--primary-text-color); color: var(--card-background-color); }
   button.iconbtn[disabled] { opacity: 0.4; cursor: default; }
   button.iconbtn ha-icon { --mdc-icon-size: 22px; }
@@ -76,7 +76,7 @@ export const sharedStyles = css`
   .segctl { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 999px; overflow: hidden; }
   .segctl button { border: 0; background: transparent; padding: 4px 11px; font: inherit; font-size: 12px; color: var(--secondary-text-color); cursor: pointer; }
   .segctl button + button { border-left: 1px solid var(--divider-color); }
-  .segctl button:hover:not([disabled]) { color: var(--primary-text-color); }
+  .segctl button:hover:not([disabled], .on) { color: var(--primary-text-color); }
   .segctl button.on { background: var(--primary-text-color); color: var(--card-background-color); font-weight: 600; }
   .segctl button[disabled] { opacity: 0.4; cursor: default; }
   .pill.ok { background: rgba(44,110,73,0.18); color: var(--success-color, #2c6e49); }

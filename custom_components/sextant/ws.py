@@ -367,10 +367,6 @@ async def ws_layout_save(hass, connection, msg):
                 await hass.async_add_executor_job(core._keep_removed_plan, remove_target)
             except Exception as e:  # noqa: BLE001
                 _LOGGER.warning("Could not remove map %s: %s", remove_target.name, e)
-        try:
-            core.refresh_receivers_from_coords(hass, layout)
-        except Exception as e:  # noqa: BLE001 - calibration bookkeeping must not fail a save
-            _LOGGER.debug("refresh_receivers_from_coords: %s", e)
         version = get_layout_version(hass)
     connection.send_result(msg["id"], {"version": version, "confined": confined, "lost": losses})
 
@@ -672,10 +668,6 @@ def _current_weight(core, layout, entity):
     return 0.0 if est == "geometric" else 1.0 if est == "fingerprint" else core._tuning(layout, "fingerprint_weight")
 
 
-def _refresh_mark_refs(core, store):
-    core._set_truth_marks(store.get("marks", []))
-
-
 @websocket_api.websocket_command({
     vol.Required("type"): "sextant/truth/mark",
     vol.Required("entity"): str,
@@ -721,7 +713,7 @@ async def ws_truth_mark(hass, connection, msg):
             store["next_id"] = mark["id"] + 1
             store.setdefault("marks", []).append(mark)
             await save_truth(hass, store)
-            _refresh_mark_refs(core, store)
+            await core._replace_truth_marks(hass, store.get("marks", []))
     rows = await _evaluate_mark(hass, core, mark)
     connection.send_result(msg["id"], {"mark": _mark_public(mark), "rows": rows, "current_weight": _current_weight(core, get_layout(hass), mark["entity"])})
 
@@ -745,7 +737,7 @@ async def ws_truth_delete(hass, connection, msg):
         before = len(store.get("marks", []))
         store["marks"] = [m for m in store.get("marks", []) if m.get("id") != msg["mark_id"]]
         await save_truth(hass, store)
-        _refresh_mark_refs(core, store)
+        await core._replace_truth_marks(hass, store.get("marks", []))
     connection.send_result(msg["id"], {"removed": before - len(store["marks"])})
 
 
@@ -769,7 +761,7 @@ async def ws_truth_keep(hass, connection, msg):
             for k in ("keep", "stale", "origin"):
                 mark.pop(k, None)
         await save_truth(hass, store)
-        _refresh_mark_refs(core, store)
+        await core._replace_truth_marks(hass, store.get("marks", []))
     connection.send_result(msg["id"], {"mark": _mark_public(mark)})
 
 
@@ -1053,31 +1045,22 @@ async def ws_history_clear(hass, connection, msg):
 # --- calibration, self-test, receivers ------------------------------------------
 
 
-async def _calibration_yielded(hass, connection, msg) -> bool:
-    """Whether this command was Sextant Calibration's to answer, and has been."""
-    if not api.calibration_yielded(hass):
-        return False
+async def _to_calibration(hass, connection, msg) -> None:
+    """Answer a calibration command with Sextant Calibration's handler (api.register_command), or say there is none."""
     if (handler := api.command(hass, msg["type"])) is None:
-        _error(connection, msg, "Sextant Calibration is not running. See Repairs.")
-        return True
+        return _error(connection, msg, api.NO_CALIBRATION)
     try:
         payload = await handler(hass, msg)
-    except ValueError as e:   # a refusal, as from the core's own
-        _error(connection, msg, e)
-    else:
-        connection.send_result(msg["id"], payload)
-    return True
+    except ValueError as e:   # a refusal
+        return _error(connection, msg, e)
+    connection.send_result(msg["id"], payload)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "sextant/calibration/status"})
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_calibration_status(hass, connection, msg):
-    if await _calibration_yielded(hass, connection, msg):
-        return
-    from .calibration import _status_payload, get_calibration_state  # noqa: PLC0415
-
-    connection.send_result(msg["id"], _status_payload(get_calibration_state(hass)))
+    await _to_calibration(hass, connection, msg)
 
 
 @websocket_api.websocket_command({
@@ -1090,15 +1073,7 @@ async def ws_calibration_status(hass, connection, msg):
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_calibration_action(hass, connection, msg):
-    if await _calibration_yielded(hass, connection, msg):
-        return
-    from .calibration import async_calibration_action  # noqa: PLC0415
-
-    try:
-        payload = await async_calibration_action(hass, msg)
-    except ValueError as e:
-        return _error(connection, msg, e)
-    connection.send_result(msg["id"], payload)
+    await _to_calibration(hass, connection, msg)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "sextant/selftest"})
@@ -2204,10 +2179,7 @@ async def ws_snapshots_restore(hass, connection, msg):
 
     # Shielded: a cancelled call must not leave new images under the old layout, or the lock released mid-way.
     await asyncio.shield(asyncio.ensure_future(_put_back()))
-    try:
-        core.refresh_receivers_from_coords(hass, layout)
-    except Exception as e:  # noqa: BLE001
-        _LOGGER.debug("refresh_receivers_from_coords: %s", e)
+    await core._check_moved_calibration(hass)   # the snapshot's auto flag and stamps are the layout's now
     connection.send_result(msg["id"], {"version": get_layout_version(hass)})
 
 

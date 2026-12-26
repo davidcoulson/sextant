@@ -11,8 +11,10 @@ import types
 from pathlib import Path
 
 import sextant
+from homeassistant.core import CoreState
 from sextant import ws
 from sextant import storage as st
+from sextant.const import ADDON_SERVICES
 
 from conftest import make_hass
 
@@ -55,9 +57,11 @@ class _Entry:
 def _full_hass(tmp_path, entry):
     hass = make_hass(tmp_path)
     hass.is_running = True
+    hass.state = CoreState.running
     hass.states = types.SimpleNamespace(async_all=lambda domain=None: [], async_remove=lambda eid: None, get=lambda eid: None)
     hass.http = types.SimpleNamespace(views=[], register_view=lambda v: hass.http.views.append(v))
-    hass.services = types.SimpleNamespace(registered=[], async_register=lambda domain, name, *a, **k: hass.services.registered.append((domain, name)))
+    hass.services = types.SimpleNamespace(registered=[], async_register=lambda domain, name, *a, **k: hass.services.registered.append((domain, name)),
+                                          has_service=lambda domain, name: False)
     hass.bus = types.SimpleNamespace(listeners=[], async_listen_once=lambda event, cb: hass.bus.listeners.append(event),
                                      async_listen=lambda event, cb: (hass.bus.listeners.append(event) or (lambda: None)),
                                      async_fire=lambda event, data=None: None)
@@ -99,7 +103,9 @@ def test_setup_and_unload_round_trip(tmp_path, monkeypatch):
     assert {v.__class__.__name__ for v in hass.http.views} == {
         "SextantFrontendView", "SextantMapImageView", "SextantSaveAPIText", "SextantUploadThingIconAPI",
         "SextantCordsAPI", "SextantSelfTestAPI"}
-    assert sorted(name for domain, name in hass.services.registered if domain == "sextant") == _service_names()
+    # The five calibration services are made when Sextant Calibration answers them (test_core_drops_calibration).
+    assert sorted(name for domain, name in hass.services.registered if domain == "sextant") == [
+        name for name in _service_names() if name not in ADDON_SERVICES]
     handlers = [n for n in dir(ws) if n.startswith("ws_")]
     assert len(hass.data["_ws_commands"]) == len(handlers) + 1  # + the subscription
     assert captured["frontend_url_path"] == "sextant" and captured["webcomponent_name"] == "sextant-panel"

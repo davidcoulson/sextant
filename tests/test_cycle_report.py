@@ -201,7 +201,8 @@ def test_the_election_log_says_which_rules_the_recording_exercised(pair, tmp_pat
 def test_the_scripted_house_has_no_misses_and_its_untapped_reads_are_said(recorded, played):  # noqa: F811
     out = _json(recorded[0], played[2])
     assert out["misses"] == {} and out["errors"] == {}
-    assert sum(what["things"] for what in out["untapped"].values()) == 3 + 2
+    assert out["untapped"]["entity_registry.async_get_entity_id"]["things"] == 2, "restore_toybox_entity_ids, once a start"
+    assert sum(what["things"] for what in out["untapped"].values()) == 3 + 2 + 2
     text = _report(recorded[0], played[2]).stdout
     assert "  position history: not restored" in text and "  entity enabled: " in text
     assert out["entities"]["all"]["of"] == 0, "the stand-in fires no state_changed: there is nothing to hold the run against"
