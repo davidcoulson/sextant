@@ -331,7 +331,7 @@ def _on_disk(hass, thing):
 
 async def _release(hass, _monkeypatch):
     hass.data["sextant_sensors"] = {"sensor.x_sextant_room": object()}
-    assert sextant.release_thing(hass, "x")
+    assert sextant.release_thing(hass, "x") is True
 
 
 async def _stale(hass, monkeypatch):
