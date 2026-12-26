@@ -12,8 +12,8 @@ class EngineState:
     def __init__(self) -> None:
         # Per-thing election state, all reset when the thing is pruned:
         # the elected floor, the smoothed floor probabilities (entity -> {floor name: P}), the pending
-        # challenge (a floor out-scoring the incumbent, counted per cycle: entity ->
-        # {"floor": name, "count": n}), and since when the incumbent floor has been
+        # challenge (a floor out-scoring the incumbent: entity -> {"floor": name, "led": since when the incumbent
+        # has been behind anyone, "since": only for a lead over the margin}, both wall clock), and since when the incumbent floor has been
         # dark (unsolvable) while a competitor solved (entity -> wall clock).
         self.last_floor = {}
         self.floor_probability = {}

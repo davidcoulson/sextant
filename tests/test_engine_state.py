@@ -544,3 +544,56 @@ def test_resolving_a_logged_cycle_never_touches_the_live_engine(tmp_path, monkey
     monkeypatch.setattr(sextant, "_engine", _Poisoned())
     assert [replay.resolve(sextant, layout, row) for row in rows] == resolved
     assert replay.run(sextant, layout, rows) == replayed
+
+
+@pytest.mark.parametrize("why", ["nan", "frame", "ok"])
+def test_a_floor_change_keeps_no_filter_from_the_old_floor(hass, monkeypatch, why):
+    """Also on a cycle whose fix is dropped ("nan", "frame"), when the filter does not run and restart itself."""
+    _put(0, "last_floor", "kf_position_state", "floor_dark_cycles")   # on "F"
+    corners = ((0, 0), (600, 0), (0, 800), (600, 800))
+    proxies = [{"entity_id": f"r{i}", "distance": 5.0, "cords": {"x": x, "y": y, "r": 500.0}} for i, (x, y) in enumerate(corners)]
+    data = {"floor": [{"name": "F", "scale": 100.0, "receivers": [], "zones": [], "subzones": []},
+                      {"name": "Up", "scale": 100.0, "receivers": proxies, "zones": [], "subzones": []}]}
+    solve = sextant._solve_floor_jobs
+
+    def solved(jobs):
+        out = solve(jobs)
+        if why == "frame":   # an import moved the plan during the solve
+            monkeypatch.setitem(sextant._frame_epoch, "Up", sextant._frame_epoch.get("Up", 0) + 1)
+        if why == "nan":
+            return [((float("nan"), float("nan")), *o[1:]) for o in out]
+        return out
+
+    monkeypatch.setattr(sextant, "_solve_floor_jobs", solved)
+    asyncio.run(sextant.update_trilateration_and_zone(sextant._engine, hass, [{"entity": "x", "data": data}], "x"))
+    assert _table("last_floor") == {"x": "Up"}
+    assert _table("floor_arrived") == {"x": NOW} and _table("floor_dark_cycles") == {}
+    assert {thing: kf["floor"] for thing, kf in _table("kf_position_state").items()} == ({"x": "Up"} if why == "ok" else {})
+
+
+def test_the_live_engine_is_bound_once():
+    tree = _source(sextant)
+    stores = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "_engine" and not isinstance(n.ctx, ast.Load)]
+    assert len(stores) == 1
+    assert any(stores[0] in node.targets for node in tree.body if isinstance(node, ast.Assign))
+    assert not any("_engine" in node.names for node in ast.walk(tree) if isinstance(node, ast.Global))
+
+
+def test_a_replayed_pet_is_let_out_on_the_floor_odds_of_its_own_rows(monkeypatch):
+    """Zone hysteresis on, so replay.run reaches _elect_zone's read of floor_probability."""
+    boxes = {"Kitchen": (0, 100), "Hall": (100, 400), "Office": (400, 500)}
+    zones = [{"entity_id": name, "cords": [{"x": x, "y": y} for x, y in ((a, 0), (b, 0), (b, 100), (a, 100))]} for name, (a, b) in boxes.items()]
+    layout = {"floor": [{"name": "F", "scale": 100.0, "receivers": [], "zones": zones}], "thing_classes": {"socks": "cat"},
+              "tuning": {"zone_hysteresis": True, "zone_lock_warmup_secs": 0.0, "zone_prob_smoothing": 0.0, "stationary_secs": 99999.0,
+                         "zone_switch_secs": 0.0, "door_pet_out_secs": 600.0}}
+
+    def rooms(floors):
+        rows = [{"t": 10.0 * i, "ent": "socks", "floor": "F", "cords": [250.0 if i <= 70 else 450.0, 50.0],
+                 "zone_raw": "Hall" if i <= 70 else "Office", "activity": "shake", "closed": ["Hall"] if i else [], "floors": floors}
+                for i in range(81)]
+        return [zone for _t, _floor, zone in replay.run(sextant, layout, rows, habits={})["socks"]]
+
+    monkeypatch.setattr(sextant, "_engine", _Poisoned())
+    assert rooms({"F": 0.9, "G": 0.1}) == ["Hall"] * 81   # ten cycles in the Office are under door_leave_secs
+    got = rooms({"F": 0.3, "G": 0.6})
+    assert got[:71] == ["Hall"] * 71 and got[-1] == "Office"   # let out before them: no door holds it
