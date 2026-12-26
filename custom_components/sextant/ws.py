@@ -668,10 +668,6 @@ def _current_weight(core, layout, entity):
     return 0.0 if est == "geometric" else 1.0 if est == "fingerprint" else core._tuning(layout, "fingerprint_weight")
 
 
-def _refresh_mark_refs(core, store):
-    core._set_truth_marks(store.get("marks", []))
-
-
 @websocket_api.websocket_command({
     vol.Required("type"): "sextant/truth/mark",
     vol.Required("entity"): str,
@@ -717,7 +713,7 @@ async def ws_truth_mark(hass, connection, msg):
             store["next_id"] = mark["id"] + 1
             store.setdefault("marks", []).append(mark)
             await save_truth(hass, store)
-            _refresh_mark_refs(core, store)
+            await core._replace_truth_marks(hass, store.get("marks", []))
     rows = await _evaluate_mark(hass, core, mark)
     connection.send_result(msg["id"], {"mark": _mark_public(mark), "rows": rows, "current_weight": _current_weight(core, get_layout(hass), mark["entity"])})
 
@@ -741,7 +737,7 @@ async def ws_truth_delete(hass, connection, msg):
         before = len(store.get("marks", []))
         store["marks"] = [m for m in store.get("marks", []) if m.get("id") != msg["mark_id"]]
         await save_truth(hass, store)
-        _refresh_mark_refs(core, store)
+        await core._replace_truth_marks(hass, store.get("marks", []))
     connection.send_result(msg["id"], {"removed": before - len(store["marks"])})
 
 
@@ -765,7 +761,7 @@ async def ws_truth_keep(hass, connection, msg):
             for k in ("keep", "stale", "origin"):
                 mark.pop(k, None)
         await save_truth(hass, store)
-        _refresh_mark_refs(core, store)
+        await core._replace_truth_marks(hass, store.get("marks", []))
     connection.send_result(msg["id"], {"mark": _mark_public(mark)})
 
 

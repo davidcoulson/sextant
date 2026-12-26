@@ -51,6 +51,7 @@ LAYOUT_LOCK = vars(sys.modules[__name__.partition(".")[0]]).setdefault("_sextant
 LAYOUT_CHANGED_EVENT = "sextant_layout_changed"
 # Held across each load-edit-save of the truth marks and of the KPI baselines.
 TRUTH_LOCK = asyncio.Lock()
+_TRUTH_READ_LOCK = asyncio.Lock()   # taken after TRUTH_LOCK, never before it
 KPI_LOCK = asyncio.Lock()
 
 # The integration was called "bps" before it became Sextant. Its Store keys,
@@ -413,16 +414,18 @@ async def load_truth(hass, strict=False) -> dict:
     """``{"marks": [...], "next_id": int}``; empty when none. Marks carry their samples,
     so they stay re-evaluable after a restart (see truth.py). ``strict`` raises
     when the file cannot be read instead of answering empty."""
-    try:
-        data = await _read_truth(hass)
-    except Exception as e:
-        if strict:
-            raise
-        _LOGGER.warning("Could not load truth marks: %s", e)
-        return {"marks": [], "next_id": 1}
-    if not isinstance(data, dict):
-        return {"marks": [], "next_id": 1}
-    rename_thing_keys(data)
+    # One at a time: Store gives overlapping loads one object, and it is changed here and by the callers.
+    async with _TRUTH_READ_LOCK:
+        try:
+            data = await _read_truth(hass)
+        except Exception as e:
+            if strict:
+                raise
+            _LOGGER.warning("Could not load truth marks: %s", e)
+            return {"marks": [], "next_id": 1}
+        if not isinstance(data, dict):
+            return {"marks": [], "next_id": 1}
+        await hass.async_add_executor_job(rename_thing_keys, data)   # every sample of every pin
     data.setdefault("marks", [])
     data.setdefault("next_id", 1)
     return data
